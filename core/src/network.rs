@@ -54,6 +54,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+fn data_admission_cost(payload_len: usize) -> u64 {
+    1u64.saturating_add((payload_len / 4096) as u64)
+}
+
 #[derive(Debug, Error)]
 pub enum NetworkError {
     #[error("I/O error: {0}")]
@@ -1048,7 +1052,7 @@ impl Node {
                         Control::Ping { .. } | Control::Pong { .. } => 1,
                         Control::FindNode { .. } => 4,
                         Control::Nodes { records } => 4 + records.len() as u64,
-                        Control::Data { payload, .. } => 1 + (payload.len() as u64 / 4096),
+                        Control::Data { payload, .. } => data_admission_cost(payload.len()),
                         Control::DataAck { .. } => 1,
                         Control::Hello { .. } => PEER_RATE_CAPACITY + 1,
                     };
@@ -1359,6 +1363,13 @@ impl Node {
             connection
         };
         let mut connection = connection.lock().await;
+        if connection.remote_id != *peer_id {
+            drop(connection);
+            self.active.write().await.remove(peer_id);
+            return Err(NetworkError::Protocol(
+                "authenticated endpoint does not match requested peer ID".into(),
+            ));
+        }
         if let Err(error) =
             self.authorize_peer(&connection.remote_id, &connection.remote_public_key)
         {
@@ -1399,7 +1410,73 @@ impl Node {
             .and_then(|peer| peer.addresses.first().copied())
             .ok_or_else(|| NetworkError::Protocol("peer address is unknown".into()))?;
         let mut connection = self.connect(address).await?;
+        if connection.remote_id != *peer_id {
+            return Err(NetworkError::Protocol(
+                "authenticated endpoint does not match requested peer ID".into(),
+            ));
+        }
         connection.send_data_roundtrip(stream, payload).await
+    }
+
+    /// Sends a batch over one fresh authenticated connection and waits for a
+    /// network-level DataAck for every message. This bounds in-flight delivery
+    /// and avoids opening a separate TCP session for each snapshot chunk.
+    pub async fn send_to_peer_confirmed_batch(
+        &self,
+        peer_id: &[u8; 32],
+        stream: u32,
+        payloads: Vec<Vec<u8>>,
+    ) -> Result<Vec<std::time::Duration>, NetworkError> {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _outbound_permit = self
+            .outbound_limit
+            .acquire()
+            .await
+            .map_err(|_| NetworkError::Protocol("outbound limiter closed".into()))?;
+        let address = self
+            .peers
+            .read()
+            .await
+            .get(peer_id)
+            .and_then(|peer| peer.addresses.first().copied())
+            .ok_or_else(|| NetworkError::Protocol("peer address is unknown".into()))?;
+        let mut connection = self.connect(address).await?;
+        if connection.remote_id != *peer_id {
+            return Err(NetworkError::Protocol(
+                "authenticated endpoint does not match requested peer ID".into(),
+            ));
+        }
+        let mut acknowledgements = Vec::with_capacity(payloads.len());
+        // The receiving Node charges Data messages at 1 + bytes / 4096 tokens.
+        // Keep this transfer below 75% of the configured per-peer refill rate,
+        // including the inbound handshake token, so large snapshots do not
+        // trip the receiver's abuse limiter while still leaving room for other
+        // control and application traffic.
+        let admission_budget = PEER_RATE_REFILL_PER_SECOND.saturating_mul(3) / 4;
+        let mut rate_window_started = Instant::now();
+        let mut admission_cost_in_window = 1u64; // inbound handshake
+        for payload in payloads {
+            let admission_cost = data_admission_cost(payload.len());
+            if admission_cost > admission_budget {
+                return Err(NetworkError::Protocol(
+                    "confirmed batch message exceeds the paced peer admission budget".into(),
+                ));
+            }
+            if admission_cost_in_window.saturating_add(admission_cost) > admission_budget {
+                let remaining =
+                    Duration::from_secs(1).saturating_sub(rate_window_started.elapsed());
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
+                rate_window_started = Instant::now();
+                admission_cost_in_window = 0;
+            }
+            acknowledgements.push(connection.send_data_roundtrip(stream, payload).await?);
+            admission_cost_in_window = admission_cost_in_window.saturating_add(admission_cost);
+        }
+        Ok(acknowledgements)
     }
 
     pub fn take_inbox(&self) -> Vec<([u8; 32], u32, Vec<u8>)> {
@@ -1909,6 +1986,141 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("confirmed send {attempt} failed: {error}"));
         }
+    }
+
+    #[tokio::test]
+    async fn confirmed_batch_delivers_each_message_over_one_fresh_peer_connection() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let server = Node::new(
+            Identity::generate(Username::new("batch-server").unwrap()),
+            address,
+        );
+        let server_for_listener = server.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = server_for_listener.listen().await;
+        });
+
+        let client = Node::new(
+            Identity::generate(Username::new("batch-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        client.bootstrap(&[address]).await.unwrap();
+        let server_id = *server.identity.public.awe_id.as_bytes();
+
+        let acknowledgements = client
+            .send_to_peer_confirmed_batch(
+                &server_id,
+                204,
+                vec![b"snapshot-chunk-0".to_vec(), b"snapshot-chunk-1".to_vec()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(acknowledgements.len(), 2);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let received = server.take_inbox();
+            if received.len() == 2 {
+                assert_eq!(received[0].1, 204);
+                assert_eq!(received[0].2, b"snapshot-chunk-0");
+                assert_eq!(received[1].1, 204);
+                assert_eq!(received[1].2, b"snapshot-chunk-1");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not receive both confirmed batch messages"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn confirmed_sends_reject_a_peer_address_that_resolves_to_another_identity() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let impostor = Node::new(
+            Identity::generate(Username::new("batch-impostor").unwrap()),
+            address,
+        );
+        let impostor_for_listener = impostor.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = impostor_for_listener.listen().await;
+        });
+
+        let target = Identity::generate(Username::new("batch-target").unwrap());
+        let client = Node::new(
+            Identity::generate(Username::new("batch-address-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        client.peers.write().await.insert(
+            *target.public.awe_id.as_bytes(),
+            PeerRecord {
+                awe_id: *target.public.awe_id.as_bytes(),
+                public_key: target.public.public_key,
+                addresses: vec![address],
+                protocol_version: VERSION,
+                last_seen_unix: now(),
+            },
+        );
+
+        let batch_error = client
+            .send_to_peer_confirmed_batch(
+                target.public.awe_id.as_bytes(),
+                204,
+                vec![b"must-not-leak".to_vec()],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            batch_error,
+            NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
+        ));
+
+        let single_error = client
+            .send_to_peer_confirmed(
+                target.public.awe_id.as_bytes(),
+                204,
+                b"must-not-leak".to_vec(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            single_error,
+            NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
+        ));
+
+        let unconfirmed_error = client
+            .send_to_peer(
+                target.public.awe_id.as_bytes(),
+                204,
+                b"must-not-leak".to_vec(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            unconfirmed_error,
+            NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
+        ));
+        assert!(impostor.take_inbox().is_empty());
+
+        listener_task.abort();
+    }
+
+    #[test]
+    fn data_admission_cost_uses_the_same_four_kibibyte_buckets_for_sender_and_receiver() {
+        assert_eq!(data_admission_cost(0), 1);
+        assert_eq!(data_admission_cost(4095), 1);
+        assert_eq!(data_admission_cost(4096), 2);
+        assert_eq!(data_admission_cost(12 * 1024), 4);
+        assert_eq!(data_admission_cost(24 * 1024 + 512), 7);
     }
 
     #[test]

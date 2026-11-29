@@ -450,8 +450,7 @@ fn spawn_network_control_sync_loop(
                     );
                     continue;
                 }
-                last_attempts.insert(peer.awe_id, (sequence, digest, std::time::Instant::now()));
-
+                let mut payloads = Vec::with_capacity(messages.len());
                 let mut sent_all = true;
                 for message in &messages {
                     let payload = match network_control_sync::encode(message) {
@@ -471,19 +470,38 @@ fn spawn_network_control_sync_loop(
                         sent_all = false;
                         break;
                     }
-                    if let Err(error) = node
-                        .send_to_peer(&peer.awe_id, NETWORK_CONTROL_SYNC_STREAM, payload)
+                    payloads.push(payload);
+                }
+
+                if sent_all {
+                    match node
+                        .send_to_peer_confirmed_batch(
+                            &peer.awe_id,
+                            NETWORK_CONTROL_SYNC_STREAM,
+                            payloads,
+                        )
                         .await
                     {
-                        eprintln!(
-                            "AWENET Founder snapshot chunk delivery to {} failed: {error}",
-                            hex::encode(peer.awe_id)
-                        );
-                        sent_all = false;
-                        break;
+                        Ok(acknowledgements) => {
+                            eprintln!(
+                                "AWENET delivered {} Founder snapshot chunks to {} with network-level acknowledgements",
+                                acknowledgements.len(),
+                                hex::encode(peer.awe_id)
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "AWENET Founder snapshot batch delivery to {} failed: {error}",
+                                hex::encode(peer.awe_id)
+                            );
+                            sent_all = false;
+                        }
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
+
+                // Start retry backoff after the complete delivery attempt, not
+                // before it: a maximum-size paced snapshot can take over a minute.
+                last_attempts.insert(peer.awe_id, (sequence, digest, std::time::Instant::now()));
 
                 if sent_all {
                     eprintln!(
