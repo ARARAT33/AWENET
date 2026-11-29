@@ -1943,6 +1943,58 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn confirmed_batch_delivers_each_message_over_one_fresh_peer_connection() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let server = Node::new(
+            Identity::generate(Username::new("batch-server").unwrap()),
+            address,
+        );
+        let server_for_listener = server.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = server_for_listener.listen().await;
+        });
+
+        let client = Node::new(
+            Identity::generate(Username::new("batch-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        client.bootstrap(&[address]).await.unwrap();
+        let server_id = *server.identity.public.awe_id.as_bytes();
+
+        let acknowledgements = client
+            .send_to_peer_confirmed_batch(
+                &server_id,
+                204,
+                vec![b"snapshot-chunk-0".to_vec(), b"snapshot-chunk-1".to_vec()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(acknowledgements.len(), 2);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let received = server.take_inbox();
+            if received.len() == 2 {
+                assert_eq!(received[0].1, 204);
+                assert_eq!(received[0].2, b"snapshot-chunk-0");
+                assert_eq!(received[1].1, 204);
+                assert_eq!(received[1].2, b"snapshot-chunk-1");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not receive both confirmed batch messages"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        listener_task.abort();
+    }
+
     #[test]
     fn peer_admission_policy_state_reflects_configuration() {
         let node = Node::new(
