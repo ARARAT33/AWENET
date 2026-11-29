@@ -2094,7 +2094,11 @@ mod tests {
         ));
 
         let unconfirmed_error = client
-            .send_to_peer(target.public.awe_id.as_bytes(), 204, b"must-not-leak".to_vec())
+            .send_to_peer(
+                target.public.awe_id.as_bytes(),
+                204,
+                b"must-not-leak".to_vec(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(
