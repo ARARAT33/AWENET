@@ -1454,7 +1454,8 @@ impl Node {
                 ));
             }
             if admission_cost_in_window.saturating_add(admission_cost) > admission_budget {
-                let remaining = Duration::from_secs(1).saturating_sub(rate_window_started.elapsed());
+                let remaining =
+                    Duration::from_secs(1).saturating_sub(rate_window_started.elapsed());
                 if !remaining.is_zero() {
                     tokio::time::sleep(remaining).await;
                 }
