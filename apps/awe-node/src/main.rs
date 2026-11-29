@@ -310,10 +310,10 @@ async fn send_network_control_sync_ack(
     match network_control_sync::encode(&acknowledgement) {
         Ok(encoded) => {
             if let Err(error) = node
-                .send_to_peer(peer_id, NETWORK_CONTROL_SYNC_STREAM, encoded)
+                .send_to_peer_confirmed(peer_id, NETWORK_CONTROL_SYNC_STREAM, encoded)
                 .await
             {
-                eprintln!("AWENET snapshot acknowledgement to Founder failed: {error}");
+                eprintln!("AWENET confirmed snapshot acknowledgement to Founder failed: {error}");
             }
         }
         Err(error) => {
