@@ -4765,7 +4765,11 @@ async fn run_product() -> Result<()> {
     tokio::spawn(async move {
         let mut network_control_sync_assembler = SnapshotAssembler::default();
         loop {
-            network_control_sync_assembler.expire_if_stale(std::time::Instant::now());
+            if network_control_sync_assembler.expire_if_stale(std::time::Instant::now()) {
+                eprintln!(
+                    "AWENET discarded an incomplete Founder snapshot assembly after 60 seconds of inactivity"
+                );
+            }
             for (sender, stream, payload) in dispatcher_node.take_inbox() {
                 let runtime_policy = current_policy(&dispatcher_policy);
                 if !runtime_policy.allows_stream(stream) {
