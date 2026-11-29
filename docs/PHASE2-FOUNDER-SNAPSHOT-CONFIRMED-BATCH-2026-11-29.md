@@ -5,6 +5,9 @@ Date: 2026-11-29
 The Founder-to-follower network-control sender now transmits all chunks for one
 snapshot over a single fresh authenticated TCP connection. Each chunk waits
 for the receiving Node's network-level DataAck before the next chunk is sent.
+The sender also paces chunk delivery below 75% of the configured per-peer token
+refill rate, accounting for the receiver's handshake and serialized message
+size, so a large snapshot does not trip the peer-abuse limiter.
 
 This provides bounded per-chunk backpressure and distinguishes transport
 delivery from application-level acceptance:
