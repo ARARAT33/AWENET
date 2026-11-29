@@ -474,13 +474,9 @@ mod tests {
         assert!(!assembler.expire_if_stale(started + TRANSFER_TTL));
         assert_eq!(assembler.pending_bytes(), SYNC_CHUNK_BYTES);
 
-        assert!(assembler.expire_if_stale(
-            started + TRANSFER_TTL + Duration::from_millis(1)
-        ));
+        assert!(assembler.expire_if_stale(started + TRANSFER_TTL + Duration::from_millis(1)));
         assert_eq!(assembler.pending_bytes(), 0);
-        assert!(!assembler.expire_if_stale(
-            started + TRANSFER_TTL + Duration::from_secs(1)
-        ));
+        assert!(!assembler.expire_if_stale(started + TRANSFER_TTL + Duration::from_secs(1)));
     }
 
     #[test]
