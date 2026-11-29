@@ -4505,7 +4505,7 @@ async fn run_product() -> Result<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-            let current = policy_refresh.lock().map(|p| p.clone()).unwrap_or_default();
+            let current = current_policy(&policy_refresh);
             if let Ok(next) = policy::load_if_changed(&policy_refresh_path, &current) {
                 if let Ok(mut p) = policy_refresh.lock() {
                     *p = next;
@@ -4538,7 +4538,7 @@ async fn run_product() -> Result<()> {
     let repair_data_dir = data_dir.clone();
     tokio::spawn(async move {
         loop {
-            let policy = repair_policy.lock().map(|p| p.clone()).unwrap_or_default();
+            let policy = current_policy(&repair_policy);
             autonomous_repair_cycle(
                 &repair_node,
                 &repair_storage,
@@ -4766,10 +4766,7 @@ async fn run_product() -> Result<()> {
         let mut network_control_sync_assembler = SnapshotAssembler::default();
         loop {
             for (sender, stream, payload) in dispatcher_node.take_inbox() {
-                let runtime_policy = dispatcher_policy
-                    .lock()
-                    .map(|p| p.clone())
-                    .unwrap_or_default();
+                let runtime_policy = current_policy(&dispatcher_policy);
                 if !runtime_policy.allows_stream(stream) {
                     continue;
                 }
