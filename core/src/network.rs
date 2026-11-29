@@ -1359,6 +1359,13 @@ impl Node {
             connection
         };
         let mut connection = connection.lock().await;
+        if connection.remote_id != *peer_id {
+            drop(connection);
+            self.active.write().await.remove(peer_id);
+            return Err(NetworkError::Protocol(
+                "authenticated endpoint does not match requested peer ID".into(),
+            ));
+        }
         if let Err(error) =
             self.authorize_peer(&connection.remote_id, &connection.remote_public_key)
         {
@@ -2083,6 +2090,15 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             single_error,
+            NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
+        ));
+
+        let unconfirmed_error = client
+            .send_to_peer(target.public.awe_id.as_bytes(), 204, b"must-not-leak".to_vec())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            unconfirmed_error,
             NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
         ));
         assert!(impostor.take_inbox().is_empty());
