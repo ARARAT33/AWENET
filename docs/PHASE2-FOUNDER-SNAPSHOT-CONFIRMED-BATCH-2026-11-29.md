@@ -1,0 +1,32 @@
+# Founder snapshot delivery over confirmed peer batches
+
+Date: 2026-11-29
+
+The Founder-to-follower network-control sender now transmits all chunks for one
+snapshot over a single fresh authenticated TCP connection. Each chunk waits
+for the receiving Node's network-level DataAck before the next chunk is sent.
+
+This provides bounded per-chunk backpressure and distinguishes transport
+delivery from application-level acceptance:
+
+1. The receiving transport validates the authenticated peer and enqueues the
+   chunk in its bounded inbox.
+2. The transport sends DataAck for that stream and payload length.
+3. The product dispatcher reassembles the complete snapshot and verifies the
+   Founder signature, sequence, digest, pinned Founder identity, and local
+   rollback anchors.
+4. The follower sends a separate application acknowledgement (applied,
+   already_current, or rejected).
+5. The Founder accepts that application acknowledgement only when it matches
+   a pending transfer for the currently admitted peer.
+
+If a batch fails partway through, the sender cancels the pending application
+acknowledgement and retries after its bounded backoff. Re-sending identical
+chunks is safe for the bounded assembler: identical duplicate chunks do not
+change the reassembled bytes.
+
+The transport acknowledgement is not proof that the snapshot was applied.
+Only the separate verified application acknowledgement establishes that.
+This remains one-way, single-Founder replication; it is not consensus or
+multi-writer conflict resolution. Initial follower provisioning still
+requires an out-of-band Founder key and explicit one-time checkpoint bootstrap.
