@@ -1473,6 +1473,11 @@ impl Node {
                 rate_window_started = Instant::now();
                 admission_cost_in_window = 0;
             }
+            // A batch can take a long time for a large snapshot. Re-check
+            // the local admission policy immediately before every chunk so a
+            // revoked peer cannot keep receiving the remainder of an in-flight
+            // transfer.
+            self.authorize_peer(&connection.remote_id, &connection.remote_public_key)?;
             acknowledgements.push(connection.send_data_roundtrip(stream, payload).await?);
             admission_cost_in_window = admission_cost_in_window.saturating_add(admission_cost);
         }
@@ -1615,6 +1620,22 @@ fn now() -> u64 {
 mod tests {
     use super::*;
     use crate::identity::Username;
+
+    async fn wait_for_listener(address: SocketAddr) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match TcpStream::connect(address).await {
+                Ok(stream) => {
+                    drop(stream);
+                    return;
+                }
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("test listener did not bind at {address}: {error}"),
+            }
+        }
+    }
     #[test]
     fn transport_bucket_hides_exact_payload_length() {
         // These constants define the AWE/WIRE-v1 framing contract.
@@ -2055,26 +2076,7 @@ mod tests {
             let _ = impostor_for_listener.listen().await;
         });
 
-        // The test intentionally inserts a peer record without calling
-        // bootstrap(), so it must wait for the listener to bind before the
-        // first outbound connection. Otherwise a fast CI runner can observe
-        // ConnectionRefused instead of the authenticated identity mismatch
-        // this test is meant to verify.
-        let listener_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            match TcpStream::connect(address).await {
-                Ok(stream) => {
-                    drop(stream);
-                    break;
-                }
-                Err(_) if tokio::time::Instant::now() < listener_deadline => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Err(error) => {
-                    panic!("impostor listener did not bind at {address}: {error}");
-                }
-            }
-        }
+        wait_for_listener(address).await;
 
         let target = Identity::generate(Username::new("batch-target").unwrap());
         let client = Node::new(
@@ -2131,6 +2133,71 @@ mod tests {
             NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
         ));
         assert!(impostor.take_inbox().is_empty());
+
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn confirmed_batch_stops_sending_after_local_admission_is_revoked() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let server = Node::new(
+            Identity::generate(Username::new("revocation-server").unwrap()),
+            address,
+        );
+        let server_for_listener = server.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = server_for_listener.listen().await;
+        });
+        wait_for_listener(address).await;
+
+        let client = Node::new(
+            Identity::generate(Username::new("revocation-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let server_id = *server.identity.public.awe_id.as_bytes();
+        let server_public_key = server.identity.public.public_key;
+        client.peers.write().await.insert(
+            server_id,
+            PeerRecord {
+                awe_id: server_id,
+                public_key: server_public_key,
+                addresses: vec![address],
+                protocol_version: VERSION,
+                last_seen_unix: now(),
+            },
+        );
+
+        // connect() performs the first authorization check, the first chunk
+        // performs the second, and the third check simulates revocation before
+        // the second chunk. The first chunk must be delivered; the second must
+        // never enter the transport inbox.
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let policy_checks = Arc::clone(&checks);
+        client
+            .set_peer_authorizer(move |remote_id, remote_public_key| {
+                let check = policy_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                remote_id == &server_id && remote_public_key == &server_public_key && check < 2
+            })
+            .unwrap();
+
+        let error = client
+            .send_to_peer_confirmed_batch(
+                &server_id,
+                204,
+                vec![b"first-chunk".to_vec(), b"must-not-be-sent".to_vec()],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NetworkError::PeerNotAdmitted));
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let received = server.take_inbox();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].1, 204);
+        assert_eq!(received[0].2, b"first-chunk");
 
         listener_task.abort();
     }
