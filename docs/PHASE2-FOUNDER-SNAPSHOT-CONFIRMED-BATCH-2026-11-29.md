@@ -67,3 +67,11 @@ repair task all use the same `current_policy` accessor. If the policy mutex is
 poisoned, it returns a disabled policy instead of falling back to permissive
 defaults. This prevents a lock failure from silently re-enabling network-control
 snapshot traffic or other policy-governed work.
+
+## Incomplete-transfer cleanup
+
+The follower dispatcher checks the assembler's inactivity deadline on every
+dispatch cycle, not only when another chunk arrives. A revoked sender, a
+mid-transfer policy change, or a lost connection therefore releases partial
+reassembly memory after the 60-second inactivity TTL even if the Founder never
+retries. The 16 MiB per-follower cap remains in force.
