@@ -1402,6 +1402,38 @@ impl Node {
         connection.send_data_roundtrip(stream, payload).await
     }
 
+    /// Sends a batch over one fresh authenticated connection and waits for a
+    /// network-level DataAck for every message. This bounds in-flight delivery
+    /// and avoids opening a separate TCP session for each snapshot chunk.
+    pub async fn send_to_peer_confirmed_batch(
+        &self,
+        peer_id: &[u8; 32],
+        stream: u32,
+        payloads: Vec<Vec<u8>>,
+    ) -> Result<Vec<std::time::Duration>, NetworkError> {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _outbound_permit = self
+            .outbound_limit
+            .acquire()
+            .await
+            .map_err(|_| NetworkError::Protocol("outbound limiter closed".into()))?;
+        let address = self
+            .peers
+            .read()
+            .await
+            .get(peer_id)
+            .and_then(|peer| peer.addresses.first().copied())
+            .ok_or_else(|| NetworkError::Protocol("peer address is unknown".into()))?;
+        let mut connection = self.connect(address).await?;
+        let mut acknowledgements = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            acknowledgements.push(connection.send_data_roundtrip(stream, payload).await?);
+        }
+        Ok(acknowledgements)
+    }
+
     pub fn take_inbox(&self) -> Vec<([u8; 32], u32, Vec<u8>)> {
         let queue = self
             .inbox
