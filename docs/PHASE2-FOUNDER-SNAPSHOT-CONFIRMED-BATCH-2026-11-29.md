@@ -35,3 +35,17 @@ Only the separate verified application acknowledgement establishes that.
 This remains one-way, single-Founder replication; it is not consensus or
 multi-writer conflict resolution. Initial follower provisioning still
 requires an out-of-band Founder key and explicit one-time checkpoint bootstrap.
+
+## Revocation and acknowledgement delivery
+
+The sender re-evaluates its local peer-admission policy immediately before
+each chunk. If the peer is removed while a long batch is in progress, the
+remaining chunks are not sent; the already delivered prefix is harmless
+because the follower's assembler requires the complete, digest-matching
+Founder envelope before applying it.
+
+The follower sends its application-level acknowledgement with a confirmed
+transport send and waits for the Founder's DataAck. This does not replace the
+application acknowledgement: the Founder still accepts only the matching
+`applied`, `already_current`, or `rejected` message for the pending sequence
+and snapshot digest.
