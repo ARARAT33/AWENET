@@ -665,22 +665,27 @@ pub fn save(
     Ok(())
 }
 
-/// Loads a registry only when its founder signature and internal invariants
-/// match the identity already installed on this node.
-pub fn load(path: &Path, founder: &Identity) -> Result<UserRegistry, UserRegistryError> {
-    let bytes = fs::read(path).map_err(|error| UserRegistryError::Io(error.to_string()))?;
-    let file: SignedRegistryFile = serde_json::from_slice(&bytes)
+/// Parses and verifies a founder-signed registry snapshot using only a pinned
+/// Founder public key. Followers can validate the registry without possessing
+/// the Founder's private identity or being able to sign registry mutations.
+pub fn load_verified_bytes(
+    bytes: &[u8],
+    trusted_founder_public_key: &[u8; 32],
+) -> Result<UserRegistry, UserRegistryError> {
+    let file: SignedRegistryFile = serde_json::from_slice(bytes)
         .map_err(|error| UserRegistryError::Serialization(error.to_string()))?;
     if file.version != USER_REGISTRY_VERSION || file.registry.version != USER_REGISTRY_VERSION {
         return Err(UserRegistryError::InvalidStoreVersion);
     }
-    if file.registry.founder_awe_id != founder.public.awe_id.to_hex()
-        || file.registry.founder_public_key != founder.public.public_key
+
+    let expected_founder_awe_id = AweId::from_public_key(trusted_founder_public_key).to_hex();
+    if file.registry.founder_awe_id != expected_founder_awe_id
+        || file.registry.founder_public_key != *trusted_founder_public_key
     {
         return Err(UserRegistryError::WrongFounder);
     }
     if !Identity::verify(
-        &founder.public.public_key,
+        trusted_founder_public_key,
         &signing_bytes(&file.registry)?,
         &file.signature,
     ) {
@@ -688,6 +693,27 @@ pub fn load(path: &Path, founder: &Identity) -> Result<UserRegistry, UserRegistr
     }
     file.registry.validate()?;
     Ok(file.registry)
+}
+
+/// Loads and verifies a registry snapshot against a pinned Founder public key.
+/// This is a read-only trust boundary; it does not grant mutation authority or
+/// provide sequence anti-rollback protection for a distributed replica.
+pub fn load_verified(
+    path: &Path,
+    trusted_founder_public_key: &[u8; 32],
+) -> Result<UserRegistry, UserRegistryError> {
+    let bytes = fs::read(path).map_err(|error| UserRegistryError::Io(error.to_string()))?;
+    load_verified_bytes(&bytes, trusted_founder_public_key)
+}
+
+/// Loads a registry only when its founder signature and internal invariants
+/// match the identity already installed on this node.
+pub fn load(path: &Path, founder: &Identity) -> Result<UserRegistry, UserRegistryError> {
+    let registry = load_verified(path, &founder.public.public_key)?;
+    if registry.founder_awe_id != founder.public.awe_id.to_hex() {
+        return Err(UserRegistryError::WrongFounder);
+    }
+    Ok(registry)
 }
 
 /// Loads an existing registry or creates the first founder-owned snapshot.
@@ -1199,6 +1225,43 @@ mod tests {
         bytes[index] ^= 1;
         fs::write(&path, bytes).unwrap();
         assert!(load(&path, &founder).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn signed_registry_verifies_with_pinned_founder_public_key() {
+        let founder = identity("founder");
+        let wrong_founder = identity("wrong-founder");
+        let alice = identity("alice-key");
+        let path = test_path("public-key-verification");
+        let mut registry = UserRegistry::new(&founder, 1);
+        register(&mut registry, &alice, "alice", 2);
+
+        save(&path, &registry, &founder).unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        // The follower-side verifier needs only the pinned public key.
+        assert_eq!(
+            load_verified_bytes(&bytes, &founder.public.public_key).unwrap(),
+            registry
+        );
+        assert_eq!(
+            load_verified(&path, &founder.public.public_key).unwrap(),
+            registry
+        );
+        assert_eq!(
+            load_verified_bytes(&bytes, &wrong_founder.public.public_key).unwrap_err(),
+            UserRegistryError::WrongFounder
+        );
+
+        let mut tampered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        tampered["registry"]["sequence"] = serde_json::json!(registry.sequence() + 1);
+        let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+        assert_eq!(
+            load_verified_bytes(&tampered_bytes, &founder.public.public_key).unwrap_err(),
+            UserRegistryError::InvalidStoreSignature
+        );
+
         fs::remove_file(path).unwrap();
     }
 
