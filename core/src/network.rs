@@ -1438,8 +1438,31 @@ impl Node {
             ));
         }
         let mut acknowledgements = Vec::with_capacity(payloads.len());
+        // The receiving Node charges Data messages at 1 + bytes / 4096 tokens.
+        // Keep this transfer below 75% of the configured per-peer refill rate,
+        // including the inbound handshake token, so large snapshots do not
+        // trip the receiver's abuse limiter while still leaving room for other
+        // control and application traffic.
+        let admission_budget = PEER_RATE_REFILL_PER_SECOND.saturating_mul(3) / 4;
+        let mut rate_window_started = Instant::now();
+        let mut admission_cost_in_window = 1u64; // inbound handshake
         for payload in payloads {
+            let admission_cost = 1u64.saturating_add((payload.len() / 4096) as u64);
+            if admission_cost > admission_budget {
+                return Err(NetworkError::Protocol(
+                    "confirmed batch message exceeds the paced peer admission budget".into(),
+                ));
+            }
+            if admission_cost_in_window.saturating_add(admission_cost) > admission_budget {
+                let remaining = Duration::from_secs(1).saturating_sub(rate_window_started.elapsed());
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
+                rate_window_started = Instant::now();
+                admission_cost_in_window = 0;
+            }
             acknowledgements.push(connection.send_data_roundtrip(stream, payload).await?);
+            admission_cost_in_window = admission_cost_in_window.saturating_add(admission_cost);
         }
         Ok(acknowledgements)
     }
