@@ -1494,8 +1494,10 @@ impl Node {
             }
             // Re-check both the authenticated peer admission and the caller's
             // current policy after pacing, immediately before each chunk.
-            self.authorize_peer(&connection.remote_id, &connection.remote_public_key)?;
             before_each_send(payload.len())?;
+            // Keep peer admission as the final synchronous guard before the
+            // write, so policy-lock contention cannot widen the revocation gap.
+            self.authorize_peer(&connection.remote_id, &connection.remote_public_key)?;
             acknowledgements.push(connection.send_data_roundtrip(stream, payload).await?);
             admission_cost_in_window = admission_cost_in_window.saturating_add(admission_cost);
         }
