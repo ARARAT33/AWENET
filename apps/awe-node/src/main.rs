@@ -16,7 +16,7 @@ use awep2p_core::marketplace_sync::{
     self as marketplace_sync, RemoteCatalog, MARKETPLACE_SYNC_STREAM,
 };
 use awep2p_core::messenger::format_uid;
-use awep2p_core::network::{format_node_descriptor, Node};
+use awep2p_core::network::{format_node_descriptor, NetworkError, Node};
 use awep2p_core::network_control::{self, NetworkAction, NetworkControlError, NetworkControlPlane};
 use awep2p_core::network_control_sync::{
     self as network_control_sync, NetworkControlSyncMessage, SnapshotAck, SnapshotAckStatus,
@@ -474,11 +474,22 @@ fn spawn_network_control_sync_loop(
                 }
 
                 if sent_all {
+                    let batch_policy = Arc::clone(&policy);
                     match node
-                        .send_to_peer_confirmed_batch(
+                        .send_to_peer_confirmed_batch_with_guard(
                             &peer.awe_id,
                             NETWORK_CONTROL_SYNC_STREAM,
                             payloads,
+                            move |payload_len| {
+                                let latest_policy = current_policy(&batch_policy);
+                                if latest_policy.allows_stream(NETWORK_CONTROL_SYNC_STREAM)
+                                    && latest_policy.allows_message(payload_len)
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(NetworkError::PolicyDenied)
+                                }
+                            },
                         )
                         .await
                     {
