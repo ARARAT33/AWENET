@@ -2055,6 +2055,27 @@ mod tests {
             let _ = impostor_for_listener.listen().await;
         });
 
+        // The test intentionally inserts a peer record without calling
+        // bootstrap(), so it must wait for the listener to bind before the
+        // first outbound connection. Otherwise a fast CI runner can observe
+        // ConnectionRefused instead of the authenticated identity mismatch
+        // this test is meant to verify.
+        let listener_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match TcpStream::connect(address).await {
+                Ok(stream) => {
+                    drop(stream);
+                    break;
+                }
+                Err(_) if tokio::time::Instant::now() < listener_deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => {
+                    panic!("impostor listener did not bind at {address}: {error}");
+                }
+            }
+        }
+
         let target = Identity::generate(Username::new("batch-target").unwrap());
         let client = Node::new(
             Identity::generate(Username::new("batch-address-client").unwrap()),
