@@ -54,6 +54,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+fn data_admission_cost(payload_len: usize) -> u64 {
+    1u64.saturating_add((payload_len / 4096) as u64)
+}
+
 #[derive(Debug, Error)]
 pub enum NetworkError {
     #[error("I/O error: {0}")]
@@ -1048,7 +1052,7 @@ impl Node {
                         Control::Ping { .. } | Control::Pong { .. } => 1,
                         Control::FindNode { .. } => 4,
                         Control::Nodes { records } => 4 + records.len() as u64,
-                        Control::Data { payload, .. } => 1 + (payload.len() as u64 / 4096),
+                        Control::Data { payload, .. } => data_admission_cost(payload.len()),
                         Control::DataAck { .. } => 1,
                         Control::Hello { .. } => PEER_RATE_CAPACITY + 1,
                     };
@@ -1454,7 +1458,7 @@ impl Node {
         let mut rate_window_started = Instant::now();
         let mut admission_cost_in_window = 1u64; // inbound handshake
         for payload in payloads {
-            let admission_cost = 1u64.saturating_add((payload.len() / 4096) as u64);
+            let admission_cost = data_admission_cost(payload.len());
             if admission_cost > admission_budget {
                 return Err(NetworkError::Protocol(
                     "confirmed batch message exceeds the paced peer admission budget".into(),
@@ -2108,6 +2112,15 @@ mod tests {
         assert!(impostor.take_inbox().is_empty());
 
         listener_task.abort();
+    }
+
+    #[test]
+    fn data_admission_cost_uses_the_same_four_kibibyte_buckets_for_sender_and_receiver() {
+        assert_eq!(data_admission_cost(0), 1);
+        assert_eq!(data_admission_cost(4095), 1);
+        assert_eq!(data_admission_cost(4096), 2);
+        assert_eq!(data_admission_cost(12 * 1024), 4);
+        assert_eq!(data_admission_cost(24 * 1024 + 512), 7);
     }
 
     #[test]
