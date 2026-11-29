@@ -78,6 +78,8 @@ pub enum NetworkError {
     PeerNotAdmitted,
     #[error("peer admission policy is unavailable")]
     PeerAdmissionPolicyUnavailable,
+    #[error("message is not allowed by the current local network policy")]
+    PolicyDenied,
 }
 
 impl NetworkError {
@@ -1427,6 +1429,23 @@ impl Node {
         stream: u32,
         payloads: Vec<Vec<u8>>,
     ) -> Result<Vec<std::time::Duration>, NetworkError> {
+        self.send_to_peer_confirmed_batch_with_guard(peer_id, stream, payloads, |_| Ok(()))
+            .await
+    }
+
+    /// Sends a confirmed batch while re-evaluating a caller-owned policy before
+    /// every message. This lets long transfers stop promptly when stream or
+    /// message-size policy changes after the batch has started.
+    pub async fn send_to_peer_confirmed_batch_with_guard<F>(
+        &self,
+        peer_id: &[u8; 32],
+        stream: u32,
+        payloads: Vec<Vec<u8>>,
+        mut before_each_send: F,
+    ) -> Result<Vec<std::time::Duration>, NetworkError>
+    where
+        F: FnMut(usize) -> Result<(), NetworkError>,
+    {
         if payloads.is_empty() {
             return Ok(Vec::new());
         }
@@ -1473,11 +1492,10 @@ impl Node {
                 rate_window_started = Instant::now();
                 admission_cost_in_window = 0;
             }
-            // A batch can take a long time for a large snapshot. Re-check
-            // the local admission policy immediately before every chunk so a
-            // revoked peer cannot keep receiving the remainder of an in-flight
-            // transfer.
+            // Re-check both the authenticated peer admission and the caller's
+            // current policy after pacing, immediately before each chunk.
             self.authorize_peer(&connection.remote_id, &connection.remote_public_key)?;
+            before_each_send(payload.len())?;
             acknowledgements.push(connection.send_data_roundtrip(stream, payload).await?);
             admission_cost_in_window = admission_cost_in_window.saturating_add(admission_cost);
         }
@@ -2193,6 +2211,71 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, NetworkError::PeerNotAdmitted));
         assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let received = server.take_inbox();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].1, 204);
+        assert_eq!(received[0].2, b"first-chunk");
+
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn confirmed_batch_stops_sending_when_live_policy_guard_denies_next_chunk() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let server = Node::new(
+            Identity::generate(Username::new("policy-guard-server").unwrap()),
+            address,
+        );
+        let server_for_listener = server.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = server_for_listener.listen().await;
+        });
+        wait_for_listener(address).await;
+
+        let client = Node::new(
+            Identity::generate(Username::new("policy-guard-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let server_id = *server.identity.public.awe_id.as_bytes();
+        client.peers.write().await.insert(
+            server_id,
+            PeerRecord {
+                awe_id: server_id,
+                public_key: server.identity.public.public_key,
+                addresses: vec![address],
+                protocol_version: VERSION,
+                last_seen_unix: now(),
+            },
+        );
+
+        // Simulate a policy change between the first and second chunk. The
+        // already-delivered prefix is not a valid snapshot and the second
+        // chunk must never enter the receiver's inbox.
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guard_checks = Arc::clone(&checks);
+        let error = client
+            .send_to_peer_confirmed_batch_with_guard(
+                &server_id,
+                204,
+                vec![b"first-chunk".to_vec(), b"policy-revoked".to_vec()],
+                move |_payload_len| {
+                    let check =
+                        guard_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if check == 0 {
+                        Ok(())
+                    } else {
+                        Err(NetworkError::PolicyDenied)
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NetworkError::PolicyDenied));
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let received = server.take_inbox();
         assert_eq!(received.len(), 1);
