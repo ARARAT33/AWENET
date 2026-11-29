@@ -280,6 +280,19 @@ impl SnapshotAssembler {
             .unwrap_or(0)
     }
 
+    /// Discard an incomplete transfer after the inactivity TTL, even when no
+    /// later chunk arrives to trigger the normal push-path expiry check.
+    pub fn expire_if_stale(&mut self, now: Instant) -> bool {
+        if self.pending.as_ref().is_some_and(|pending| {
+            now.saturating_duration_since(pending.last_updated) > TRANSFER_TTL
+        }) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn push_chunk(
         &mut self,
         sender: &[u8; 32],
@@ -324,11 +337,7 @@ impl SnapshotAssembler {
             return Err(NetworkControlSyncError::InvalidChunkMetadata);
         }
 
-        if self.pending.as_ref().is_some_and(|pending| {
-            now.saturating_duration_since(pending.last_updated) > TRANSFER_TTL
-        }) {
-            self.pending = None;
-        }
+        self.expire_if_stale(now);
 
         let same_transfer = self.pending.as_ref().is_some_and(|pending| {
             pending.sequence == chunk.sequence
@@ -447,6 +456,31 @@ mod tests {
         assert_eq!(complete.snapshot_digest, [9; 32]);
         assert_eq!(complete.bytes, bytes);
         assert_eq!(assembler.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn incomplete_transfer_expires_without_requiring_another_chunk() {
+        let bytes = vec![0x5a; SYNC_CHUNK_BYTES + 17];
+        let chunks = chunks(&bytes);
+        let sender = [1; 32];
+        let started = Instant::now();
+        let mut assembler = SnapshotAssembler::default();
+
+        assembler
+            .push_chunk(&sender, &sender, &chunks[0], started)
+            .unwrap();
+        assert_eq!(assembler.pending_bytes(), SYNC_CHUNK_BYTES);
+
+        assert!(!assembler.expire_if_stale(started + TRANSFER_TTL));
+        assert_eq!(assembler.pending_bytes(), SYNC_CHUNK_BYTES);
+
+        assert!(assembler.expire_if_stale(
+            started + TRANSFER_TTL + Duration::from_millis(1)
+        ));
+        assert_eq!(assembler.pending_bytes(), 0);
+        assert!(!assembler.expire_if_stale(
+            started + TRANSFER_TTL + Duration::from_secs(1)
+        ));
     }
 
     #[test]
