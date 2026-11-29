@@ -1399,6 +1399,11 @@ impl Node {
             .and_then(|peer| peer.addresses.first().copied())
             .ok_or_else(|| NetworkError::Protocol("peer address is unknown".into()))?;
         let mut connection = self.connect(address).await?;
+        if connection.remote_id != *peer_id {
+            return Err(NetworkError::Protocol(
+                "authenticated endpoint does not match requested peer ID".into(),
+            ));
+        }
         connection.send_data_roundtrip(stream, payload).await
     }
 
@@ -1427,6 +1432,11 @@ impl Node {
             .and_then(|peer| peer.addresses.first().copied())
             .ok_or_else(|| NetworkError::Protocol("peer address is unknown".into()))?;
         let mut connection = self.connect(address).await?;
+        if connection.remote_id != *peer_id {
+            return Err(NetworkError::Protocol(
+                "authenticated endpoint does not match requested peer ID".into(),
+            ));
+        }
         let mut acknowledgements = Vec::with_capacity(payloads.len());
         for payload in payloads {
             acknowledgements.push(connection.send_data_roundtrip(stream, payload).await?);
@@ -1991,6 +2001,67 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn confirmed_sends_reject_a_peer_address_that_resolves_to_another_identity() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let impostor = Node::new(
+            Identity::generate(Username::new("batch-impostor").unwrap()),
+            address,
+        );
+        let impostor_for_listener = impostor.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = impostor_for_listener.listen().await;
+        });
+
+        let target = Identity::generate(Username::new("batch-target").unwrap());
+        let client = Node::new(
+            Identity::generate(Username::new("batch-address-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        client.peers.write().await.insert(
+            *target.public.awe_id.as_bytes(),
+            PeerRecord {
+                awe_id: *target.public.awe_id.as_bytes(),
+                public_key: target.public.public_key,
+                addresses: vec![address],
+                protocol_version: VERSION,
+                last_seen_unix: now(),
+            },
+        );
+
+        let batch_error = client
+            .send_to_peer_confirmed_batch(
+                target.public.awe_id.as_bytes(),
+                204,
+                vec![b"must-not-leak".to_vec()],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            batch_error,
+            NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
+        ));
+
+        let single_error = client
+            .send_to_peer_confirmed(
+                target.public.awe_id.as_bytes(),
+                204,
+                b"must-not-leak".to_vec(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            single_error,
+            NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
+        ));
+        assert!(impostor.take_inbox().is_empty());
 
         listener_task.abort();
     }
