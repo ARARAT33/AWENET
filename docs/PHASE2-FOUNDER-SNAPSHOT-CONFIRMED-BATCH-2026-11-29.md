@@ -59,3 +59,11 @@ of continuing under the policy snapshot captured when the batch began. The
 receiver independently checks its current policy before accepting each chunk.
 The partial prefix cannot be applied because the assembler requires every
 chunk and the complete transfer digest before snapshot verification.
+
+## Fail-closed policy lock handling
+
+The Founder sender, inbound sync dispatcher, policy refresh task, and autonomous
+repair task all use the same `current_policy` accessor. If the policy mutex is
+poisoned, it returns a disabled policy instead of falling back to permissive
+defaults. This prevents a lock failure from silently re-enabling network-control
+snapshot traffic or other policy-governed work.
