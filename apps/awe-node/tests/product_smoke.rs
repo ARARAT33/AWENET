@@ -3171,11 +3171,26 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
         };
         // The fixture's initial admission is deliberately timestamped at
         // initial_time + 2; do not sign a follow-up mutation before that commit.
+        // Runtime peer telemetry may have advanced the live Founder control
+        // timestamp after this fixture was created. Read the actual product
+        // state and sign slightly ahead of its server clock (within the
+        // control plane's bounded future-skew allowance) so the test exercises
+        // replication rather than racing a background telemetry mutation.
+        let founder_before_mutation: serde_json::Value =
+            serde_json::from_str(&get(&founder_ui, "/api/network/control"))
+                .expect("Founder network-control state before mutation");
+        let current_updated_at = founder_before_mutation["updated_at_unix"]
+            .as_u64()
+            .expect("Founder control timestamp");
+        let server_time = founder_before_mutation["server_time_unix"]
+            .as_u64()
+            .expect("Founder server time");
         let update_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
             .as_secs()
-            .max(control.updated_at_unix());
+            .max(current_updated_at.saturating_add(1))
+            .max(server_time.saturating_add(2));
         let mutation_message = control
             .signing_message(&action, update_at)
             .expect("build live Founder mutation");
