@@ -28,6 +28,8 @@ acknowledgement and retries after its bounded backoff. Re-sending identical
 chunks is safe for the bounded assembler: identical duplicate chunks do not
 change the reassembled bytes.
 
+The receiver's current Data admission cost is 1 + floor(serialized_payload_bytes / 4096), with a configured refill of 128 tokens/second. The batch sender reserves a 96-token/second budget (75%) and includes the new inbound handshake in its first window. A full 12 KiB snapshot chunk is hex-encoded in the message, so the effective chunk rate is roughly 13 messages/second; a maximum 16 MiB snapshot can therefore take about 105 seconds plus network round-trip time. The assembler timeout is an inactivity timeout, so a steadily progressing transfer remains live.
+
 The transport acknowledgement is not proof that the snapshot was applied.
 Only the separate verified application acknowledgement establishes that.
 This remains one-way, single-Founder replication; it is not consensus or
