@@ -3171,12 +3171,43 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
         };
         // The fixture's initial admission is deliberately timestamped at
         // initial_time + 2; do not sign a follow-up mutation before that commit.
+        // Runtime peer telemetry may have advanced the live Founder control
+        // timestamp after this fixture was created. Read the actual product
+        // state and sign slightly ahead of its server clock (within the
+        // control plane's bounded future-skew allowance) so the test exercises
+        // replication rather than racing a background telemetry mutation.
+        let founder_before_mutation: serde_json::Value =
+            serde_json::from_str(&get(&founder_ui, "/api/network/control"))
+                .expect("Founder network-control state before mutation");
+        let server_time = founder_before_mutation["server_time_unix"]
+            .as_u64()
+            .expect("Founder server time");
+        let live_snapshot_bytes =
+            fs::read(&founder_snapshot_path).expect("read live Founder snapshot");
+        let live_control = network_control::load_verified_snapshot_bytes(
+            &live_snapshot_bytes,
+            &founder.public.public_key,
+        )
+        .expect("verify live Founder snapshot")
+        .control()
+        .clone();
+        assert_eq!(
+            founder_before_mutation["sequence"].as_u64(),
+            Some(live_control.sequence()),
+            "Founder API and durable signed snapshot must agree on sequence"
+        );
+        assert_eq!(
+            founder_before_mutation["updated_at_unix"].as_u64(),
+            Some(live_control.updated_at_unix()),
+            "Founder API and durable signed snapshot must agree on timestamp"
+        );
         let update_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
             .as_secs()
-            .max(control.updated_at_unix());
-        let mutation_message = control
+            .max(live_control.updated_at_unix().saturating_add(1))
+            .max(server_time.saturating_add(2));
+        let mutation_message = live_control
             .signing_message(&action, update_at)
             .expect("build live Founder mutation");
         let response = post_bearer(

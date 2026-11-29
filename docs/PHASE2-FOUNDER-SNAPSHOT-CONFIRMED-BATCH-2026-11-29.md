@@ -49,3 +49,29 @@ transport send and waits for the Founder's DataAck. This does not replace the
 application acknowledgement: the Founder still accepts only the matching
 `applied`, `already_current`, or `rejected` message for the pending sequence
 and snapshot digest.
+
+## Live policy changes during a batch
+
+The sender re-reads the current local NetworkPolicy after each pacing wait and
+immediately before every chunk. Disabling stream 204 or lowering the message
+limit therefore stops the remaining chunks of an in-flight snapshot instead
+of continuing under the policy snapshot captured when the batch began. The
+receiver independently checks its current policy before accepting each chunk.
+The partial prefix cannot be applied because the assembler requires every
+chunk and the complete transfer digest before snapshot verification.
+
+## Fail-closed policy lock handling
+
+The Founder sender, inbound sync dispatcher, policy refresh task, and autonomous
+repair task all use the same `current_policy` accessor. If the policy mutex is
+poisoned, it returns a disabled policy instead of falling back to permissive
+defaults. This prevents a lock failure from silently re-enabling network-control
+snapshot traffic or other policy-governed work.
+
+## Incomplete-transfer cleanup
+
+The follower dispatcher checks the assembler's inactivity deadline on every
+dispatch cycle, not only when another chunk arrives. A revoked sender, a
+mid-transfer policy change, or a lost connection therefore releases partial
+reassembly memory after the 60-second inactivity TTL even if the Founder never
+retries. The 16 MiB per-follower cap remains in force.
