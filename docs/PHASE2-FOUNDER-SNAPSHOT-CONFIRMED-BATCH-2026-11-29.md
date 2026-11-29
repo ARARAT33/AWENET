@@ -49,3 +49,13 @@ transport send and waits for the Founder's DataAck. This does not replace the
 application acknowledgement: the Founder still accepts only the matching
 `applied`, `already_current`, or `rejected` message for the pending sequence
 and snapshot digest.
+
+## Live policy changes during a batch
+
+The sender re-reads the current local NetworkPolicy after each pacing wait and
+immediately before every chunk. Disabling stream 204 or lowering the message
+limit therefore stops the remaining chunks of an in-flight snapshot instead
+of continuing under the policy snapshot captured when the batch began. The
+receiver independently checks its current policy before accepting each chunk.
+The partial prefix cannot be applied because the assembler requires every
+chunk and the complete transfer digest before snapshot verification.
