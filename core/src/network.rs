@@ -2263,8 +2263,7 @@ mod tests {
                 204,
                 vec![b"first-chunk".to_vec(), b"policy-revoked".to_vec()],
                 move |_payload_len| {
-                    let check =
-                        guard_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let check = guard_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if check == 0 {
                         Ok(())
                     } else {
