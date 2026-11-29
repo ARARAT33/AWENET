@@ -450,8 +450,6 @@ fn spawn_network_control_sync_loop(
                     );
                     continue;
                 }
-                last_attempts.insert(peer.awe_id, (sequence, digest, std::time::Instant::now()));
-
                 let mut payloads = Vec::with_capacity(messages.len());
                 let mut sent_all = true;
                 for message in &messages {
@@ -500,6 +498,10 @@ fn spawn_network_control_sync_loop(
                         }
                     }
                 }
+
+                // Start retry backoff after the complete delivery attempt, not
+                // before it: a maximum-size paced snapshot can take over a minute.
+                last_attempts.insert(peer.awe_id, (sequence, digest, std::time::Instant::now()));
 
                 if sent_all {
                     eprintln!(
