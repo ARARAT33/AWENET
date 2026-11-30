@@ -1370,7 +1370,7 @@ mod tests {
     fn bounded_registry_file_read_detects_growth_past_limit() {
         let path = test_path("bounded-read");
         fs::write(&path, b"12345678").unwrap();
-        assert_eq!(read_bounded_file(&path, 8).unwrap(), b"12345678");
+        assert_eq!(read_bounded_file(&path, 8).unwrap(), b"12345678".to_vec());
 
         fs::write(&path, b"123456789").unwrap();
         assert_eq!(
