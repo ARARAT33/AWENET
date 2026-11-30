@@ -31,7 +31,7 @@ dropped before the cache-miss branch acquires the write lock.
 
 ## Regression coverage
 
-- Put a two-second timeout around the previously hanging uncached-send mismatch assertion,
+- Put a five-second timeout around the previously hanging uncached-send mismatch assertion,
   so a future lock regression fails explicitly rather than hanging the whole workspace suite.
 - Add a real two-Node test that sends data to a peer absent from the active-connection cache,
   verifies delivery in the receiver inbox, and verifies the new connection is cached.
