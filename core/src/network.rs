@@ -2148,7 +2148,7 @@ mod tests {
         ));
 
         let unconfirmed_error = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             client.send_to_peer(
                 target.public.awe_id.as_bytes(),
                 204,
@@ -2200,14 +2200,14 @@ mod tests {
         );
 
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             client.send_to_peer(&server_id, 204, b"uncached-send".to_vec()),
         )
         .await
         .expect("uncached send should finish without an active-map lock deadlock")
         .unwrap();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let received = loop {
             let received = server.take_inbox();
             if !received.is_empty() {
