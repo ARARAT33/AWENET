@@ -1347,7 +1347,14 @@ impl Node {
             .acquire()
             .await
             .map_err(|_| NetworkError::Protocol("outbound limiter closed".into()))?;
-        let connection = if let Some(connection) = self.active.read().await.get(peer_id).cloned() {
+        // End the read-guard scope before the cache-miss path acquires the
+        // write lock. Keeping the guard in the if-let scrutinee can deadlock
+        // because its temporary lifetime may extend through the else branch.
+        let existing_connection = {
+            let active = self.active.read().await;
+            active.get(peer_id).cloned()
+        };
+        let connection = if let Some(connection) = existing_connection {
             connection
         } else {
             let address = self
@@ -2140,19 +2147,82 @@ mod tests {
             NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
         ));
 
-        let unconfirmed_error = client
-            .send_to_peer(
+        let unconfirmed_error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_to_peer(
                 target.public.awe_id.as_bytes(),
                 204,
                 b"must-not-leak".to_vec(),
-            )
-            .await
-            .unwrap_err();
+            ),
+        )
+        .await
+        .expect("uncached send must not deadlock while caching its connection")
+        .unwrap_err();
         assert!(matches!(
             unconfirmed_error,
             NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
         ));
         assert!(impostor.take_inbox().is_empty());
+
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn send_to_peer_establishes_and_caches_an_uncached_connection() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let server = Node::new(
+            Identity::generate(Username::new("uncached-send-server").unwrap()),
+            address,
+        );
+        let server_for_listener = server.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = server_for_listener.listen().await;
+        });
+        wait_for_listener(address).await;
+
+        let client = Node::new(
+            Identity::generate(Username::new("uncached-send-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let server_id = *server.identity.public.awe_id.as_bytes();
+        client.peers.write().await.insert(
+            server_id,
+            PeerRecord {
+                awe_id: server_id,
+                public_key: server.identity.public.public_key,
+                addresses: vec![address],
+                protocol_version: VERSION,
+                last_seen_unix: now(),
+            },
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_to_peer(&server_id, 204, b"uncached-send".to_vec()),
+        )
+        .await
+        .expect("uncached send should finish without an active-map lock deadlock")
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let received = loop {
+            let received = server.take_inbox();
+            if !received.is_empty() {
+                break received;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not receive the uncached send"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].1, 204);
+        assert_eq!(received[0].2, b"uncached-send");
+        assert!(client.active.read().await.contains_key(&server_id));
 
         listener_task.abort();
     }

@@ -192,12 +192,16 @@ fn refresh_network_control_once(
         .map_err(anyhow::Error::msg)
 }
 
+struct NetworkControlSnapshotApplyContext<'a> {
+    path: &'a std::path::Path,
+    checkpoint_path: &'a std::path::Path,
+    trusted_founder_public_key: &'a [u8; 32],
+    local_node_identity: &'a Identity,
+    control: &'a NetworkControlState,
+}
+
 fn apply_network_control_snapshot_bytes(
-    path: &std::path::Path,
-    checkpoint_path: &std::path::Path,
-    trusted_founder_public_key: &[u8; 32],
-    local_node_identity: &Identity,
-    control: &NetworkControlState,
+    context: NetworkControlSnapshotApplyContext<'_>,
     expected_sequence: u64,
     expected_digest: [u8; 32],
     bytes: &[u8],
@@ -206,20 +210,21 @@ fn apply_network_control_snapshot_bytes(
         bytes,
         expected_sequence,
         expected_digest,
-        trusted_founder_public_key,
+        context.trusted_founder_public_key,
     )
     .map_err(anyhow::Error::msg)?;
 
-    let mut active = control
+    let mut active = context
+        .control
         .lock()
         .map_err(|_| anyhow::anyhow!("network control state lock is poisoned"))?;
     active
         .replace_with_verified_snapshot_and_checkpoint_from_bytes(
-            path,
+            context.path,
             bytes,
-            checkpoint_path,
-            trusted_founder_public_key,
-            local_node_identity,
+            context.checkpoint_path,
+            context.trusted_founder_public_key,
+            context.local_node_identity,
         )
         .map_err(anyhow::Error::msg)
 }
@@ -4820,11 +4825,13 @@ async fn run_product() -> Result<()> {
                                     let bytes = completed.bytes;
                                     let applied = tokio::task::spawn_blocking(move || {
                                         apply_network_control_snapshot_bytes(
-                                            &path,
-                                            &checkpoint_path,
-                                            &trusted_key,
-                                            local_identity.as_ref(),
-                                            &active_control,
+                                            NetworkControlSnapshotApplyContext {
+                                                path: &path,
+                                                checkpoint_path: &checkpoint_path,
+                                                trusted_founder_public_key: &trusted_key,
+                                                local_node_identity: local_identity.as_ref(),
+                                                control: &active_control,
+                                            },
                                             sequence,
                                             snapshot_digest,
                                             &bytes,
