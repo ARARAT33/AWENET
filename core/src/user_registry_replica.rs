@@ -26,7 +26,9 @@ pub enum UserRegistryReplicaError {
     WrongFounder,
     #[error("User Registry replica checkpoint belongs to another local Node")]
     WrongNode,
-    #[error("User Registry replica checkpoint is missing; explicitly bootstrap this follower once")]
+    #[error(
+        "User Registry replica checkpoint is missing; explicitly bootstrap this follower once"
+    )]
     CheckpointMissing,
     #[error("User Registry bootstrap marker exists without its checkpoint; refusing implicit re-bootstrap")]
     CheckpointBootstrapConsumed,
@@ -117,7 +119,12 @@ impl UserRegistryReplica {
             // If this marker is written but checkpoint creation is interrupted,
             // a later startup cannot silently enroll again.
             save_anchor(&marker_path, &payload, MARKER_CONTEXT, local_node_identity)?;
-            save_anchor(checkpoint_path, &payload, CHECKPOINT_CONTEXT, local_node_identity)?;
+            save_anchor(
+                checkpoint_path,
+                &payload,
+                CHECKPOINT_CONTEXT,
+                local_node_identity,
+            )?;
             return Ok(Self {
                 registry: candidate.registry,
                 snapshot_digest: candidate.digest,
@@ -138,10 +145,20 @@ impl UserRegistryReplica {
 
         // The marker is advanced first so it can repair a lagging checkpoint.
         if !marker_matches {
-            save_anchor(&marker_path, &expected_payload, MARKER_CONTEXT, local_node_identity)?;
+            save_anchor(
+                &marker_path,
+                &expected_payload,
+                MARKER_CONTEXT,
+                local_node_identity,
+            )?;
         }
         if !checkpoint_matches {
-            save_anchor(checkpoint_path, &expected_payload, CHECKPOINT_CONTEXT, local_node_identity)?;
+            save_anchor(
+                checkpoint_path,
+                &expected_payload,
+                CHECKPOINT_CONTEXT,
+                local_node_identity,
+            )?;
         }
 
         Ok(Self {
@@ -216,7 +233,12 @@ impl UserRegistryReplica {
         save_anchor(&marker_path, &payload, MARKER_CONTEXT, local_node_identity)?;
         crate::storage::save_manifest(snapshot_path, snapshot_bytes)
             .map_err(|error| UserRegistryReplicaError::Io(error.to_string()))?;
-        save_anchor(checkpoint_path, &payload, CHECKPOINT_CONTEXT, local_node_identity)?;
+        save_anchor(
+            checkpoint_path,
+            &payload,
+            CHECKPOINT_CONTEXT,
+            local_node_identity,
+        )?;
 
         self.registry = candidate.registry;
         self.snapshot_digest = candidate.digest;
@@ -316,8 +338,8 @@ fn anchor_signing_bytes(
     context: &[u8],
     payload: &str,
 ) -> Result<Vec<u8>, UserRegistryReplicaError> {
-    let payload_len = u64::try_from(payload.len())
-        .map_err(|_| UserRegistryReplicaError::AnchorTooLarge)?;
+    let payload_len =
+        u64::try_from(payload.len()).map_err(|_| UserRegistryReplicaError::AnchorTooLarge)?;
     let mut bytes = Vec::with_capacity(context.len() + 8 + payload.len());
     bytes.extend_from_slice(context);
     bytes.extend_from_slice(&payload_len.to_be_bytes());
@@ -388,7 +410,10 @@ fn load_anchor(
 
 fn read_required_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, UserRegistryReplicaError> {
     read_optional_bounded(path, limit)?.ok_or_else(|| {
-        UserRegistryReplicaError::Io(format!("required snapshot does not exist: {}", path.display()))
+        UserRegistryReplicaError::Io(format!(
+            "required snapshot does not exist: {}",
+            path.display()
+        ))
     })
 }
 
