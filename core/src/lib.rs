@@ -126,6 +126,7 @@ pub mod trust;
 pub mod update;
 pub mod user_auth;
 pub mod user_registry;
+pub mod user_registry_replica;
 pub mod verifier_net;
 pub mod verifier_transport;
 pub mod webauthn;
