@@ -321,7 +321,12 @@ fn checked_marker_path(
     checkpoint_path: &Path,
 ) -> Result<std::path::PathBuf, UserRegistryReplicaError> {
     let marker = marker_path(checkpoint_path);
-    if marker.as_path() == checkpoint_path {
+    let checkpoint_uses_marker_suffix = checkpoint_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name == "bootstrap.json" || name.ends_with(".bootstrap.json"))
+        .unwrap_or(false);
+    if marker.as_path() == checkpoint_path || checkpoint_uses_marker_suffix {
         return Err(UserRegistryReplicaError::AnchorPathCollision);
     }
     Ok(marker)
