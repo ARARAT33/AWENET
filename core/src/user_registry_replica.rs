@@ -40,6 +40,8 @@ pub enum UserRegistryReplicaError {
     SnapshotEquivocation,
     #[error("User Registry replica anchor exceeds its maximum file size")]
     AnchorTooLarge,
+    #[error("User Registry checkpoint and bootstrap marker paths must be different")]
+    AnchorPathCollision,
     #[error("User Registry replica serialization failed: {0}")]
     Serialization(String),
     #[error("User Registry replica storage failed: {0}")]
@@ -88,7 +90,7 @@ impl UserRegistryReplica {
     ) -> Result<Self, UserRegistryReplicaError> {
         let snapshot_bytes = read_required_bounded(snapshot_path, MAX_USER_REGISTRY_FILE_BYTES)?;
         let candidate = verify_snapshot(&snapshot_bytes, trusted_founder_public_key)?;
-        let marker_path = marker_path(checkpoint_path);
+        let marker_path = checked_marker_path(checkpoint_path)?;
         let marker = load_anchor(
             &marker_path,
             MARKER_CONTEXT,
@@ -315,6 +317,16 @@ fn marker_path(checkpoint_path: &Path) -> std::path::PathBuf {
     checkpoint_path.with_extension("bootstrap.json")
 }
 
+fn checked_marker_path(
+    checkpoint_path: &Path,
+) -> Result<std::path::PathBuf, UserRegistryReplicaError> {
+    let marker = marker_path(checkpoint_path);
+    if marker == checkpoint_path {
+        return Err(UserRegistryReplicaError::AnchorPathCollision);
+    }
+    Ok(marker)
+}
+
 fn checkpoint_high_water(
     checkpoint: &AnchorPayload,
     marker: Option<&AnchorPayload>,
@@ -487,6 +499,15 @@ mod tests {
         registry
             .register(username, &user.public.public_key, &user.sign(&message), at)
             .unwrap();
+    }
+
+    #[test]
+    fn checkpoint_and_marker_paths_must_not_alias() {
+        let path = Path::new("user-registry.bootstrap.json");
+        assert_eq!(
+            checked_marker_path(path),
+            Err(UserRegistryReplicaError::AnchorPathCollision)
+        );
     }
 
     #[test]
