@@ -30,7 +30,7 @@ The new `user_registry_replica` module adds a follower-side durable store:
 
 ## Validation added
 
-Five tests cover explicit bootstrap, durable newer-snapshot application and
+Six tests cover explicit bootstrap, durable newer-snapshot application and
 restart rollback rejection, same-sequence equivocation, independent single-anchor
 rollback repair, and local-Node binding / consumed bootstrap-marker rejection.
 
