@@ -321,7 +321,7 @@ fn checked_marker_path(
     checkpoint_path: &Path,
 ) -> Result<std::path::PathBuf, UserRegistryReplicaError> {
     let marker = marker_path(checkpoint_path);
-    if marker == checkpoint_path {
+    if marker.as_path() == checkpoint_path {
         return Err(UserRegistryReplicaError::AnchorPathCollision);
     }
     Ok(marker)
