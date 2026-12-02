@@ -554,7 +554,7 @@ mod tests {
         assert_eq!(restored, replica);
 
         let _ = fs::remove_file(snapshot_path);
-        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(&checkpoint_path);
         let _ = fs::remove_file(marker_path(&checkpoint_path));
     }
 
@@ -615,7 +615,7 @@ mod tests {
         );
 
         let _ = fs::remove_file(snapshot_path);
-        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(&checkpoint_path);
         let _ = fs::remove_file(marker_path(&checkpoint_path));
     }
 
@@ -669,7 +669,7 @@ mod tests {
         );
 
         let _ = fs::remove_file(snapshot_path);
-        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(&checkpoint_path);
         let _ = fs::remove_file(marker_path(&checkpoint_path));
     }
 
@@ -729,7 +729,7 @@ mod tests {
         assert_eq!(restored_again.sequence(), 2);
 
         let _ = fs::remove_file(snapshot_path);
-        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(&checkpoint_path);
         let _ = fs::remove_file(marker_path(&checkpoint_path));
     }
 
