@@ -50,3 +50,17 @@ or a network transport stream. No cross-node User Registry replication is
 claimed. Full filesystem rollback of both local anchors and the snapshot cannot
 be prevented by software-only files; production deployments need protected
 backup/host integrity or an external monotonic trust anchor.
+
+## Apply and retry semantics
+
+- `Ok(true)` means a newer snapshot was published and both anchors were
+  persisted.
+- `Ok(false)` means the same verified snapshot was already active; any
+  lagging marker or checkpoint is repaired before returning.
+- If snapshot and marker writes succeed but the checkpoint write fails, the
+  method returns the storage error while retaining the newer in-memory state.
+  Retrying the same snapshot repairs the checkpoint; a restart also repairs it
+  from the durable snapshot and marker.
+- If marker publication fails after the snapshot write, the in-memory state
+  remains unchanged. Retrying the newer snapshot or restarting can safely
+  advance the anchors from the Founder-verified snapshot.
