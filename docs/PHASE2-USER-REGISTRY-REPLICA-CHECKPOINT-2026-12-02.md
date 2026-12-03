@@ -22,17 +22,25 @@ The new `user_registry_replica` module adds a follower-side durable store:
   reuse the same registry sequence.
 - Detects rollback of either one anchor by using the higher valid anchor and
   repairing the lagging copy only after the snapshot matches that high-water mark.
-- Advances the marker before snapshot publication and the checkpoint after it.
-  If publication is interrupted, startup fails closed or repairs from the
-  higher signed anchor; the in-memory registry is changed only after all writes
-  succeed.
+- Validates that the snapshot, checkpoint and derived bootstrap-marker paths
+  are pairwise distinct, including normalized relative paths and existing
+  symlink aliases, before any read or write.
+- Publishes the verified snapshot first, then the bootstrap marker, then the
+  checkpoint. If a process stops before the marker, startup can accept the
+  newer Founder-signed snapshot and advance both anchors. If it stops after
+  the marker, startup repairs the lagging checkpoint.
+- Advances in-memory state after the snapshot and marker are durable. A retry
+  of the same sequence repairs a checkpoint left behind by an interrupted
+  write instead of returning early.
 - Reuses the existing atomic manifest writer; no dependency or lockfile change.
 
 ## Validation added
 
-Six tests cover explicit bootstrap, durable newer-snapshot application and
+Ten tests cover explicit bootstrap, durable newer-snapshot application and
 restart rollback rejection, same-sequence equivocation, independent single-anchor
-rollback repair, and local-Node binding / consumed bootstrap-marker rejection.
+rollback repair, local-Node binding / consumed bootstrap-marker rejection,
+snapshot/checkpoint/marker path collisions, recovery after snapshot-first
+publication, and same-snapshot checkpoint repair after a partial commit.
 
 ## Scope boundary
 
