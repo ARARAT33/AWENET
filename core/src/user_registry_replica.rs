@@ -34,8 +34,6 @@ pub enum UserRegistryReplicaError {
         "User Registry replica checkpoint is missing; explicitly bootstrap this follower once"
     )]
     CheckpointMissing,
-    #[error("User Registry bootstrap marker exists without its checkpoint; refusing implicit re-bootstrap")]
-    CheckpointBootstrapConsumed,
     #[error("User Registry replica checkpoint or bootstrap marker is inconsistent")]
     InvalidCheckpoint,
     #[error("User Registry snapshot is older than the accepted replica state")]
@@ -82,9 +80,10 @@ impl UserRegistryReplica {
     /// Loads a signed snapshot and checks it against this Node's durable
     /// anti-rollback anchors. First enrollment requires explicit bootstrap.
     ///
-    /// If the marker exists but the checkpoint is missing, startup fails
-    /// closed. If one anchor is older, the higher valid anchor is used and
-    /// the lagging anchor is repaired only after the snapshot matches it.
+    /// If the checkpoint is missing but the Node-signed marker is valid,
+    /// startup verifies the snapshot against that marker and repairs the
+    /// checkpoint without performing a new bootstrap. If one anchor is older,
+    /// the higher valid anchor is used and the lagging copy is repaired.
     pub fn load(
         snapshot_path: &Path,
         checkpoint_path: &Path,
@@ -109,9 +108,36 @@ impl UserRegistryReplica {
         )?;
 
         let Some(checkpoint) = checkpoint else {
-            if marker.is_some() {
-                return Err(UserRegistryReplicaError::CheckpointBootstrapConsumed);
+            if let Some(marker_payload) = marker.as_ref() {
+                // The marker is itself a valid local-Node-signed high-water
+                // anchor. Recover an interrupted bootstrap/checkpoint write
+                // from it, but never accept a snapshot below or forked at it.
+                validate_candidate_high_water(
+                    &candidate,
+                    marker_payload.sequence,
+                    &marker_payload.snapshot_digest,
+                )?;
+                let payload = anchor_payload(
+                    &candidate.registry,
+                    &candidate.digest,
+                    trusted_founder_public_key,
+                    local_node_identity,
+                )?;
+                if marker_payload != &payload {
+                    save_anchor(&marker_path, &payload, MARKER_CONTEXT, local_node_identity)?;
+                }
+                save_anchor(
+                    checkpoint_path,
+                    &payload,
+                    CHECKPOINT_CONTEXT,
+                    local_node_identity,
+                )?;
+                return Ok(Self {
+                    registry: candidate.registry,
+                    snapshot_digest: candidate.digest,
+                });
             }
+
             if !allow_checkpoint_bootstrap {
                 return Err(UserRegistryReplicaError::CheckpointMissing);
             }
@@ -122,8 +148,8 @@ impl UserRegistryReplica {
                 trusted_founder_public_key,
                 local_node_identity,
             )?;
-            // If this marker is written but checkpoint creation is interrupted,
-            // a later startup cannot silently enroll again.
+            // Explicit first bootstrap: marker is durable before checkpoint.
+            // If checkpoint creation is interrupted, the marker can recover it.
             save_anchor(&marker_path, &payload, MARKER_CONTEXT, local_node_identity)?;
             save_anchor(
                 checkpoint_path,
@@ -173,10 +199,9 @@ impl UserRegistryReplica {
         })
     }
 
-    /// Applies a newer Founder-signed snapshot. The marker is advanced before
-    /// the snapshot file and checkpoint. A crash therefore fails closed rather
-    /// than accepting an older signed registry. Memory changes only after all
-    /// durable writes succeed.
+    /// Applies a newer Founder-signed snapshot. The snapshot is published
+    /// before the marker and checkpoint so every interruption point can be
+    /// recovered from a valid signed snapshot plus the highest durable anchor.
     pub fn apply_snapshot_bytes(
         &mut self,
         snapshot_path: &Path,
@@ -206,12 +231,36 @@ impl UserRegistryReplica {
             trusted_founder_public_key,
             local_node_identity,
         )?;
-        let Some(checkpoint) = checkpoint else {
-            return if marker.is_some() {
-                Err(UserRegistryReplicaError::CheckpointBootstrapConsumed)
-            } else {
-                Err(UserRegistryReplicaError::CheckpointMissing)
-            };
+        let checkpoint = match checkpoint {
+            Some(checkpoint) => checkpoint,
+            None => {
+                let Some(marker_payload) = marker.as_ref() else {
+                    return Err(UserRegistryReplicaError::CheckpointMissing);
+                };
+                validate_candidate_high_water(
+                    &candidate,
+                    marker_payload.sequence,
+                    &marker_payload.snapshot_digest,
+                )?;
+                let current_payload = anchor_payload(
+                    &self.registry,
+                    &self.snapshot_digest,
+                    trusted_founder_public_key,
+                    local_node_identity,
+                )?;
+                if marker_payload != &current_payload {
+                    return Err(UserRegistryReplicaError::InvalidCheckpoint);
+                }
+                // Repair the missing mirror from the current in-memory state,
+                // which must already match the Node-signed marker.
+                save_anchor(
+                    checkpoint_path,
+                    &current_payload,
+                    CHECKPOINT_CONTEXT,
+                    local_node_identity,
+                )?;
+                current_payload
+            }
         };
 
         let (high_sequence, high_digest) = checkpoint_high_water(&checkpoint, marker.as_ref())?;
@@ -1093,7 +1142,7 @@ mod tests {
     }
 
     #[test]
-    fn consumed_bootstrap_marker_and_wrong_node_are_rejected() {
+    fn missing_checkpoint_recovers_from_node_bound_marker_and_wrong_node_is_rejected() {
         let founder = identity("replica-founder");
         let follower = identity("replica-follower");
         let other_follower = identity("replica-other-follower");
@@ -1123,20 +1172,73 @@ mod tests {
             UserRegistryReplicaError::InvalidCheckpoint
         );
 
+        let marker = marker_path(&checkpoint_path);
+        let marker_before = fs::read(&marker).unwrap();
         fs::remove_file(&checkpoint_path).unwrap();
-        assert_eq!(
-            UserRegistryReplica::load(
+
+        // A valid marker is a durable high-water anchor, not permission to
+        // silently bootstrap a new state. It can safely reconstruct the mirror.
+        let restored = UserRegistryReplica::load(
+            &snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            false,
+        )
+        .unwrap();
+        assert_eq!(restored.sequence(), 1);
+        assert!(checkpoint_path.exists());
+        assert_eq!(fs::read(&marker).unwrap(), marker_before);
+
+        let _ = fs::remove_file(snapshot_path);
+        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(marker);
+    }
+
+    #[test]
+    fn apply_snapshot_repairs_missing_checkpoint_from_marker_before_advancing() {
+        let founder = identity("replica-founder");
+        let follower = identity("replica-follower");
+        let user = identity("replica-user");
+        let mut registry = UserRegistry::new(&founder, 1);
+        let snapshot_path = temporary_path("apply-missing-checkpoint-snapshot");
+        let checkpoint_path = temporary_path("apply-missing-checkpoint-anchor");
+        fs::write(&snapshot_path, signed_snapshot(&registry, &founder)).unwrap();
+        let mut replica = UserRegistryReplica::load(
+            &snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            true,
+        )
+        .unwrap();
+
+        fs::remove_file(&checkpoint_path).unwrap();
+        register(&mut registry, &user, "replica-user", 2);
+        let newer_snapshot = signed_snapshot(&registry, &founder);
+        assert!(replica
+            .apply_snapshot_bytes(
                 &snapshot_path,
+                &newer_snapshot,
                 &checkpoint_path,
                 &founder.public.public_key,
                 &follower,
-                true,
             )
-            .unwrap_err(),
-            UserRegistryReplicaError::CheckpointBootstrapConsumed
-        );
+            .unwrap());
+        assert_eq!(replica.sequence(), 2);
+
+        let restored = UserRegistryReplica::load(
+            &snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            false,
+        )
+        .unwrap();
+        assert_eq!(restored.sequence(), 2);
 
         let _ = fs::remove_file(snapshot_path);
+        let _ = fs::remove_file(&checkpoint_path);
         let _ = fs::remove_file(marker_path(&checkpoint_path));
     }
 }
