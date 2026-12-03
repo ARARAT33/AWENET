@@ -10,7 +10,11 @@ use crate::{
     user_registry::{self, UserRegistry, UserRegistryError, MAX_USER_REGISTRY_FILE_BYTES},
 };
 use serde::{Deserialize, Serialize};
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::{self, File},
+    io::Read,
+    path::{Component, Path, PathBuf},
+};
 use thiserror::Error;
 
 pub const USER_REGISTRY_REPLICA_CHECKPOINT_VERSION: u16 = 1;
@@ -40,7 +44,7 @@ pub enum UserRegistryReplicaError {
     SnapshotEquivocation,
     #[error("User Registry replica anchor exceeds its maximum file size")]
     AnchorTooLarge,
-    #[error("User Registry checkpoint and bootstrap marker paths must be different")]
+    #[error("User Registry snapshot, checkpoint and bootstrap marker paths must be distinct")]
     AnchorPathCollision,
     #[error("User Registry replica serialization failed: {0}")]
     Serialization(String),
@@ -88,9 +92,9 @@ impl UserRegistryReplica {
         local_node_identity: &Identity,
         allow_checkpoint_bootstrap: bool,
     ) -> Result<Self, UserRegistryReplicaError> {
+        let marker_path = checked_replica_paths(snapshot_path, checkpoint_path)?;
         let snapshot_bytes = read_required_bounded(snapshot_path, MAX_USER_REGISTRY_FILE_BYTES)?;
         let candidate = verify_snapshot(&snapshot_bytes, trusted_founder_public_key)?;
-        let marker_path = checked_marker_path(checkpoint_path)?;
         let marker = load_anchor(
             &marker_path,
             MARKER_CONTEXT,
@@ -181,6 +185,7 @@ impl UserRegistryReplica {
         trusted_founder_public_key: &[u8; 32],
         local_node_identity: &Identity,
     ) -> Result<bool, UserRegistryReplicaError> {
+        let marker_path = checked_replica_paths(snapshot_path, checkpoint_path)?;
         let candidate = verify_snapshot(snapshot_bytes, trusted_founder_public_key)?;
         let expected_founder = AweId::from_public_key(trusted_founder_public_key).to_hex();
         if candidate.registry.founder_awe_id() != self.registry.founder_awe_id()
@@ -189,7 +194,6 @@ impl UserRegistryReplica {
             return Err(UserRegistryReplicaError::WrongFounder);
         }
 
-        let marker_path = marker_path(checkpoint_path);
         let marker = load_anchor(
             &marker_path,
             MARKER_CONTEXT,
@@ -216,34 +220,55 @@ impl UserRegistryReplica {
         }
         validate_candidate_high_water(&candidate, high_sequence, &high_digest)?;
 
-        if candidate.registry.sequence() == self.registry.sequence() {
-            if candidate.registry != self.registry || candidate.digest != self.snapshot_digest {
-                return Err(UserRegistryReplicaError::SnapshotEquivocation);
-            }
-            return Ok(false);
-        }
-
         let payload = anchor_payload(
             &candidate.registry,
             &candidate.digest,
             trusted_founder_public_key,
             local_node_identity,
         )?;
+        let marker_matches = marker.as_ref() == Some(&payload);
+        let checkpoint_matches = checkpoint == payload;
 
-        // If snapshot publication fails after this write, the old snapshot is
-        // rejected on restart and the follower must fetch the current state.
-        save_anchor(&marker_path, &payload, MARKER_CONTEXT, local_node_identity)?;
+        if candidate.registry.sequence() == self.registry.sequence() {
+            if candidate.registry != self.registry || candidate.digest != self.snapshot_digest {
+                return Err(UserRegistryReplicaError::SnapshotEquivocation);
+            }
+
+            // A previous update may have durably advanced the marker but failed
+            // while writing the redundant checkpoint. Retrying the same
+            // snapshot repairs that checkpoint instead of returning early.
+            if !marker_matches {
+                save_anchor(&marker_path, &payload, MARKER_CONTEXT, local_node_identity)?;
+            }
+            if !checkpoint_matches {
+                save_anchor(
+                    checkpoint_path,
+                    &payload,
+                    CHECKPOINT_CONTEXT,
+                    local_node_identity,
+                )?;
+            }
+            return Ok(false);
+        }
+
+        // Publish the Founder-verified snapshot first. If the process stops
+        // before the marker is written, load() sees a valid newer snapshot and
+        // advances both anchors. If it stops after the marker, load() repairs
+        // the lagging checkpoint. The in-memory state advances only after the
+        // snapshot and marker are durable; the checkpoint is a repairable mirror.
         crate::storage::save_manifest(snapshot_path, snapshot_bytes)
             .map_err(|error| UserRegistryReplicaError::Io(error.to_string()))?;
+        save_anchor(&marker_path, &payload, MARKER_CONTEXT, local_node_identity)?;
+
+        self.registry = candidate.registry;
+        self.snapshot_digest = candidate.digest;
+
         save_anchor(
             checkpoint_path,
             &payload,
             CHECKPOINT_CONTEXT,
             local_node_identity,
         )?;
-
-        self.registry = candidate.registry;
-        self.snapshot_digest = candidate.digest;
         Ok(true)
     }
 
@@ -317,19 +342,89 @@ fn marker_path(checkpoint_path: &Path) -> std::path::PathBuf {
     checkpoint_path.with_extension("bootstrap.json")
 }
 
-fn checked_marker_path(
-    checkpoint_path: &Path,
-) -> Result<std::path::PathBuf, UserRegistryReplicaError> {
+fn checked_marker_path(checkpoint_path: &Path) -> Result<PathBuf, UserRegistryReplicaError> {
     let marker = marker_path(checkpoint_path);
     let checkpoint_uses_marker_suffix = checkpoint_path
         .file_name()
         .and_then(|name| name.to_str())
         .map(|name| name == "bootstrap.json" || name.ends_with(".bootstrap.json"))
         .unwrap_or(false);
-    if marker.as_path() == checkpoint_path || checkpoint_uses_marker_suffix {
+    if checkpoint_uses_marker_suffix || paths_alias(checkpoint_path, &marker)? {
         return Err(UserRegistryReplicaError::AnchorPathCollision);
     }
     Ok(marker)
+}
+
+/// Validate all three durable files before any read or write. Lexical
+/// normalization catches relative/absolute and dot-segment aliases; canonical
+/// paths additionally catch existing symlink aliases on supported filesystems.
+fn checked_replica_paths(
+    snapshot_path: &Path,
+    checkpoint_path: &Path,
+) -> Result<PathBuf, UserRegistryReplicaError> {
+    let marker = checked_marker_path(checkpoint_path)?;
+    if paths_alias(snapshot_path, checkpoint_path)? || paths_alias(snapshot_path, &marker)? {
+        return Err(UserRegistryReplicaError::AnchorPathCollision);
+    }
+    Ok(marker)
+}
+
+fn paths_alias(left: &Path, right: &Path) -> Result<bool, UserRegistryReplicaError> {
+    let left_normalized = normalized_absolute_path(left)?;
+    let right_normalized = normalized_absolute_path(right)?;
+    if same_path(&left_normalized, &right_normalized) {
+        return Ok(true);
+    }
+
+    let left_resolved = canonicalized_path(left, &left_normalized);
+    let right_resolved = canonicalized_path(right, &right_normalized);
+    Ok(matches!(
+        (left_resolved, right_resolved),
+        (Some(left), Some(right)) if same_path(&left, &right)
+    ))
+}
+
+fn normalized_absolute_path(path: &Path) -> Result<PathBuf, UserRegistryReplicaError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| UserRegistryReplicaError::Io(error.to_string()))?
+            .join(path)
+    };
+
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Absolute paths cannot traverse above their root.
+                let _ = normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+fn canonicalized_path(path: &Path, normalized: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let parent = normalized.parent()?;
+    let file_name = normalized.file_name()?;
+    fs::canonicalize(parent).ok().map(|parent| parent.join(file_name))
+}
+
+#[cfg(windows)]
+fn same_path(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
 }
 
 fn checkpoint_high_water(
@@ -508,11 +603,268 @@ mod tests {
 
     #[test]
     fn checkpoint_and_marker_paths_must_not_alias() {
-        let path = Path::new("user-registry.bootstrap.json");
+        let checkpoint = Path::new("user-registry.json");
+        let marker = marker_path(checkpoint);
         assert_eq!(
-            checked_marker_path(path),
+            checked_marker_path(Path::new("user-registry.bootstrap.json")),
             Err(UserRegistryReplicaError::AnchorPathCollision)
         );
+        assert_eq!(
+            checked_replica_paths(checkpoint, checkpoint),
+            Err(UserRegistryReplicaError::AnchorPathCollision)
+        );
+        assert_eq!(
+            checked_replica_paths(&marker, checkpoint),
+            Err(UserRegistryReplicaError::AnchorPathCollision)
+        );
+        assert!(checked_replica_paths(Path::new("registry.json"), checkpoint).is_ok());
+    }
+
+    #[test]
+    fn load_rejects_snapshot_anchor_path_collisions_without_overwriting_files() {
+        let founder = identity("replica-founder");
+        let follower = identity("replica-follower");
+        let registry = UserRegistry::new(&founder, 1);
+        let snapshot = signed_snapshot(&registry, &founder);
+        let snapshot_path = temporary_path("path-collision-snapshot");
+        fs::write(&snapshot_path, &snapshot).unwrap();
+
+        assert_eq!(
+            UserRegistryReplica::load(
+                &snapshot_path,
+                &snapshot_path,
+                &founder.public.public_key,
+                &follower,
+                true,
+            )
+            .unwrap_err(),
+            UserRegistryReplicaError::AnchorPathCollision
+        );
+        assert_eq!(fs::read(&snapshot_path).unwrap(), snapshot);
+
+        let checkpoint_path = temporary_path("path-collision-checkpoint");
+        let marker = marker_path(&checkpoint_path);
+        fs::write(&marker, &snapshot).unwrap();
+        assert_eq!(
+            UserRegistryReplica::load(
+                &marker,
+                &checkpoint_path,
+                &founder.public.public_key,
+                &follower,
+                true,
+            )
+            .unwrap_err(),
+            UserRegistryReplicaError::AnchorPathCollision
+        );
+        assert_eq!(fs::read(&marker).unwrap(), snapshot);
+
+        let _ = fs::remove_file(snapshot_path);
+        let _ = fs::remove_file(marker);
+    }
+
+    #[test]
+    fn apply_snapshot_rejects_snapshot_anchor_path_collisions_without_mutation() {
+        let founder = identity("replica-founder");
+        let follower = identity("replica-follower");
+        let user = identity("replica-user");
+        let mut registry = UserRegistry::new(&founder, 1);
+        let snapshot_path = temporary_path("apply-path-snapshot");
+        let checkpoint_path = temporary_path("apply-path-checkpoint");
+        fs::write(&snapshot_path, signed_snapshot(&registry, &founder)).unwrap();
+        let mut replica = UserRegistryReplica::load(
+            &snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            true,
+        )
+        .unwrap();
+
+        register(&mut registry, &user, "replica-user", 2);
+        let newer_snapshot = signed_snapshot(&registry, &founder);
+        let checkpoint_before = fs::read(&checkpoint_path).unwrap();
+        let marker = marker_path(&checkpoint_path);
+        let marker_before = fs::read(&marker).unwrap();
+
+        assert_eq!(
+            replica.apply_snapshot_bytes(
+                &checkpoint_path,
+                &newer_snapshot,
+                &checkpoint_path,
+                &founder.public.public_key,
+                &follower,
+            ),
+            Err(UserRegistryReplicaError::AnchorPathCollision)
+        );
+        assert_eq!(
+            replica.apply_snapshot_bytes(
+                &marker,
+                &newer_snapshot,
+                &checkpoint_path,
+                &founder.public.public_key,
+                &follower,
+            ),
+            Err(UserRegistryReplicaError::AnchorPathCollision)
+        );
+
+        assert_eq!(replica.sequence(), 1);
+        assert_eq!(fs::read(&checkpoint_path).unwrap(), checkpoint_before);
+        assert_eq!(fs::read(&marker).unwrap(), marker_before);
+
+        let _ = fs::remove_file(snapshot_path);
+        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(marker);
+    }
+
+    #[test]
+    fn newer_snapshot_published_before_anchors_is_recovered_after_restart() {
+        let founder = identity("replica-founder");
+        let follower = identity("replica-follower");
+        let user = identity("replica-user");
+        let mut registry = UserRegistry::new(&founder, 1);
+        let old_snapshot = signed_snapshot(&registry, &founder);
+        let snapshot_path = temporary_path("snapshot-first-recovery");
+        let checkpoint_path = temporary_path("snapshot-first-checkpoint");
+        fs::write(&snapshot_path, &old_snapshot).unwrap();
+        UserRegistryReplica::load(
+            &snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            true,
+        )
+        .unwrap();
+
+        register(&mut registry, &user, "replica-user", 2);
+        let newer_snapshot = signed_snapshot(&registry, &founder);
+
+        // Simulate a process crash after atomic snapshot publication but before
+        // either local anchor has advanced.
+        fs::write(&snapshot_path, &newer_snapshot).unwrap();
+        let recovered = UserRegistryReplica::load(
+            &snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            false,
+        )
+        .unwrap();
+        assert_eq!(recovered.sequence(), 2);
+
+        let checkpoint = load_anchor(
+            &checkpoint_path,
+            CHECKPOINT_CONTEXT,
+            &founder.public.public_key,
+            &follower,
+        )
+        .unwrap()
+        .unwrap();
+        let marker = load_anchor(
+            &marker_path(&checkpoint_path),
+            MARKER_CONTEXT,
+            &founder.public.public_key,
+            &follower,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(checkpoint.sequence, 2);
+        assert_eq!(marker.sequence, 2);
+
+        fs::write(&snapshot_path, old_snapshot).unwrap();
+        assert_eq!(
+            UserRegistryReplica::load(
+                &snapshot_path,
+                &checkpoint_path,
+                &founder.public.public_key,
+                &follower,
+                false,
+            )
+            .unwrap_err(),
+            UserRegistryReplicaError::StaleSnapshot
+        );
+
+        let _ = fs::remove_file(snapshot_path);
+        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(marker_path(&checkpoint_path));
+    }
+
+    #[test]
+    fn retrying_same_snapshot_repairs_checkpoint_after_partial_commit() {
+        let founder = identity("replica-founder");
+        let follower = identity("replica-follower");
+        let user = identity("replica-user");
+        let mut registry = UserRegistry::new(&founder, 1);
+        let snapshot_path = temporary_path("partial-commit-snapshot");
+        let checkpoint_path = temporary_path("partial-commit-checkpoint");
+        fs::write(&snapshot_path, signed_snapshot(&registry, &founder)).unwrap();
+        let mut replica = UserRegistryReplica::load(
+            &snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            true,
+        )
+        .unwrap();
+        let old_checkpoint = fs::read(&checkpoint_path).unwrap();
+
+        register(&mut registry, &user, "replica-user", 2);
+        let newer_snapshot = signed_snapshot(&registry, &founder);
+        let candidate = verify_snapshot(&newer_snapshot, &founder.public.public_key).unwrap();
+        let payload = anchor_payload(
+            &candidate.registry,
+            &candidate.digest,
+            &founder.public.public_key,
+            &follower,
+        )
+        .unwrap();
+
+        // Simulate a crash/retry boundary after the snapshot and marker are
+        // durable and the live state has advanced, but before checkpoint write.
+        fs::write(&snapshot_path, &newer_snapshot).unwrap();
+        save_anchor(
+            &marker_path(&checkpoint_path),
+            &payload,
+            MARKER_CONTEXT,
+            &follower,
+        )
+        .unwrap();
+        replica.registry = candidate.registry;
+        replica.snapshot_digest = candidate.digest;
+        assert_eq!(fs::read(&checkpoint_path).unwrap(), old_checkpoint);
+
+        assert!(!replica
+            .apply_snapshot_bytes(
+                &snapshot_path,
+                &newer_snapshot,
+                &checkpoint_path,
+                &founder.public.public_key,
+                &follower,
+            )
+            .unwrap());
+
+        let repaired_checkpoint = load_anchor(
+            &checkpoint_path,
+            CHECKPOINT_CONTEXT,
+            &founder.public.public_key,
+            &follower,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(repaired_checkpoint.sequence, 2);
+
+        let recovered = UserRegistryReplica::load(
+            &snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            false,
+        )
+        .unwrap();
+        assert_eq!(recovered.sequence(), 2);
+
+        let _ = fs::remove_file(snapshot_path);
+        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(marker_path(&checkpoint_path));
     }
 
     #[test]
