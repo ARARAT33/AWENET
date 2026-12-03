@@ -17,7 +17,10 @@ The new `user_registry_replica` module adds a follower-side durable store:
   to the local Node identity.
 - Stores two independent local-Node-signed anchors: a checkpoint and a one-time
   bootstrap marker, each with domain-separated signing bytes.
-- Requires explicit one-time bootstrap when both anchors are absent.
+- Requires explicit one-time bootstrap only when both anchors are absent.
+  If a valid Node-signed marker exists but the checkpoint is missing, the
+  snapshot is checked against the marker and the checkpoint is reconstructed
+  without silently re-enrolling the follower.
 - Rejects a stale signed snapshot and rejects different signed snapshots that
   reuse the same registry sequence.
 - Detects rollback of either one anchor by using the higher valid anchor and
@@ -36,11 +39,12 @@ The new `user_registry_replica` module adds a follower-side durable store:
 
 ## Validation added
 
-Ten tests cover explicit bootstrap, durable newer-snapshot application and
+Eleven tests cover explicit bootstrap, durable newer-snapshot application and
 restart rollback rejection, same-sequence equivocation, independent single-anchor
 rollback repair, local-Node binding / consumed bootstrap-marker rejection,
 snapshot/checkpoint/marker path collisions, recovery after snapshot-first
-publication, and same-snapshot checkpoint repair after a partial commit.
+publication, same-snapshot checkpoint repair after a partial commit, and
+reconstruction of a missing checkpoint from the valid Node-signed marker.
 
 ## Scope boundary
 
