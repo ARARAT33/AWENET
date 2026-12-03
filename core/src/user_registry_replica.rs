@@ -413,7 +413,9 @@ fn canonicalized_path(path: &Path, normalized: &Path) -> Option<PathBuf> {
     }
     let parent = normalized.parent()?;
     let file_name = normalized.file_name()?;
-    fs::canonicalize(parent).ok().map(|parent| parent.join(file_name))
+    fs::canonicalize(parent)
+        .ok()
+        .map(|parent| parent.join(file_name))
 }
 
 #[cfg(windows)]
