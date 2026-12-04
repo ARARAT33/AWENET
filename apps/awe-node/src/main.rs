@@ -409,6 +409,224 @@ async fn send_network_control_sync_ack(
     }
 }
 
+async fn send_user_registry_sync_ack(
+    node: &Node,
+    peer_id: &[u8; 32],
+    sequence: u64,
+    snapshot_digest: [u8; 32],
+    status: SnapshotAckStatus,
+) {
+    let acknowledgement = UserRegistrySyncMessage::SnapshotAck(SnapshotAck {
+        version: NETWORK_CONTROL_SYNC_VERSION,
+        sequence,
+        snapshot_digest,
+        status,
+    });
+    match user_registry_sync::encode(&acknowledgement) {
+        Ok(encoded) => {
+            if let Err(error) = node
+                .send_to_peer_confirmed(peer_id, USER_REGISTRY_SYNC_STREAM, encoded)
+                .await
+            {
+                eprintln!("AWENET confirmed User Registry acknowledgement to Founder failed: {error}");
+            }
+        }
+        Err(error) => {
+            eprintln!("AWENET User Registry acknowledgement encoding failed: {error}");
+        }
+    }
+}
+
+fn spawn_user_registry_sync_loop(
+    node: Node,
+    snapshot_path: PathBuf,
+    control: NetworkControlState,
+    policy: PolicyState,
+    acknowledgements: UserRegistrySyncAcks,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        let mut last_attempts =
+            BTreeMap::<[u8; 32], (u64, [u8; 32], std::time::Instant)>::new();
+
+        loop {
+            interval.tick().await;
+            let runtime_policy = current_policy(&policy);
+            if !runtime_policy.allows_stream(USER_REGISTRY_SYNC_STREAM) {
+                continue;
+            }
+
+            let read_path = snapshot_path.clone();
+            let founder_public_key = node.identity.public.public_key;
+            let local_founder_id = node.identity.public.awe_id.to_hex();
+            let loaded = tokio::task::spawn_blocking(move || -> Result<_> {
+                let bytes = fs::read(read_path)?;
+                let registry = user_registry::load_verified_bytes(&bytes, &founder_public_key)
+                    .map_err(anyhow::Error::msg)?;
+                if registry.founder_awe_id() != local_founder_id {
+                    anyhow::bail!("User Registry sync refused a store not signed by the local Founder");
+                }
+                Ok((bytes, registry.sequence()))
+            })
+            .await;
+            let (bytes, sequence) = match loaded {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => {
+                    eprintln!("AWENET Founder User Registry sync could not load its signed store: {error}");
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("AWENET Founder User Registry sync worker failed: {error}");
+                    continue;
+                }
+            };
+
+            let digest = *blake3::hash(&bytes).as_bytes();
+            let messages = match user_registry_sync::chunk_snapshot(&bytes, sequence, digest) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    eprintln!("AWENET Founder User Registry snapshot is not transferable: {error}");
+                    continue;
+                }
+            };
+            let current_control = match control.lock() {
+                Ok(state) => state.clone(),
+                Err(_) => {
+                    eprintln!("AWENET User Registry sync paused: network-control lock is poisoned");
+                    continue;
+                }
+            };
+            let peers = node.peers().await;
+            let now = std::time::Instant::now();
+            let peer_ids = peers
+                .iter()
+                .map(|peer| peer.awe_id)
+                .collect::<BTreeSet<_>>();
+            last_attempts.retain(|peer_id, _| peer_ids.contains(peer_id));
+            if let Ok(mut tracker) = acknowledgements.lock() {
+                tracker.retain_peers(&peer_ids);
+            } else {
+                eprintln!("AWENET User Registry sync paused: acknowledgement tracker is poisoned");
+                continue;
+            }
+
+            for peer in peers {
+                if !current_control.is_node_admitted(&hex::encode(peer.awe_id), &peer.public_key) {
+                    last_attempts.remove(&peer.awe_id);
+                    if let Ok(mut tracker) = acknowledgements.lock() {
+                        tracker.forget_peer(&peer.awe_id);
+                    }
+                    continue;
+                }
+
+                let acknowledged = acknowledgements
+                    .lock()
+                    .ok()
+                    .and_then(|tracker| tracker.status_for(&peer.awe_id, sequence, &digest));
+                match acknowledged {
+                    Some(SnapshotAckStatus::Applied | SnapshotAckStatus::AlreadyCurrent) => {
+                        last_attempts.remove(&peer.awe_id);
+                        continue;
+                    }
+                    Some(SnapshotAckStatus::Rejected) | None => {}
+                }
+
+                if last_attempts.get(&peer.awe_id).is_some_and(
+                    |(attempted_sequence, attempted_digest, attempted_at)| {
+                        *attempted_sequence == sequence
+                            && *attempted_digest == digest
+                            && now.saturating_duration_since(*attempted_at)
+                                < std::time::Duration::from_secs(30)
+                    },
+                ) {
+                    continue;
+                }
+
+                let registered = acknowledgements
+                    .lock()
+                    .map(|mut tracker| tracker.begin_transfer(peer.awe_id, sequence, digest))
+                    .is_ok();
+                if !registered {
+                    eprintln!("AWENET User Registry sync could not register pending transfer");
+                    continue;
+                }
+
+                let mut payloads = Vec::with_capacity(messages.len());
+                let mut sent_all = true;
+                for message in &messages {
+                    let payload = match user_registry_sync::encode(message) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            eprintln!("AWENET User Registry chunk encoding failed: {error}");
+                            sent_all = false;
+                            break;
+                        }
+                    };
+                    if !runtime_policy.allows_message(payload.len()) {
+                        eprintln!(
+                            "AWENET User Registry sync paused: chunk size {} exceeds local policy limit {}",
+                            payload.len(),
+                            runtime_policy.max_message_bytes
+                        );
+                        sent_all = false;
+                        break;
+                    }
+                    payloads.push(payload);
+                }
+
+                if sent_all {
+                    let batch_policy = Arc::clone(&policy);
+                    match node
+                        .send_to_peer_confirmed_batch_with_guard(
+                            &peer.awe_id,
+                            USER_REGISTRY_SYNC_STREAM,
+                            payloads,
+                            move |payload_len| {
+                                let latest_policy = current_policy(&batch_policy);
+                                if latest_policy.allows_stream(USER_REGISTRY_SYNC_STREAM)
+                                    && latest_policy.allows_message(payload_len)
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(NetworkError::PolicyDenied)
+                                }
+                            },
+                        )
+                        .await
+                    {
+                        Ok(receipts) => {
+                            eprintln!(
+                                "AWENET delivered {} Founder User Registry chunks to {} with network-level acknowledgements",
+                                receipts.len(),
+                                hex::encode(peer.awe_id)
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "AWENET Founder User Registry batch delivery to {} failed: {error}",
+                                hex::encode(peer.awe_id)
+                            );
+                            sent_all = false;
+                        }
+                    }
+                }
+
+                last_attempts.insert(peer.awe_id, (sequence, digest, std::time::Instant::now()));
+                if sent_all {
+                    eprintln!(
+                        "AWENET sent Founder User Registry sequence {sequence} to admitted Node {}",
+                        hex::encode(peer.awe_id)
+                    );
+                } else if let Ok(mut tracker) = acknowledgements.lock() {
+                    tracker.cancel_transfer(peer.awe_id, sequence, digest);
+                }
+            }
+        }
+    });
+}
+
 fn spawn_network_control_sync_loop(
     node: Node,
     snapshot_path: PathBuf,
