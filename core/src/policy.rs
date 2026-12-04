@@ -43,6 +43,7 @@ impl Default for NetworkPolicy {
                 crate::verifier_transport::VERIFIER_TRANSPORT_STREAM,
                 crate::marketplace_sync::MARKETPLACE_SYNC_STREAM,
                 crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM,
+                crate::user_registry_sync::USER_REGISTRY_SYNC_STREAM,
             ],
         }
     }
@@ -88,16 +89,19 @@ pub fn load_or_create(path: &Path) -> Result<NetworkPolicy, String> {
             serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
 
-        // Migrate only the exact previous default allowlist. Custom operator
-        // allowlists remain untouched and must explicitly opt into stream 204.
+        // Migrate only exact historical default allowlists. Custom operator
+        // allowlists remain untouched and must explicitly opt into new streams.
         let mut legacy_default = NetworkPolicy::default();
-        legacy_default
+        legacy_default.allowed_streams.retain(|stream| {
+            *stream != crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM
+                && *stream != crate::user_registry_sync::USER_REGISTRY_SYNC_STREAM
+        });
+        let mut network_sync_default = legacy_default.clone();
+        network_sync_default
             .allowed_streams
-            .retain(|stream| *stream != crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM);
-        if policy == legacy_default {
-            policy
-                .allowed_streams
-                .push(crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM);
+            .push(crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM);
+        if policy == legacy_default || policy == network_sync_default {
+            policy = NetworkPolicy::default();
             save(&policy, path)?;
         }
 
@@ -152,6 +156,7 @@ mod tests {
         assert!(policy.allows_stream(crate::verifier_transport::VERIFIER_TRANSPORT_STREAM));
         assert!(policy.allows_stream(crate::marketplace_sync::MARKETPLACE_SYNC_STREAM));
         assert!(policy.allows_stream(crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM));
+        assert!(policy.allows_stream(crate::user_registry_sync::USER_REGISTRY_SYNC_STREAM));
         assert!(!policy.allows_stream(999_999));
     }
 
@@ -176,13 +181,24 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let legacy_path = root.join("legacy-policy.json");
         let mut legacy = NetworkPolicy::default();
-        legacy
-            .allowed_streams
-            .retain(|stream| *stream != crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM);
+        legacy.allowed_streams.retain(|stream| {
+            *stream != crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM
+                && *stream != crate::user_registry_sync::USER_REGISTRY_SYNC_STREAM
+        });
         save(&legacy, &legacy_path).unwrap();
 
         let migrated = load_or_create(&legacy_path).unwrap();
         assert!(migrated.allows_stream(crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM));
+        assert!(migrated.allows_stream(crate::user_registry_sync::USER_REGISTRY_SYNC_STREAM));
+
+        let previous_network_sync_path = root.join("previous-network-sync-policy.json");
+        let mut previous_network_sync = legacy.clone();
+        previous_network_sync
+            .allowed_streams
+            .push(crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM);
+        save(&previous_network_sync, &previous_network_sync_path).unwrap();
+        let migrated_again = load_or_create(&previous_network_sync_path).unwrap();
+        assert!(migrated_again.allows_stream(crate::user_registry_sync::USER_REGISTRY_SYNC_STREAM));
 
         let custom_path = root.join("custom-policy.json");
         let mut custom = legacy;
@@ -190,6 +206,7 @@ mod tests {
         save(&custom, &custom_path).unwrap();
         let preserved = load_or_create(&custom_path).unwrap();
         assert!(!preserved.allows_stream(crate::network_control_sync::NETWORK_CONTROL_SYNC_STREAM));
+        assert!(!preserved.allows_stream(crate::user_registry_sync::USER_REGISTRY_SYNC_STREAM));
         assert_eq!(preserved.max_message_bytes, custom.max_message_bytes);
 
         let _ = fs::remove_dir_all(root);
