@@ -502,6 +502,40 @@ mod tests {
     }
 
     #[test]
+    fn custom_snapshot_limit_is_enforced_by_chunker_and_assembler() {
+        let max_bytes = SYNC_CHUNK_BYTES * 2;
+        let bytes = vec![0x5a; max_bytes];
+        let messages = chunk_snapshot_with_limit(&bytes, 11, [8; 32], max_bytes).unwrap();
+        let mut assembler = SnapshotAssembler::with_max_snapshot_bytes(max_bytes).unwrap();
+        let sender = [4; 32];
+        let mut completed = None;
+        for message in messages {
+            let NetworkControlSyncMessage::SnapshotChunk(chunk) = message else {
+                unreachable!()
+            };
+            if let Some(snapshot) = assembler
+                .push_chunk(&sender, &sender, &chunk, Instant::now())
+                .unwrap()
+            {
+                completed = Some(snapshot);
+            }
+        }
+        assert_eq!(completed.unwrap().bytes, bytes);
+
+        let too_large = vec![0x5a; max_bytes + 1];
+        assert!(chunk_snapshot_with_limit(&too_large, 12, [9; 32], max_bytes).is_err());
+        let mut smaller_assembler =
+            SnapshotAssembler::with_max_snapshot_bytes(SYNC_CHUNK_BYTES).unwrap();
+        let messages = chunk_snapshot(&vec![0x33; SYNC_CHUNK_BYTES + 1], 13, [10; 32]).unwrap();
+        let NetworkControlSyncMessage::SnapshotChunk(first) = &messages[0] else {
+            unreachable!()
+        };
+        assert!(smaller_assembler
+            .push_chunk(&sender, &sender, first, Instant::now())
+            .is_err());
+    }
+
+    #[test]
     fn incomplete_transfer_expires_without_requiring_another_chunk() {
         let bytes = vec![0x5a; SYNC_CHUNK_BYTES + 17];
         let chunks = chunks(&bytes);
