@@ -3309,6 +3309,101 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             node_log_tail(&founder_log, 4000)
         );
 
+        // A Founder-owned User Registry mutation must replicate over stream
+        // 205, become visible through the follower's live API, and be ACKed.
+        let replicated_user =
+            Identity::generate(Username::new("replicated-user".to_string()).unwrap());
+        let replicated_registration_message = UserRegistry::registration_message(
+            "replicated-user",
+            &replicated_user.public.public_key,
+        );
+        let replicated_registration_signature =
+            replicated_user.sign(&replicated_registration_message);
+        let registration_response = post(
+            &founder_ui,
+            "/api/users/register",
+            &serde_json::json!({
+                "username": "replicated-user",
+                "public_key": hex::encode(replicated_user.public.public_key),
+                "signature": hex::encode(replicated_registration_signature)
+            })
+            .to_string(),
+        );
+        let registration: serde_json::Value =
+            serde_json::from_str(&registration_response)
+                .expect("Founder User Registry registration JSON");
+        assert_eq!(
+            registration["status"].as_str(),
+            Some("created"),
+            "Founder could not register the replication test AWEID: {registration}"
+        );
+        let expected_registry_sequence = registration["sequence"]
+            .as_u64()
+            .expect("Founder User Registry sequence");
+        let replicated_user_id = replicated_user.public.awe_id.to_hex();
+
+        let registry_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let follower_registry: serde_json::Value =
+                serde_json::from_str(&get(&follower_ui, "/api/users"))
+                    .expect("follower live User Registry JSON");
+            let has_replicated_user = follower_registry["users"]
+                .as_array()
+                .is_some_and(|users| {
+                    users.iter().any(|user| {
+                        user["awe_id"].as_str() == Some(replicated_user_id.as_str())
+                    })
+                });
+            if follower_registry["sequence"].as_u64() == Some(expected_registry_sequence)
+                && has_replicated_user
+            {
+                break;
+            }
+            if Instant::now() >= registry_deadline {
+                panic!(
+                    "follower did not apply Founder User Registry sequence {expected_registry_sequence}: {follower_registry}\nFounder log:\n{}\nFollower log:\n{}",
+                    node_log_tail(&founder_log, 4000),
+                    node_log_tail(&follower_log, 4000)
+                );
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+
+        let follower_only_user =
+            Identity::generate(Username::new("follower-only-user".to_string()).unwrap());
+        let follower_only_message = UserRegistry::registration_message(
+            "follower-only-user",
+            &follower_only_user.public.public_key,
+        );
+        let follower_only_response = post_raw(
+            &follower_ui,
+            "/api/users/register",
+            &serde_json::json!({
+                "username": "follower-only-user",
+                "public_key": hex::encode(follower_only_user.public.public_key),
+                "signature": hex::encode(follower_only_user.sign(&follower_only_message))
+            })
+            .to_string(),
+        );
+        assert!(
+            follower_only_response.starts_with("HTTP/1.1 403 Forbidden"),
+            "follower must reject local Founder-owned User Registry mutations: {follower_only_response}"
+        );
+
+        let registry_ack_deadline = Instant::now() + Duration::from_secs(10);
+        let expected_ack_fragment =
+            format!("received User Registry acknowledgement from {} for sequence {expected_registry_sequence}", follower.public.awe_id.to_hex());
+        while Instant::now() < registry_ack_deadline
+            && !node_log_tail(&founder_log, 6000).contains(&expected_ack_fragment)
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            node_log_tail(&founder_log, 6000).contains(&expected_ack_fragment),
+            "Founder did not observe the follower's User Registry application ACK for sequence {expected_registry_sequence}:\n{}",
+            node_log_tail(&founder_log, 6000)
+        );
+
         assert_eq!(control.founder_awe_id(), founder.public.awe_id.to_hex());
     }));
 
