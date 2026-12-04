@@ -48,7 +48,7 @@ mod tests {
     use crate::{
         identity::{Identity, Username},
         network::Node,
-        network_control_sync::{SnapshotAck, NETWORK_CONTROL_SYNC_VERSION},
+        network_control_sync::{SnapshotAck, SnapshotAckTracker, NETWORK_CONTROL_SYNC_VERSION},
         user_registry::{self, UserRegistry},
         user_registry_replica::UserRegistryReplica,
     };
@@ -98,6 +98,55 @@ mod tests {
         assert_eq!(completed.sequence, 19);
         assert_eq!(completed.snapshot_digest, digest);
         assert_eq!(completed.bytes, bytes);
+    }
+
+    #[test]
+    fn application_ack_tracker_rejects_unmatched_and_stale_registry_acks() {
+        let peer = [11; 32];
+        let sequence = 42;
+        let digest = [12; 32];
+        let mut tracker = SnapshotAckTracker::default();
+        let acknowledgement = SnapshotAck {
+            version: NETWORK_CONTROL_SYNC_VERSION,
+            sequence,
+            snapshot_digest: digest,
+            status: SnapshotAckStatus::Applied,
+        };
+
+        assert!(!tracker.accept_ack(peer, &acknowledgement));
+        tracker.begin_transfer(peer, sequence, digest);
+        let stale = SnapshotAck {
+            sequence: sequence - 1,
+            ..acknowledgement.clone()
+        };
+        assert!(!tracker.accept_ack(peer, &stale));
+        assert!(tracker.accept_ack(peer, &acknowledgement));
+        assert_eq!(
+            tracker.status_for(&peer, sequence, &digest),
+            Some(SnapshotAckStatus::Applied)
+        );
+        assert!(!tracker.accept_ack(peer, &acknowledgement));
+    }
+
+    #[test]
+    fn assembler_rejects_chunks_from_a_non_founder_sender() {
+        let bytes = b"founder-signed-user-registry";
+        let digest = *blake3::hash(bytes).as_bytes();
+        let messages = chunk_snapshot(bytes, 7, digest).unwrap();
+        let UserRegistrySyncMessage::SnapshotChunk(chunk) = &messages[0] else {
+            unreachable!()
+        };
+        let expected_founder = [1; 32];
+        let other_sender = [2; 32];
+        let mut assembler = new_assembler().unwrap();
+        assert!(assembler
+            .push_chunk(
+                &other_sender,
+                &expected_founder,
+                chunk,
+                std::time::Instant::now()
+            )
+            .is_err());
     }
 
     async fn reserve_loopback_address() -> SocketAddr {
