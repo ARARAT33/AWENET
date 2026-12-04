@@ -153,17 +153,23 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&root).unwrap();
-        let snapshot_path = root.join("users.json");
-        let checkpoint_path = root.join("users.checkpoint.json");
+        let founder_dir = root.join("founder");
+        let follower_dir = root.join("follower");
+        fs::create_dir_all(&founder_dir).unwrap();
+        fs::create_dir_all(&follower_dir).unwrap();
+        let founder_snapshot_path = founder_dir.join("users.json");
+        let follower_snapshot_path = follower_dir.join("users.json");
+        let checkpoint_path = follower_dir.join("users.checkpoint.json");
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
         let mut initial = UserRegistry::new(&founder, now);
-        user_registry::save(&snapshot_path, &initial, &founder).unwrap();
+        user_registry::save(&founder_snapshot_path, &initial, &founder).unwrap();
+        fs::copy(&founder_snapshot_path, &follower_snapshot_path).unwrap();
         let mut replica = UserRegistryReplica::load(
-            &snapshot_path,
+            &follower_snapshot_path,
             &checkpoint_path,
             &founder.public.public_key,
             &follower,
@@ -191,8 +197,8 @@ mod tests {
                 )
                 .unwrap();
         }
-        user_registry::save(&snapshot_path, &initial, &founder).unwrap();
-        let snapshot_bytes = fs::read(&snapshot_path).unwrap();
+        user_registry::save(&founder_snapshot_path, &initial, &founder).unwrap();
+        let snapshot_bytes = fs::read(&founder_snapshot_path).unwrap();
         let sequence = initial.sequence();
         let digest = *blake3::hash(&snapshot_bytes).as_bytes();
         let messages = chunk_snapshot(&snapshot_bytes, sequence, digest).unwrap();
@@ -256,7 +262,7 @@ mod tests {
         assert_eq!(*blake3::hash(&completed.bytes).as_bytes(), digest);
         assert!(replica
             .apply_snapshot_bytes(
-                &snapshot_path,
+                &follower_snapshot_path,
                 &completed.bytes,
                 &checkpoint_path,
                 &founder.public.public_key,
