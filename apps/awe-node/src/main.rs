@@ -4795,6 +4795,9 @@ async fn run_product() -> Result<()> {
     let network_control_sync_acks: NetworkControlSyncAcks = Arc::new(Mutex::new(
         network_control_sync::SnapshotAckTracker::default(),
     ));
+    let user_registry_sync_acks: UserRegistrySyncAcks = Arc::new(Mutex::new(
+        network_control_sync::SnapshotAckTracker::default(),
+    ));
     if enforce_peer_admission && trusted_founder_public_key == node.identity.public.public_key {
         spawn_network_control_sync_loop(
             node.clone(),
@@ -4802,6 +4805,13 @@ async fn run_product() -> Result<()> {
             network_control_state.clone(),
             policy_state.clone(),
             network_control_sync_acks.clone(),
+        );
+        spawn_user_registry_sync_loop(
+            node.clone(),
+            user_registry_path.clone(),
+            network_control_state.clone(),
+            policy_state.clone(),
+            user_registry_sync_acks.clone(),
         );
     }
     let federation_state: FederationState = if federation_path.exists() {
