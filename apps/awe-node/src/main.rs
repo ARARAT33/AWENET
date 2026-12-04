@@ -37,6 +37,10 @@ use awep2p_core::user_auth::{user_login_message, UserLogin, UserLoginError};
 use awep2p_core::user_registry::{
     self, UserAccount, UserRegistry, UserRegistryError, UserRole, UserStatus,
 };
+use awep2p_core::user_registry_replica::UserRegistryReplica;
+use awep2p_core::user_registry_sync::{
+    self as user_registry_sync, UserRegistrySyncMessage, USER_REGISTRY_SYNC_STREAM,
+};
 use awep2p_core::verifier_net::{self as verifier_net_store, VerifierNet};
 use awep2p_core::verifier_transport::{
     self as verifier_transport, VerifierSide, VERIFIER_TRANSPORT_STREAM,
@@ -88,9 +92,11 @@ type OnecoinLedgerState = Arc<Mutex<OnecoinLedger>>;
 type ContributionState = Arc<Mutex<ResourceContribution>>;
 type FounderGuardState = Arc<Mutex<FounderGuard>>;
 type UserRegistryState = Arc<Mutex<UserRegistry>>;
+type UserRegistryReplicaState = Arc<Mutex<Option<UserRegistryReplica>>>;
 type UserLoginState = Arc<Mutex<UserLogin>>;
 type NetworkControlState = Arc<Mutex<NetworkControlPlane>>;
 type NetworkControlSyncAcks = Arc<Mutex<network_control_sync::SnapshotAckTracker>>;
+type UserRegistrySyncAcks = Arc<Mutex<network_control_sync::SnapshotAckTracker>>;
 type HostState = Arc<Mutex<AweHost>>;
 
 fn peer_admission_enforcement_enabled() -> bool {
@@ -106,6 +112,17 @@ fn peer_admission_enforcement_enabled() -> bool {
 
 fn network_checkpoint_bootstrap_enabled() -> bool {
     env::var("AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn user_registry_checkpoint_bootstrap_enabled() -> bool {
+    env::var("AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP")
         .map(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
@@ -227,6 +244,71 @@ fn apply_network_control_snapshot_bytes(
             context.local_node_identity,
         )
         .map_err(anyhow::Error::msg)
+}
+
+struct UserRegistrySnapshotApplyContext<'a> {
+    snapshot_path: &'a std::path::Path,
+    checkpoint_path: &'a std::path::Path,
+    trusted_founder_public_key: &'a [u8; 32],
+    local_node_identity: &'a Identity,
+    replica: &'a UserRegistryReplicaState,
+    registry: &'a UserRegistryState,
+}
+
+fn apply_user_registry_snapshot_bytes(
+    context: UserRegistrySnapshotApplyContext<'_>,
+    expected_sequence: u64,
+    expected_digest: [u8; 32],
+    bytes: &[u8],
+) -> Result<bool> {
+    let candidate = user_registry::load_verified_bytes(
+        bytes,
+        context.trusted_founder_public_key,
+    )
+    .map_err(anyhow::Error::msg)?;
+    if candidate.sequence() != expected_sequence
+        || *blake3::hash(bytes).as_bytes() != expected_digest
+    {
+        anyhow::bail!("Founder User Registry snapshot metadata does not match its signed envelope");
+    }
+
+    // Lock order is the live registry first, then its durable replica. UI
+    // readers cannot observe a registry that differs from the accepted store.
+    let mut active = context
+        .registry
+        .lock()
+        .map_err(|_| anyhow::anyhow!("user registry state lock is poisoned"))?;
+    let mut replica_guard = context
+        .replica
+        .lock()
+        .map_err(|_| anyhow::anyhow!("user registry replica lock is poisoned"))?;
+    let replica = replica_guard
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("this Node is not configured as a User Registry follower"))?;
+    if active.sequence() > replica.sequence() {
+        anyhow::bail!("live User Registry is ahead of its durable follower replica");
+    }
+
+    let previous_sequence = replica.sequence();
+    let applied = replica.apply_snapshot_bytes(
+        context.snapshot_path,
+        bytes,
+        context.checkpoint_path,
+        context.trusted_founder_public_key,
+        context.local_node_identity,
+    );
+    // apply_snapshot_bytes can report a checkpoint-mirror I/O failure after
+    // the signed snapshot and high-water marker are durable. Publish that
+    // already-committed registry to readers, then return the error so Founder
+    // retries and repairs the checkpoint before receiving an Applied ACK.
+    *active = replica.registry().clone();
+    if replica.sequence() != previous_sequence
+        && (replica.sequence() != expected_sequence
+            || replica.snapshot_digest() != &expected_digest)
+    {
+        anyhow::bail!("durable User Registry replica does not match the transferred snapshot");
+    }
+    applied.map_err(anyhow::Error::msg)
 }
 
 fn spawn_network_control_refresh_loop(
