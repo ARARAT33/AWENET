@@ -3366,6 +3366,24 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             thread::sleep(Duration::from_millis(150));
         }
 
+        let follower_snapshot_path = follower_data.join("users.json");
+        let follower_snapshot_bytes =
+            fs::read(&follower_snapshot_path).expect("read persisted follower User Registry");
+        let persisted_registry = user_registry::load_verified_bytes(
+            &follower_snapshot_bytes,
+            &founder.public.public_key,
+        )
+        .expect("verify persisted follower User Registry");
+        assert_eq!(
+            persisted_registry.sequence(),
+            expected_registry_sequence,
+            "the follower must persist the accepted Founder-signed registry sequence"
+        );
+        assert!(
+            persisted_registry.get(&replicated_user_id).is_some(),
+            "the follower's durable registry snapshot must contain the replicated AWEID"
+        );
+
         let follower_only_user =
             Identity::generate(Username::new("follower-only-user".to_string()).unwrap());
         let follower_only_message = UserRegistry::registration_message(
