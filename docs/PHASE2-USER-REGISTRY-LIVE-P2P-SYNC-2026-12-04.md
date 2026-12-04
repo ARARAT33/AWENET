@@ -53,6 +53,21 @@ Site manifests and Data Centre/Data Group/Group Centre runtime state are not yet
 
 The two local anchors detect rollback of either one anchor, not a complete filesystem rollback restoring both anchors and the snapshot. Production still needs protected backups, host integrity or an external monotonic trust anchor.
 
+## Runtime verification update (2026-12-04)
+
+The product smoke test `product_runtime_founder_pushes_network_control_over_encrypted_transport` now also exercises the live User Registry path:
+
+1. The Founder registers a new AWEID through `POST /api/users/register`.
+2. The follower receives the Founder-signed snapshot over authenticated P2P stream 205.
+3. The follower's live `GET /api/users` view advances to the expected sequence and contains the new AWEID.
+4. The persisted follower `users.json` is re-verified with the pinned Founder public key and checked for the same sequence/account.
+5. A follower-side registration attempt is rejected with HTTP 403.
+6. The Founder observes an application ACK bound to the exact follower AWEID, sequence and snapshot digest.
+
+The Founder sender now reads `users.json` through `user_registry::read_snapshot_bytes()`, which checks the 64 MiB metadata limit and caps the actual read at limit + 1 to detect concurrent growth. The public reader has an over-limit regression test using a sparse file.
+
+The two product follower fixtures now provision a Founder-signed `users.json` and set `AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP=1` only for the explicit initial enrollment. This reflects the current bootstrap contract; automatic first-snapshot request/bootstrap over P2P is still not implemented.
+
 ## Validation scope
 
-A new core integration test exercises two actual TCP Nodes using the authenticated P2P transport, multi-chunk transfer, Founder-sender binding, follower replica apply and application ACK. Product-mode startup/HTTP runtime tests and three-physical-device acceptance tests remain required before release.
+The core integration test exercises two actual TCP Nodes using authenticated P2P, multi-chunk transfer, Founder-sender binding, follower replica apply and application ACK. The product smoke test additionally exercises the real Node processes, HTTP registration/read-only behavior, persisted snapshot verification and Founder ACK. Three-physical-device acceptance, automatic first-snapshot bootstrap, Site Manifest replication and end-to-end session invalidation after a replicated status change remain required before release.
