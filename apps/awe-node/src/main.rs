@@ -460,7 +460,8 @@ fn spawn_user_registry_sync_loop(
             let founder_public_key = node.identity.public.public_key;
             let local_founder_id = node.identity.public.awe_id.to_hex();
             let loaded = tokio::task::spawn_blocking(move || -> Result<_> {
-                let bytes = fs::read(read_path)?;
+                let bytes = user_registry::read_snapshot_bytes(&read_path)
+                    .map_err(anyhow::Error::msg)?;
                 let registry = user_registry::load_verified_bytes(&bytes, &founder_public_key)
                     .map_err(anyhow::Error::msg)?;
                 if registry.founder_awe_id() != local_founder_id {
