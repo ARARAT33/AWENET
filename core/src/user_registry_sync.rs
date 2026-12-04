@@ -298,9 +298,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
 
-        let verified =
-            user_registry::load_verified_bytes(&completed.bytes, &founder_identity.public.public_key)
-                .unwrap();
+        let verified = user_registry::load_verified_bytes(
+            &completed.bytes,
+            &founder_identity.public.public_key,
+        )
+        .unwrap();
         assert_eq!(verified.sequence(), sequence);
         assert_eq!(*blake3::hash(&completed.bytes).as_bytes(), digest);
         assert!(replica
