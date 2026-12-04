@@ -3329,9 +3329,8 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             })
             .to_string(),
         );
-        let registration: serde_json::Value =
-            serde_json::from_str(&registration_response)
-                .expect("Founder User Registry registration JSON");
+        let registration: serde_json::Value = serde_json::from_str(&registration_response)
+            .expect("Founder User Registry registration JSON");
         assert_eq!(
             registration["status"].as_str(),
             Some("created"),
@@ -3347,13 +3346,11 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             let follower_registry: serde_json::Value =
                 serde_json::from_str(&get(&follower_ui, "/api/users"))
                     .expect("follower live User Registry JSON");
-            let has_replicated_user = follower_registry["users"]
-                .as_array()
-                .is_some_and(|users| {
-                    users.iter().any(|user| {
-                        user["awe_id"].as_str() == Some(replicated_user_id.as_str())
-                    })
-                });
+            let has_replicated_user = follower_registry["users"].as_array().is_some_and(|users| {
+                users
+                    .iter()
+                    .any(|user| user["awe_id"].as_str() == Some(replicated_user_id.as_str()))
+            });
             if follower_registry["sequence"].as_u64() == Some(expected_registry_sequence)
                 && has_replicated_user
             {
