@@ -5100,15 +5100,27 @@ async fn run_product() -> Result<()> {
     let dispatcher_network_control = network_control_state.clone();
     let dispatcher_network_control_path = network_control_path.clone();
     let dispatcher_network_control_checkpoint_path = network_control_checkpoint_path.clone();
+    let dispatcher_user_registry = user_registry_state.clone();
+    let dispatcher_user_registry_replica = user_registry_replica_state.clone();
+    let dispatcher_user_registry_path = user_registry_path.clone();
+    let dispatcher_user_registry_checkpoint_path = user_registry_checkpoint_path.clone();
+    let dispatcher_user_registry_sync_acks = user_registry_sync_acks.clone();
     let dispatcher_trusted_founder_public_key = trusted_founder_public_key;
     let dispatcher_enforce_peer_admission = enforce_peer_admission;
     let dispatcher_network_control_sync_acks = network_control_sync_acks.clone();
     tokio::spawn(async move {
         let mut network_control_sync_assembler = SnapshotAssembler::default();
+        let mut user_registry_sync_assembler = user_registry_sync::new_assembler()
+            .expect("the fixed User Registry sync size limit is valid");
         loop {
             if network_control_sync_assembler.expire_if_stale(std::time::Instant::now()) {
                 eprintln!(
-                    "AWENET discarded an incomplete Founder snapshot assembly after 60 seconds of inactivity"
+                    "AWENET discarded an incomplete Founder network snapshot assembly after 60 seconds of inactivity"
+                );
+            }
+            if user_registry_sync_assembler.expire_if_stale(std::time::Instant::now()) {
+                eprintln!(
+                    "AWENET discarded an incomplete Founder User Registry assembly after 60 seconds of inactivity"
                 );
             }
             for (sender, stream, payload) in dispatcher_node.take_inbox() {
@@ -5124,6 +5136,145 @@ async fn run_product() -> Result<()> {
                     if let Ok(mut side) = dispatcher_verifier_side.lock() {
                         side.record_traffic(&sender, payload.len() as u64, now);
                     }
+                }
+                if stream == USER_REGISTRY_SYNC_STREAM {
+                    if !dispatcher_enforce_peer_admission
+                        || !runtime_policy.allows_message(payload.len())
+                    {
+                        continue;
+                    }
+                    match user_registry_sync::decode(&payload) {
+                        Ok(UserRegistrySyncMessage::SnapshotChunk(chunk)) => {
+                            // Only a follower with a distinct, pinned Founder accepts
+                            // User Registry snapshots. A local Founder never follows peers.
+                            if dispatcher_trusted_founder_public_key
+                                == dispatcher_node.identity.public.public_key
+                            {
+                                continue;
+                            }
+                            let expected_founder_id =
+                                *AweId::from_public_key(&dispatcher_trusted_founder_public_key)
+                                    .as_bytes();
+                            match user_registry_sync_assembler.push_chunk(
+                                &sender,
+                                &expected_founder_id,
+                                &chunk,
+                                std::time::Instant::now(),
+                            ) {
+                                Ok(Some(completed)) => {
+                                    let sequence = completed.sequence;
+                                    let snapshot_digest = completed.snapshot_digest;
+                                    let path = dispatcher_user_registry_path.clone();
+                                    let checkpoint_path =
+                                        dispatcher_user_registry_checkpoint_path.clone();
+                                    let trusted_key = dispatcher_trusted_founder_public_key;
+                                    let local_identity = dispatcher_node.identity.clone();
+                                    let replica = dispatcher_user_registry_replica.clone();
+                                    let registry = dispatcher_user_registry.clone();
+                                    let bytes = completed.bytes;
+                                    let applied = tokio::task::spawn_blocking(move || {
+                                        apply_user_registry_snapshot_bytes(
+                                            UserRegistrySnapshotApplyContext {
+                                                snapshot_path: &path,
+                                                checkpoint_path: &checkpoint_path,
+                                                trusted_founder_public_key: &trusted_key,
+                                                local_node_identity: local_identity.as_ref(),
+                                                replica: &replica,
+                                                registry: &registry,
+                                            },
+                                            sequence,
+                                            snapshot_digest,
+                                            &bytes,
+                                        )
+                                    })
+                                    .await;
+
+                                    let status = match applied {
+                                        Ok(Ok(changed)) => {
+                                            let status = if changed {
+                                                SnapshotAckStatus::Applied
+                                            } else {
+                                                SnapshotAckStatus::AlreadyCurrent
+                                            };
+                                            eprintln!(
+                                                "AWENET follower applied Founder User Registry sequence {sequence} (changed={changed})"
+                                            );
+                                            status
+                                        }
+                                        Ok(Err(error)) => {
+                                            eprintln!(
+                                                "AWENET received Founder User Registry sequence {sequence} but did not apply it: {error}"
+                                            );
+                                            SnapshotAckStatus::Rejected
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "AWENET Founder User Registry apply worker failed: {error}"
+                                            );
+                                            SnapshotAckStatus::Rejected
+                                        }
+                                    };
+                                    send_user_registry_sync_ack(
+                                        &dispatcher_node,
+                                        &sender,
+                                        sequence,
+                                        snapshot_digest,
+                                        status,
+                                    )
+                                    .await;
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    eprintln!("AWENET User Registry snapshot chunk rejected: {error}");
+                                }
+                            }
+                        }
+                        Ok(UserRegistrySyncMessage::SnapshotAck(acknowledgement)) => {
+                            // Application acknowledgements are meaningful only on
+                            // the Founder, and only from currently admitted Nodes.
+                            if dispatcher_trusted_founder_public_key
+                                != dispatcher_node.identity.public.public_key
+                            {
+                                continue;
+                            }
+                            let peers = dispatcher_node.peers().await;
+                            let Some(peer) = peers.into_iter().find(|peer| peer.awe_id == sender)
+                            else {
+                                continue;
+                            };
+                            let admitted = dispatcher_network_control
+                                .lock()
+                                .map(|control| {
+                                    control.is_node_admitted(&hex::encode(sender), &peer.public_key)
+                                })
+                                .unwrap_or(false);
+                            if !admitted {
+                                continue;
+                            }
+                            let accepted = dispatcher_user_registry_sync_acks
+                                .lock()
+                                .map(|mut tracker| tracker.accept_ack(sender, &acknowledgement))
+                                .unwrap_or(false);
+                            if !accepted {
+                                eprintln!(
+                                    "AWENET ignored unmatched or stale User Registry acknowledgement from {} for sequence {}",
+                                    hex::encode(sender),
+                                    acknowledgement.sequence
+                                );
+                                continue;
+                            }
+                            eprintln!(
+                                "AWENET received User Registry acknowledgement from {} for sequence {} ({:?})",
+                                hex::encode(sender),
+                                acknowledgement.sequence,
+                                acknowledgement.status
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("AWENET User Registry sync message rejected: {error}");
+                        }
+                    }
+                    continue;
                 }
                 if stream == NETWORK_CONTROL_SYNC_STREAM {
                     if !dispatcher_enforce_peer_admission
