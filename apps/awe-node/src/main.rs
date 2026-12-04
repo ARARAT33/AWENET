@@ -2086,6 +2086,11 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
         marketplace_catalog,
         ui_address,
     } = state;
+    let local_node_awe_id = node.identity.public.awe_id.to_hex();
+    let local_founder = network_control
+        .lock()
+        .map(|control| control.founder_awe_id() == local_node_awe_id.as_str())
+        .unwrap_or(false);
     let request = read_http_request(&mut stream).await?;
     if !local_request_allowed(&request) {
         stream
@@ -2370,6 +2375,14 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
             }
         },
         "/api/network/control" if method == "POST" => {
+            if !local_founder {
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "network_control_is_founder_authoritative",
+                )
+                .await;
+            }
             let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
             if body.len() > network_control::MAX_NETWORK_ACTION_BYTES.saturating_add(4096) {
                 return write_json_error(&mut stream, "413 Payload Too Large", "network_action_request_too_large").await;
@@ -2698,6 +2711,14 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
             }
         },
         "/api/users/register" if method == "POST" => {
+            if !local_founder {
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "user_registry_is_founder_authoritative",
+                )
+                .await;
+            }
             let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed = match serde_json::from_str::<serde_json::Value>(body) {
                 Ok(value) => value,
@@ -2743,6 +2764,14 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
             }
         },
         "/api/admin/users/role" if method == "POST" => {
+            if !local_founder {
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "user_registry_is_founder_authoritative",
+                )
+                .await;
+            }
             let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed: serde_json::Value = match serde_json::from_str(body) {
                 Ok(value) => value,
@@ -2820,6 +2849,14 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
             response
         },
         "/api/admin/users/status" if method == "POST" => {
+            if !local_founder {
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "user_registry_is_founder_authoritative",
+                )
+                .await;
+            }
             let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed: serde_json::Value = match serde_json::from_str(body) {
                 Ok(value) => value,
