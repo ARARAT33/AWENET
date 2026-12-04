@@ -4673,11 +4673,7 @@ async fn run_product() -> Result<()> {
     };
     let node_id = format_uid(identity.public.awe_id.as_bytes());
     let user_registry_path = data_dir.join("users.json");
-    let user_registry_state: UserRegistryState = Arc::new(Mutex::new(
-        user_registry::load_or_create(&user_registry_path, &identity, now_unix())
-            .map_err(anyhow::Error::msg)?,
-    ));
-    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));
+    let user_registry_checkpoint_path = data_dir.join("users.checkpoint.json");
     let network_control_path = data_dir.join("network-control.json");
     let network_control_checkpoint_path = data_dir.join("network-control.checkpoint.json");
     let enforce_peer_admission = peer_admission_enforcement_enabled();
@@ -4693,6 +4689,36 @@ async fn run_product() -> Result<()> {
         (control, identity.public.public_key)
     };
     let network_control_state: NetworkControlState = Arc::new(Mutex::new(network_control));
+
+    let (user_registry, user_registry_replica) = if enforce_peer_admission
+        && trusted_founder_public_key != identity.public.public_key
+    {
+        let allow_bootstrap = user_registry_checkpoint_bootstrap_enabled();
+        if allow_bootstrap {
+            eprintln!(
+                "WARNING: AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP is enabled; unset it after this verified startup"
+            );
+        }
+        let replica = UserRegistryReplica::load(
+            &user_registry_path,
+            &user_registry_checkpoint_path,
+            &trusted_founder_public_key,
+            &identity,
+            allow_bootstrap,
+        )
+        .map_err(anyhow::Error::msg)?;
+        (replica.registry().clone(), Some(replica))
+    } else {
+        (
+            user_registry::load_or_create(&user_registry_path, &identity, now_unix())
+                .map_err(anyhow::Error::msg)?,
+            None,
+        )
+    };
+    let user_registry_state: UserRegistryState = Arc::new(Mutex::new(user_registry));
+    let user_registry_replica_state: UserRegistryReplicaState =
+        Arc::new(Mutex::new(user_registry_replica));
+    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));
     let founder_guard_path = data_dir.join("founder-passkeys.json");
     let founder_guard = Arc::new(Mutex::new(
         passkey_store::load_or_install(&founder_guard_path, &identity, now_unix())
