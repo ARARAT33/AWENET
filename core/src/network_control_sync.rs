@@ -32,7 +32,9 @@ pub enum SnapshotAckStatus {
 pub struct SnapshotChunk {
     pub version: u16,
     pub sequence: u64,
-    /// Digest of the exact inner snapshot string covered by the Founder signature.
+    /// Digest of the stream-specific signed snapshot payload. Network
+    /// Control hashes its inner snapshot; User Registry hashes its complete
+    /// Founder-signed envelope.
     pub snapshot_digest: [u8; 32],
     /// Digest of the complete signed envelope transferred over this stream.
     pub transfer_digest: [u8; 32],
