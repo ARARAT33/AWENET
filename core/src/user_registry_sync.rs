@@ -299,7 +299,7 @@ mod tests {
         };
 
         let verified =
-            user_registry::load_verified_bytes(&completed.bytes, &founder.public.public_key)
+            user_registry::load_verified_bytes(&completed.bytes, &founder_identity.public.public_key)
                 .unwrap();
         assert_eq!(verified.sequence(), sequence);
         assert_eq!(*blake3::hash(&completed.bytes).as_bytes(), digest);
@@ -309,7 +309,7 @@ mod tests {
                 &completed.bytes,
                 &checkpoint_path,
                 &founder_identity.public.public_key,
-                &follower,
+                follower_identity.as_ref(),
             )
             .unwrap());
         assert_eq!(replica.sequence(), sequence);
