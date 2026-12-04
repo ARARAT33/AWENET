@@ -44,6 +44,10 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 2
+      - name: Verify pull request merge commit checkout
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -118,6 +122,10 @@ jobs:
       # Use the pull request merge ref so architecture checks cover
       # the combined source + target tree.
       - uses: actions/checkout@v5
+      - name: Verify pull request merge commit checkout
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Reject unfinished markers
         shell: bash
         run: |
