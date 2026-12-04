@@ -2765,6 +2765,10 @@ fn product_runtime_follower_uses_pinned_founder_snapshot_and_hot_reloads() {
     let control_path = data.join("network-control.json");
     network_control::save(&control_path, &control, &founder)
         .expect("write Founder-signed follower snapshot");
+    let user_registry_path = data.join("users.json");
+    let initial_user_registry = UserRegistry::new(&founder, initial_time);
+    user_registry::save(&user_registry_path, &initial_user_registry, &founder)
+        .expect("write Founder-signed follower User Registry bootstrap snapshot");
 
     let transport_listener =
         std::net::TcpListener::bind("127.0.0.1:0").expect("reserve transport port");
@@ -2787,6 +2791,7 @@ fn product_runtime_follower_uses_pinned_founder_snapshot_and_hot_reloads() {
                 founder_public_key.as_str(),
             ),
             ("AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP", "1"),
+            ("AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP", "1"),
         ],
     );
 
@@ -3089,6 +3094,19 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
         follower_data.join("network-control.json"),
     )
     .expect("provision initial pinned Founder snapshot");
+    let founder_user_registry_path = founder_data.join("users.json");
+    let initial_user_registry = UserRegistry::new(&founder, initial_time);
+    user_registry::save(
+        &founder_user_registry_path,
+        &initial_user_registry,
+        &founder,
+    )
+    .expect("write initial Founder-signed User Registry");
+    fs::copy(
+        &founder_user_registry_path,
+        follower_data.join("users.json"),
+    )
+    .expect("provision initial pinned Founder User Registry");
 
     let listeners: Vec<_> = (0..4)
         .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("reserve local port"))
@@ -3125,6 +3143,7 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
                 founder_public_key.as_str(),
             ),
             ("AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP", "1"),
+            ("AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP", "1"),
         ],
     );
 
