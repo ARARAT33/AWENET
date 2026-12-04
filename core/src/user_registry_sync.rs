@@ -181,8 +181,10 @@ mod tests {
         let founder_address = reserve_loopback_address().await;
         let follower_address = reserve_loopback_address().await;
 
-        let founder_node = Node::new(founder.clone(), founder_address);
-        let follower_node = Node::new(follower.clone(), follower_address);
+        let founder_node = Node::new(founder, founder_address);
+        let follower_node = Node::new(follower, follower_address);
+        let founder_identity = founder_node.identity.clone();
+        let follower_identity = follower_node.identity.clone();
         let founder_listener_node = founder_node.clone();
         let follower_listener_node = follower_node.clone();
         let founder_listener = tokio::spawn(async move {
@@ -194,8 +196,8 @@ mod tests {
 
         bootstrap_until_connected(&founder_node, follower_address).await;
         bootstrap_until_connected(&follower_node, founder_address).await;
-        let founder_id = *founder.public.awe_id.as_bytes();
-        let follower_id = *follower.public.awe_id.as_bytes();
+        let founder_id = *founder_identity.public.awe_id.as_bytes();
+        let follower_id = *follower_identity.public.awe_id.as_bytes();
 
         let root = std::env::temp_dir().join(format!(
             "awenet-user-registry-sync-{}-{}",
@@ -218,14 +220,14 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut initial = UserRegistry::new(&founder, now);
-        user_registry::save(&founder_snapshot_path, &initial, &founder).unwrap();
+        let mut initial = UserRegistry::new(founder_identity.as_ref(), now);
+        user_registry::save(&founder_snapshot_path, &initial, founder_identity.as_ref()).unwrap();
         fs::copy(&founder_snapshot_path, &follower_snapshot_path).unwrap();
         let mut replica = UserRegistryReplica::load(
             &follower_snapshot_path,
             &checkpoint_path,
-            &founder.public.public_key,
-            &follower,
+            &founder_identity.public.public_key,
+            follower_identity.as_ref(),
             true,
         )
         .unwrap();
@@ -247,7 +249,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        user_registry::save(&founder_snapshot_path, &initial, &founder).unwrap();
+        user_registry::save(&founder_snapshot_path, &initial, founder_identity.as_ref()).unwrap();
         let snapshot_bytes = fs::read(&founder_snapshot_path).unwrap();
         let sequence = initial.sequence();
         let digest = *blake3::hash(&snapshot_bytes).as_bytes();
@@ -306,7 +308,7 @@ mod tests {
                 &follower_snapshot_path,
                 &completed.bytes,
                 &checkpoint_path,
-                &founder.public.public_key,
+                &founder_identity.public.public_key,
                 &follower,
             )
             .unwrap());
