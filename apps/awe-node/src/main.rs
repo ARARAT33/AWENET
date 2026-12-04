@@ -4829,6 +4829,13 @@ async fn run_product() -> Result<()> {
     let policy_path = data_dir.join("policy.json");
     let initial_policy = policy::load_or_create(&policy_path).map_err(anyhow::Error::msg)?;
     let policy_state: PolicyState = Arc::new(Mutex::new(initial_policy));
+    if enforce_peer_admission
+        && !current_policy(&policy_state).allows_stream(USER_REGISTRY_SYNC_STREAM)
+    {
+        eprintln!(
+            "AWENET User Registry P2P synchronization is disabled by the local policy; explicitly allow stream {USER_REGISTRY_SYNC_STREAM} to enable it"
+        );
+    }
     let network_control_sync_acks: NetworkControlSyncAcks = Arc::new(Mutex::new(
         network_control_sync::SnapshotAckTracker::default(),
     ));
