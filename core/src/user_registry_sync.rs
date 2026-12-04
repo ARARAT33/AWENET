@@ -156,7 +156,11 @@ mod tests {
         let snapshot_path = root.join("users.json");
         let checkpoint_path = root.join("users.checkpoint.json");
 
-        let mut initial = UserRegistry::new(&founder, 1_800_000_000);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut initial = UserRegistry::new(&founder, now);
         user_registry::save(&snapshot_path, &initial, &founder).unwrap();
         let mut replica = UserRegistryReplica::load(
             &snapshot_path,
@@ -167,10 +171,12 @@ mod tests {
         )
         .unwrap();
 
+        let mut last_user_awe_id = String::new();
         for index in 0..100 {
             let username = format!("replica-user-{index}");
             let account_identity =
                 Identity::generate(Username::new(username.clone()).unwrap());
+            last_user_awe_id = account_identity.public.awe_id.to_hex();
             let message = UserRegistry::registration_message(
                 &username,
                 &account_identity.public.public_key,
@@ -181,7 +187,7 @@ mod tests {
                     &username,
                     &account_identity.public.public_key,
                     &signature,
-                    1_800_000_001 + index,
+                    now + 1 + index,
                 )
                 .unwrap();
         }
@@ -209,7 +215,7 @@ mod tests {
 
         let mut assembler = new_assembler().unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let completed = loop {
+        let completed = 'receive: loop {
             for (sender, stream, payload) in follower_node.take_inbox() {
                 if stream != USER_REGISTRY_SYNC_STREAM {
                     continue;
@@ -226,32 +232,13 @@ mod tests {
                             )
                             .unwrap()
                         {
-                            break snapshot;
+                            break 'receive snapshot;
                         }
                     }
                     UserRegistrySyncMessage::SnapshotAck(_) => {
                         panic!("follower received an acknowledgement on the inbound snapshot stream")
                     }
                 }
-            }
-            if let Some(snapshot) = {
-                // The completed snapshot is moved out of the inbox loop above.
-                // The assembler is empty after completion; use the persisted
-                // snapshot below as the completion signal.
-                if replica.sequence() < sequence {
-                    None
-                } else {
-                    Some(())
-                }
-            } {
-                let _ = snapshot;
-                break user_registry::load_verified_bytes(
-                    &snapshot_path,
-                    &founder.public.public_key,
-                )
-                .err()
-                .map(|_| unreachable!())
-                .unwrap_or_else(|| unreachable!());
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -277,7 +264,7 @@ mod tests {
             )
             .unwrap());
         assert_eq!(replica.sequence(), sequence);
-        assert!(replica.registry().get(&founder.public.awe_id.to_hex()).is_some());
+        assert!(replica.registry().get(&last_user_awe_id).is_some());
 
         let acknowledgement = UserRegistrySyncMessage::SnapshotAck(SnapshotAck {
             version: NETWORK_CONTROL_SYNC_VERSION,
