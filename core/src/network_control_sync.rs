@@ -190,7 +190,9 @@ pub fn decode(bytes: &[u8]) -> Result<NetworkControlSyncMessage, NetworkControlS
 }
 
 /// Splits one already-signed Founder envelope into bounded transport messages.
-/// The snapshot digest is the value retained by the local anti-rollback anchors.
+/// The stream-specific signed snapshot digest is retained by local
+/// anti-rollback anchors (Network Control hashes its inner snapshot; User
+/// Registry hashes the complete Founder-signed registry envelope).
 pub fn chunk_snapshot(
     bytes: &[u8],
     sequence: u64,
