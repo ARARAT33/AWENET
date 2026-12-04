@@ -110,7 +110,11 @@ mod tests {
     async fn bootstrap_until_connected(node: &Node, address: SocketAddr) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if node.bootstrap(&[address]).await.unwrap_or_default() > 0 {
+            if !node.peers().await.is_empty() {
+                return;
+            }
+            let _ = node.bootstrap(&[address]).await;
+            if !node.peers().await.is_empty() {
                 return;
             }
             assert!(
