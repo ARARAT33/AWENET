@@ -609,6 +609,13 @@ fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, UserRegistryErr
     Ok(bytes)
 }
 
+/// Reads a Founder User Registry snapshot with the same 64 MiB bound used by
+/// verification and persistence. The reader checks file metadata and still
+/// caps the actual read at limit + 1 to detect concurrent file growth.
+pub fn read_snapshot_bytes(path: &Path) -> Result<Vec<u8>, UserRegistryError> {
+    read_bounded_file(path, MAX_USER_REGISTRY_FILE_BYTES)
+}
+
 /// Atomically saves a founder-signed registry snapshot. The raw signing key is
 /// never written to this file; only the signed public account directory is.
 pub fn save(
@@ -1375,6 +1382,20 @@ mod tests {
         fs::write(&path, b"123456789").unwrap();
         assert_eq!(
             read_bounded_file(&path, 8).unwrap_err(),
+            UserRegistryError::StoreTooLarge
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn public_snapshot_reader_rejects_files_over_the_registry_limit() {
+        let path = test_path("public-bounded-read");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_USER_REGISTRY_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        assert_eq!(
+            read_snapshot_bytes(&path).unwrap_err(),
             UserRegistryError::StoreTooLarge
         );
         fs::remove_file(path).unwrap();
