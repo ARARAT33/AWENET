@@ -303,8 +303,7 @@ impl SnapshotAssembler {
     ) -> Result<Self, NetworkControlSyncError> {
         if max_snapshot_bytes == 0
             || max_snapshot_bytes > u32::MAX as usize
-            || (max_snapshot_bytes + SYNC_CHUNK_BYTES - 1) / SYNC_CHUNK_BYTES
-                > u16::MAX as usize
+            || (max_snapshot_bytes + SYNC_CHUNK_BYTES - 1) / SYNC_CHUNK_BYTES > u16::MAX as usize
         {
             return Err(NetworkControlSyncError::SnapshotTooLarge);
         }
@@ -355,8 +354,7 @@ impl SnapshotAssembler {
         } else {
             (total_bytes + SYNC_CHUNK_BYTES - 1) / SYNC_CHUNK_BYTES
         };
-        let max_chunks =
-            (self.max_snapshot_bytes + SYNC_CHUNK_BYTES - 1) / SYNC_CHUNK_BYTES;
+        let max_chunks = (self.max_snapshot_bytes + SYNC_CHUNK_BYTES - 1) / SYNC_CHUNK_BYTES;
         if total_bytes == 0
             || total_bytes > self.max_snapshot_bytes
             || chunk_count == 0

@@ -184,13 +184,10 @@ mod tests {
         let mut last_user_awe_id = String::new();
         for index in 0..100 {
             let username = format!("replica-user-{index}");
-            let account_identity =
-                Identity::generate(Username::new(username.clone()).unwrap());
+            let account_identity = Identity::generate(Username::new(username.clone()).unwrap());
             last_user_awe_id = account_identity.public.awe_id.to_hex();
-            let message = UserRegistry::registration_message(
-                &username,
-                &account_identity.public.public_key,
-            );
+            let message =
+                UserRegistry::registration_message(&username, &account_identity.public.public_key);
             let signature = account_identity.sign(&message);
             initial
                 .register(
@@ -214,11 +211,7 @@ mod tests {
             .unwrap();
 
         let receipts = founder_node
-            .send_to_peer_confirmed_batch(
-                &follower_id,
-                USER_REGISTRY_SYNC_STREAM,
-                payloads,
-            )
+            .send_to_peer_confirmed_batch(&follower_id, USER_REGISTRY_SYNC_STREAM, payloads)
             .await
             .unwrap();
         assert_eq!(receipts.len(), messages.len());
@@ -234,19 +227,16 @@ mod tests {
                 match decode(&payload).unwrap() {
                     UserRegistrySyncMessage::SnapshotChunk(chunk) => {
                         if let Some(snapshot) = assembler
-                            .push_chunk(
-                                &sender,
-                                &founder_id,
-                                &chunk,
-                                std::time::Instant::now(),
-                            )
+                            .push_chunk(&sender, &founder_id, &chunk, std::time::Instant::now())
                             .unwrap()
                         {
                             break 'receive snapshot;
                         }
                     }
                     UserRegistrySyncMessage::SnapshotAck(_) => {
-                        panic!("follower received an acknowledgement on the inbound snapshot stream")
+                        panic!(
+                            "follower received an acknowledgement on the inbound snapshot stream"
+                        )
                     }
                 }
             }
@@ -257,11 +247,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
 
-        let verified = user_registry::load_verified_bytes(
-            &completed.bytes,
-            &founder.public.public_key,
-        )
-        .unwrap();
+        let verified =
+            user_registry::load_verified_bytes(&completed.bytes, &founder.public.public_key)
+                .unwrap();
         assert_eq!(verified.sequence(), sequence);
         assert_eq!(*blake3::hash(&completed.bytes).as_bytes(), digest);
         assert!(replica
@@ -316,7 +304,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(ack_received, "Founder did not receive the follower application ACK");
+        assert!(
+            ack_received,
+            "Founder did not receive the follower application ACK"
+        );
 
         founder_listener.abort();
         follower_listener.abort();

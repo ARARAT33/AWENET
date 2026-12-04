@@ -261,11 +261,8 @@ fn apply_user_registry_snapshot_bytes(
     expected_digest: [u8; 32],
     bytes: &[u8],
 ) -> Result<bool> {
-    let candidate = user_registry::load_verified_bytes(
-        bytes,
-        context.trusted_founder_public_key,
-    )
-    .map_err(anyhow::Error::msg)?;
+    let candidate = user_registry::load_verified_bytes(bytes, context.trusted_founder_public_key)
+        .map_err(anyhow::Error::msg)?;
     if candidate.sequence() != expected_sequence
         || *blake3::hash(bytes).as_bytes() != expected_digest
     {
@@ -282,9 +279,9 @@ fn apply_user_registry_snapshot_bytes(
         .replica
         .lock()
         .map_err(|_| anyhow::anyhow!("user registry replica lock is poisoned"))?;
-    let replica = replica_guard
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("this Node is not configured as a User Registry follower"))?;
+    let replica = replica_guard.as_mut().ok_or_else(|| {
+        anyhow::anyhow!("this Node is not configured as a User Registry follower")
+    })?;
     if active.sequence() > replica.sequence() {
         anyhow::bail!("live User Registry is ahead of its durable follower replica");
     }
@@ -428,7 +425,9 @@ async fn send_user_registry_sync_ack(
                 .send_to_peer_confirmed(peer_id, USER_REGISTRY_SYNC_STREAM, encoded)
                 .await
             {
-                eprintln!("AWENET confirmed User Registry acknowledgement to Founder failed: {error}");
+                eprintln!(
+                    "AWENET confirmed User Registry acknowledgement to Founder failed: {error}"
+                );
             }
         }
         Err(error) => {
@@ -448,8 +447,7 @@ fn spawn_user_registry_sync_loop(
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
-        let mut last_attempts =
-            BTreeMap::<[u8; 32], (u64, [u8; 32], std::time::Instant)>::new();
+        let mut last_attempts = BTreeMap::<[u8; 32], (u64, [u8; 32], std::time::Instant)>::new();
 
         loop {
             interval.tick().await;
@@ -466,7 +464,9 @@ fn spawn_user_registry_sync_loop(
                 let registry = user_registry::load_verified_bytes(&bytes, &founder_public_key)
                     .map_err(anyhow::Error::msg)?;
                 if registry.founder_awe_id() != local_founder_id {
-                    anyhow::bail!("User Registry sync refused a store not signed by the local Founder");
+                    anyhow::bail!(
+                        "User Registry sync refused a store not signed by the local Founder"
+                    );
                 }
                 Ok((bytes, registry.sequence()))
             })
@@ -5262,7 +5262,9 @@ async fn run_product() -> Result<()> {
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
-                                    eprintln!("AWENET User Registry snapshot chunk rejected: {error}");
+                                    eprintln!(
+                                        "AWENET User Registry snapshot chunk rejected: {error}"
+                                    );
                                 }
                             }
                         }
