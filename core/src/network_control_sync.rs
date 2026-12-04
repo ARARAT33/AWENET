@@ -196,15 +196,31 @@ pub fn chunk_snapshot(
     sequence: u64,
     snapshot_digest: [u8; 32],
 ) -> Result<Vec<NetworkControlSyncMessage>, NetworkControlSyncError> {
+    chunk_snapshot_with_limit(bytes, sequence, snapshot_digest, MAX_SYNC_SNAPSHOT_BYTES)
+}
+
+/// Splits a signed snapshot using a caller-selected total-byte limit. The
+/// default network-control protocol remains capped at 16 MiB; other signed
+/// state streams can opt into their own existing bounded file size.
+pub fn chunk_snapshot_with_limit(
+    bytes: &[u8],
+    sequence: u64,
+    snapshot_digest: [u8; 32],
+    max_snapshot_bytes: usize,
+) -> Result<Vec<NetworkControlSyncMessage>, NetworkControlSyncError> {
     if bytes.is_empty() {
         return Err(NetworkControlSyncError::EmptySnapshot);
     }
-    if bytes.len() > MAX_SYNC_SNAPSHOT_BYTES {
+    if max_snapshot_bytes == 0
+        || max_snapshot_bytes > u32::MAX as usize
+        || (max_snapshot_bytes + SYNC_CHUNK_BYTES - 1) / SYNC_CHUNK_BYTES > u16::MAX as usize
+        || bytes.len() > max_snapshot_bytes
+    {
         return Err(NetworkControlSyncError::SnapshotTooLarge);
     }
 
     let chunk_count = (bytes.len() + SYNC_CHUNK_BYTES - 1) / SYNC_CHUNK_BYTES;
-    if chunk_count == 0 || chunk_count > MAX_SYNC_CHUNKS {
+    if chunk_count == 0 || chunk_count > u16::MAX as usize {
         return Err(NetworkControlSyncError::InvalidChunkMetadata);
     }
     let transfer_digest = *blake3::hash(bytes).as_bytes();
@@ -267,12 +283,37 @@ struct PendingSnapshot {
 
 /// Reassembles at most one transfer from the one Founder pinned by this Node.
 /// The 60-second inactivity expiry and 16 MiB hard cap bound memory use.
-#[derive(Default)]
 pub struct SnapshotAssembler {
     pending: Option<PendingSnapshot>,
+    max_snapshot_bytes: usize,
+}
+
+impl Default for SnapshotAssembler {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            max_snapshot_bytes: MAX_SYNC_SNAPSHOT_BYTES,
+        }
+    }
 }
 
 impl SnapshotAssembler {
+    pub fn with_max_snapshot_bytes(
+        max_snapshot_bytes: usize,
+    ) -> Result<Self, NetworkControlSyncError> {
+        if max_snapshot_bytes == 0
+            || max_snapshot_bytes > u32::MAX as usize
+            || (max_snapshot_bytes + SYNC_CHUNK_BYTES - 1) / SYNC_CHUNK_BYTES
+                > u16::MAX as usize
+        {
+            return Err(NetworkControlSyncError::SnapshotTooLarge);
+        }
+        Ok(Self {
+            pending: None,
+            max_snapshot_bytes,
+        })
+    }
+
     pub fn pending_bytes(&self) -> usize {
         self.pending
             .as_ref()
@@ -314,10 +355,12 @@ impl SnapshotAssembler {
         } else {
             (total_bytes + SYNC_CHUNK_BYTES - 1) / SYNC_CHUNK_BYTES
         };
+        let max_chunks =
+            (self.max_snapshot_bytes + SYNC_CHUNK_BYTES - 1) / SYNC_CHUNK_BYTES;
         if total_bytes == 0
-            || total_bytes > MAX_SYNC_SNAPSHOT_BYTES
+            || total_bytes > self.max_snapshot_bytes
             || chunk_count == 0
-            || chunk_count > MAX_SYNC_CHUNKS
+            || chunk_count > max_chunks
             || chunk_count != expected_count
             || chunk.chunk_index as usize >= chunk_count
             || chunk.chunk_hex.len() > SYNC_CHUNK_BYTES * 2
