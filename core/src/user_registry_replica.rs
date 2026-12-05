@@ -199,6 +199,106 @@ impl UserRegistryReplica {
         })
     }
 
+    /// Initializes or resumes a follower from the first Founder snapshot received over
+    /// authenticated P2P. The caller must authenticate the sender against the pinned
+    /// Founder identity and current peer-admission policy before invoking this method.
+    ///
+    /// The local Node-signed marker is written before the snapshot. If publication is
+    /// interrupted, the next authenticated retry can resume from that marker. If the
+    /// snapshot was already published, this method loads the durable replica and applies
+    /// the candidate normally, repairing an interrupted checkpoint write if necessary.
+    pub fn bootstrap_from_snapshot_bytes(
+        snapshot_path: &Path,
+        snapshot_bytes: &[u8],
+        checkpoint_path: &Path,
+        trusted_founder_public_key: &[u8; 32],
+        local_node_identity: &Identity,
+    ) -> Result<Self, UserRegistryReplicaError> {
+        let marker_path = checked_replica_paths(snapshot_path, checkpoint_path)?;
+        let candidate = verify_snapshot(snapshot_bytes, trusted_founder_public_key)?;
+
+        match fs::symlink_metadata(snapshot_path) {
+            Ok(_) => {
+                let mut existing = Self::load(
+                    snapshot_path,
+                    checkpoint_path,
+                    trusted_founder_public_key,
+                    local_node_identity,
+                    false,
+                )?;
+                existing.apply_snapshot_bytes(
+                    snapshot_path,
+                    snapshot_bytes,
+                    checkpoint_path,
+                    trusted_founder_public_key,
+                    local_node_identity,
+                )?;
+                return Ok(existing);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(UserRegistryReplicaError::Io(error.to_string())),
+        }
+
+        let mut marker = load_anchor(
+            &marker_path,
+            MARKER_CONTEXT,
+            trusted_founder_public_key,
+            local_node_identity,
+        )?;
+        let checkpoint = load_anchor(
+            checkpoint_path,
+            CHECKPOINT_CONTEXT,
+            trusted_founder_public_key,
+            local_node_identity,
+        )?;
+
+        let (high_sequence, high_digest) = match (checkpoint.as_ref(), marker.as_ref()) {
+            (Some(checkpoint), Some(marker)) => checkpoint_high_water(checkpoint, Some(marker))?,
+            (Some(checkpoint), None) => (checkpoint.sequence, checkpoint.snapshot_digest),
+            (None, Some(marker)) => (marker.sequence, marker.snapshot_digest),
+            (None, None) => {
+                let initial = anchor_payload(
+                    &candidate.registry,
+                    &candidate.digest,
+                    trusted_founder_public_key,
+                    local_node_identity,
+                )?;
+                // Establish the high-water mark before publishing the first snapshot.
+                // A crash here leaves a marker that the next P2P transfer can resume.
+                save_anchor(&marker_path, &initial, MARKER_CONTEXT, local_node_identity)?;
+                marker = Some(initial.clone());
+                (initial.sequence, initial.snapshot_digest)
+            }
+        };
+        validate_candidate_high_water(&candidate, high_sequence, &high_digest)?;
+
+        let payload = anchor_payload(
+            &candidate.registry,
+            &candidate.digest,
+            trusted_founder_public_key,
+            local_node_identity,
+        )?;
+        crate::storage::save_manifest(snapshot_path, snapshot_bytes)
+            .map_err(|error| UserRegistryReplicaError::Io(error.to_string()))?;
+
+        if marker.as_ref() != Some(&payload) {
+            save_anchor(&marker_path, &payload, MARKER_CONTEXT, local_node_identity)?;
+        }
+        if checkpoint.as_ref() != Some(&payload) {
+            save_anchor(
+                checkpoint_path,
+                &payload,
+                CHECKPOINT_CONTEXT,
+                local_node_identity,
+            )?;
+        }
+
+        Ok(Self {
+            registry: candidate.registry,
+            snapshot_digest: candidate.digest,
+        })
+    }
+
     /// Applies a newer Founder-signed snapshot. The snapshot is published
     /// before the marker and checkpoint so every interruption point can be
     /// recovered from a valid signed snapshot plus the highest durable anchor.
@@ -1241,4 +1341,85 @@ mod tests {
         let _ = fs::remove_file(&checkpoint_path);
         let _ = fs::remove_file(marker_path(&checkpoint_path));
     }
+    #[test]
+    fn first_p2p_snapshot_bootstrap_creates_durable_anchors() {
+        let founder = identity("bootstrap-founder");
+        let follower = identity("bootstrap-follower");
+        let registry = UserRegistry::new(&founder, 1);
+        let snapshot_path = temporary_path("bootstrap-snapshot");
+        let checkpoint_path = temporary_path("bootstrap-checkpoint");
+        let bytes = signed_snapshot(&registry, &founder);
+        let replica = UserRegistryReplica::bootstrap_from_snapshot_bytes(
+            &snapshot_path, &bytes, &checkpoint_path, &founder.public.public_key, &follower,
+        ).unwrap();
+        assert_eq!(replica.sequence(), 1);
+        assert!(snapshot_path.is_file());
+        assert!(checkpoint_path.is_file());
+        assert!(marker_path(&checkpoint_path).is_file());
+        let restored = UserRegistryReplica::load(
+            &snapshot_path, &checkpoint_path, &founder.public.public_key, &follower, false,
+        ).unwrap();
+        assert_eq!(restored.sequence(), 1);
+        let _ = fs::remove_file(snapshot_path);
+        let _ = fs::remove_file(&checkpoint_path);
+        let _ = fs::remove_file(marker_path(&checkpoint_path));
+    }
+
+    #[test]
+    fn first_p2p_snapshot_bootstrap_resumes_from_marker_after_interruption() {
+        let founder = identity("bootstrap-resume-founder");
+        let follower = identity("bootstrap-resume-follower");
+        let registry = UserRegistry::new(&founder, 1);
+        let snapshot_path = temporary_path("bootstrap-resume-snapshot");
+        let checkpoint_path = temporary_path("bootstrap-resume-checkpoint");
+        let bytes = signed_snapshot(&registry, &founder);
+        let candidate = verify_snapshot(&bytes, &founder.public.public_key).unwrap();
+        let payload = anchor_payload(
+            &candidate.registry, &candidate.digest, &founder.public.public_key, &follower,
+        ).unwrap();
+        let marker = marker_path(&checkpoint_path);
+        save_anchor(&marker, &payload, MARKER_CONTEXT, &follower).unwrap();
+        assert!(!snapshot_path.exists());
+        assert!(!checkpoint_path.exists());
+        let restored = UserRegistryReplica::bootstrap_from_snapshot_bytes(
+            &snapshot_path, &bytes, &checkpoint_path, &founder.public.public_key, &follower,
+        ).unwrap();
+        assert_eq!(restored.sequence(), 1);
+        assert!(snapshot_path.is_file());
+        assert!(checkpoint_path.is_file());
+        let _ = fs::remove_file(snapshot_path);
+        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(marker);
+    }
+
+    #[test]
+    fn first_p2p_snapshot_bootstrap_rejects_stale_snapshot_against_marker() {
+        let founder = identity("bootstrap-stale-founder");
+        let follower = identity("bootstrap-stale-follower");
+        let user = identity("bootstrap-stale-user");
+        let mut newer = UserRegistry::new(&founder, 1);
+        register(&mut newer, &user, "bootstrap-stale-user", 2);
+        let newer_bytes = signed_snapshot(&newer, &founder);
+        let newer_candidate = verify_snapshot(&newer_bytes, &founder.public.public_key).unwrap();
+        let payload = anchor_payload(
+            &newer_candidate.registry, &newer_candidate.digest, &founder.public.public_key, &follower,
+        ).unwrap();
+        let snapshot_path = temporary_path("bootstrap-stale-snapshot");
+        let checkpoint_path = temporary_path("bootstrap-stale-checkpoint");
+        let marker = marker_path(&checkpoint_path);
+        save_anchor(&marker, &payload, MARKER_CONTEXT, &follower).unwrap();
+        let older = UserRegistry::new(&founder, 1);
+        let older_bytes = signed_snapshot(&older, &founder);
+        assert_eq!(
+            UserRegistryReplica::bootstrap_from_snapshot_bytes(
+                &snapshot_path, &older_bytes, &checkpoint_path, &founder.public.public_key, &follower,
+            ).unwrap_err(),
+            UserRegistryReplicaError::StaleSnapshot
+        );
+        assert!(!snapshot_path.exists());
+        assert!(!checkpoint_path.exists());
+        let _ = fs::remove_file(marker);
+    }
+
+
 }

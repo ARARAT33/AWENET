@@ -3102,11 +3102,6 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
         &founder,
     )
     .expect("write initial Founder-signed User Registry");
-    fs::copy(
-        &founder_user_registry_path,
-        follower_data.join("users.json"),
-    )
-    .expect("provision initial pinned Founder User Registry");
 
     let listeners: Vec<_> = (0..4)
         .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("reserve local port"))
@@ -3143,13 +3138,34 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
                 founder_public_key.as_str(),
             ),
             ("AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP", "1"),
-            ("AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP", "1"),
         ],
     );
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         wait_for_health(&founder_ui);
         wait_for_health(&follower_ui);
+        assert!(
+            !follower_data.join("users.json").exists(),
+            "follower fixture must start without a pre-seeded User Registry"
+        );
+        let pending_users = request_raw(
+            &follower_ui,
+            &format!("GET /api/users HTTP/1.1\r\nHost: {follower_ui}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(
+            pending_users.starts_with("HTTP/1.1 503 Service Unavailable")
+                && pending_users.contains("user_registry_bootstrap_pending"),
+            "follower user APIs must fail closed before first Founder snapshot: {pending_users}"
+        );
+        let pending_login = post_raw(
+            &follower_ui,
+            "/api/auth/challenge",
+            &serde_json::json!({"awe_id": follower.public.awe_id.to_hex()}).to_string(),
+        );
+        assert!(
+            pending_login.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "AWEID login must remain unavailable until the Founder registry is verified: {pending_login}"
+        );
         let founder_token = login_user(&founder_ui, &founder);
 
         let connect_response = post(
@@ -3184,6 +3200,39 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             }
             thread::sleep(Duration::from_millis(100));
         }
+
+        let registry_bootstrap_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let response = request_raw(
+                &follower_ui,
+                &format!("GET /api/users HTTP/1.1\r\nHost: {follower_ui}\r\nConnection: close\r\n\r\n"),
+            );
+            if response.starts_with("HTTP/1.1 200 OK") {
+                let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
+                let registry: serde_json::Value =
+                    serde_json::from_str(body).expect("bootstrapped follower User Registry JSON");
+                assert_eq!(registry["founder_awe_id"], founder.public.awe_id.to_hex());
+                assert_eq!(registry["sequence"].as_u64(), Some(1));
+                break;
+            }
+            assert!(
+                response.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "unexpected response while waiting for first Founder User Registry snapshot: {response}"
+            );
+            if Instant::now() >= registry_bootstrap_deadline {
+                panic!(
+                    "follower did not bootstrap its first User Registry over P2P\nFounder log:\n{}\nFollower log:\n{}",
+                    node_log_tail(&founder_log, 4000),
+                    node_log_tail(&follower_log, 4000)
+                );
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        assert!(
+            follower_data.join("users.checkpoint.json").is_file()
+                && follower_data.join("users.bootstrap.json").is_file(),
+            "first P2P bootstrap must persist both local anti-rollback anchors"
+        );
 
         let action = NetworkAction::CreateCentre {
             centre_id: "dc-auto-sync-target".into(),

@@ -50,7 +50,10 @@ use std::{
     env, fs,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -93,6 +96,7 @@ type ContributionState = Arc<Mutex<ResourceContribution>>;
 type FounderGuardState = Arc<Mutex<FounderGuard>>;
 type UserRegistryState = Arc<Mutex<UserRegistry>>;
 type UserRegistryReplicaState = Arc<Mutex<Option<UserRegistryReplica>>>;
+type UserRegistryReadyState = Arc<AtomicBool>;
 type UserLoginState = Arc<Mutex<UserLogin>>;
 type NetworkControlState = Arc<Mutex<NetworkControlPlane>>;
 type NetworkControlSyncAcks = Arc<Mutex<network_control_sync::SnapshotAckTracker>>;
@@ -253,6 +257,7 @@ struct UserRegistrySnapshotApplyContext<'a> {
     local_node_identity: &'a Identity,
     replica: &'a UserRegistryReplicaState,
     registry: &'a UserRegistryState,
+    ready: &'a UserRegistryReadyState,
 }
 
 fn apply_user_registry_snapshot_bytes(
@@ -269,8 +274,6 @@ fn apply_user_registry_snapshot_bytes(
         anyhow::bail!("Founder User Registry snapshot metadata does not match its signed envelope");
     }
 
-    // Lock order is the live registry first, then its durable replica. UI
-    // readers cannot observe a registry that differs from the accepted store.
     let mut active = context
         .registry
         .lock()
@@ -279,9 +282,25 @@ fn apply_user_registry_snapshot_bytes(
         .replica
         .lock()
         .map_err(|_| anyhow::anyhow!("user registry replica lock is poisoned"))?;
-    let replica = replica_guard.as_mut().ok_or_else(|| {
-        anyhow::anyhow!("this Node is not configured as a User Registry follower")
-    })?;
+
+    if replica_guard.is_none() {
+        // The pinned Founder and admitted P2P sender were checked by the
+        // dispatcher before this first-snapshot bootstrap path is reached.
+        let replica = UserRegistryReplica::bootstrap_from_snapshot_bytes(
+            context.snapshot_path,
+            bytes,
+            context.checkpoint_path,
+            context.trusted_founder_public_key,
+            context.local_node_identity,
+        )
+        .map_err(anyhow::Error::msg)?;
+        *active = replica.registry().clone();
+        *replica_guard = Some(replica);
+        context.ready.store(true, Ordering::Release);
+        return Ok(true);
+    }
+
+    let replica = replica_guard.as_mut().expect("replica presence checked");
     if active.sequence() > replica.sequence() {
         anyhow::bail!("live User Registry is ahead of its durable follower replica");
     }
@@ -294,10 +313,8 @@ fn apply_user_registry_snapshot_bytes(
         context.trusted_founder_public_key,
         context.local_node_identity,
     );
-    // apply_snapshot_bytes can report a checkpoint-mirror I/O failure after
-    // the signed snapshot and high-water marker are durable. Publish that
-    // already-committed registry to readers, then return the error so Founder
-    // retries and repairs the checkpoint before receiving an Applied ACK.
+    // Publish the already-committed registry even if the redundant checkpoint
+    // mirror needs a retry; the durable snapshot and high-water marker are valid.
     *active = replica.registry().clone();
     if replica.sequence() != previous_sequence
         && (replica.sequence() != expected_sequence
@@ -305,8 +322,10 @@ fn apply_user_registry_snapshot_bytes(
     {
         anyhow::bail!("durable User Registry replica does not match the transferred snapshot");
     }
+    context.ready.store(true, Ordering::Release);
     applied.map_err(anyhow::Error::msg)
 }
+
 
 fn spawn_network_control_refresh_loop(
     path: PathBuf,
@@ -866,6 +885,7 @@ struct UiState {
     contribution_path: PathBuf,
     founder_guard: FounderGuardState,
     user_registry: UserRegistryState,
+    user_registry_ready: UserRegistryReadyState,
     user_registry_path: PathBuf,
     user_login: UserLoginState,
     network_control: NetworkControlState,
@@ -2057,6 +2077,16 @@ fn site_file_response(host: &HostState, id: &str, requested: &str) -> Vec<u8> {
     }
 }
 
+fn user_registry_required_route(path: &str) -> bool {
+    path.starts_with("/api/auth/")
+        || path == "/api/users"
+        || path.starts_with("/api/users/")
+        || path.starts_with("/api/admin/")
+        || path == "/api/sites"
+        || path.starts_with("/api/sites/")
+        || path == "/api/network/control"
+}
+
 async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<()> {
     let UiState {
         node,
@@ -2076,6 +2106,7 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
         contribution_path,
         founder_guard,
         user_registry,
+        user_registry_ready,
         user_registry_path,
         user_login,
         network_control,
@@ -2109,6 +2140,14 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
     let method = parts.next().unwrap_or("GET");
     let target = parts.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/");
+    if !user_registry_ready.load(Ordering::Acquire) && user_registry_required_route(path) {
+        return write_json_error(
+            &mut stream,
+            "503 Service Unavailable",
+            "user_registry_bootstrap_pending",
+        )
+        .await;
+    }
     let request_host = request
         .lines()
         .skip(1)
@@ -4728,35 +4767,49 @@ async fn run_product() -> Result<()> {
     };
     let network_control_state: NetworkControlState = Arc::new(Mutex::new(network_control));
 
-    let (user_registry, user_registry_replica) = if enforce_peer_admission
+    let (user_registry, user_registry_replica, user_registry_is_ready) = if enforce_peer_admission
         && trusted_founder_public_key != identity.public.public_key
     {
-        let allow_bootstrap = user_registry_checkpoint_bootstrap_enabled();
-        if allow_bootstrap {
-            eprintln!(
-                "WARNING: AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP is enabled; unset it after this verified startup"
-            );
+        let snapshot_exists = match fs::symlink_metadata(&user_registry_path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if snapshot_exists {
+            let allow_bootstrap = user_registry_checkpoint_bootstrap_enabled();
+            if allow_bootstrap {
+                eprintln!(
+                    "WARNING: AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP is enabled; unset it after this verified startup"
+                );
+            }
+            let replica = UserRegistryReplica::load(
+                &user_registry_path,
+                &user_registry_checkpoint_path,
+                &trusted_founder_public_key,
+                &identity,
+                allow_bootstrap,
+            )
+            .map_err(anyhow::Error::msg)?;
+            (replica.registry().clone(), Some(replica), true)
+        } else {
+            // Registry-dependent APIs stay unavailable until the pinned,
+            // admitted Founder sends and the follower durably applies stream 205.
+            (UserRegistry::new(&identity, now_unix()), None, false)
         }
-        let replica = UserRegistryReplica::load(
-            &user_registry_path,
-            &user_registry_checkpoint_path,
-            &trusted_founder_public_key,
-            &identity,
-            allow_bootstrap,
-        )
-        .map_err(anyhow::Error::msg)?;
-        (replica.registry().clone(), Some(replica))
     } else {
         (
             user_registry::load_or_create(&user_registry_path, &identity, now_unix())
                 .map_err(anyhow::Error::msg)?,
             None,
+            true,
         )
     };
     let user_registry_state: UserRegistryState = Arc::new(Mutex::new(user_registry));
     let user_registry_replica_state: UserRegistryReplicaState =
         Arc::new(Mutex::new(user_registry_replica));
-    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));
+    let user_registry_ready_state: UserRegistryReadyState =
+        Arc::new(AtomicBool::new(user_registry_is_ready));
+    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));
     let founder_guard_path = data_dir.join("founder-passkeys.json");
     let founder_guard = Arc::new(Mutex::new(
         passkey_store::load_or_install(&founder_guard_path, &identity, now_unix())
@@ -5147,6 +5200,7 @@ async fn run_product() -> Result<()> {
     let dispatcher_network_control_checkpoint_path = network_control_checkpoint_path.clone();
     let dispatcher_user_registry = user_registry_state.clone();
     let dispatcher_user_registry_replica = user_registry_replica_state.clone();
+    let dispatcher_user_registry_ready = user_registry_ready_state.clone();
     let dispatcher_user_registry_path = user_registry_path.clone();
     let dispatcher_user_registry_checkpoint_path = user_registry_checkpoint_path.clone();
     let dispatcher_user_registry_sync_acks = user_registry_sync_acks.clone();
@@ -5216,6 +5270,7 @@ async fn run_product() -> Result<()> {
                                     let local_identity = dispatcher_node.identity.clone();
                                     let replica = dispatcher_user_registry_replica.clone();
                                     let registry = dispatcher_user_registry.clone();
+                                    let ready = dispatcher_user_registry_ready.clone();
                                     let bytes = completed.bytes;
                                     let applied = tokio::task::spawn_blocking(move || {
                                         apply_user_registry_snapshot_bytes(
@@ -5226,6 +5281,7 @@ async fn run_product() -> Result<()> {
                                                 local_node_identity: local_identity.as_ref(),
                                                 replica: &replica,
                                                 registry: &registry,
+                                                ready: &ready,
                                             },
                                             sequence,
                                             snapshot_digest,
@@ -6020,6 +6076,7 @@ async fn run_product() -> Result<()> {
             let api_contribution_path = contribution_path.clone();
             let api_founder_guard = founder_guard.clone();
             let api_user_registry = user_registry_state.clone();
+            let api_user_registry_ready = user_registry_ready_state.clone();
             let api_user_registry_path = user_registry_path.clone();
             let api_user_login = user_login_state.clone();
             let api_network_control = network_control_state.clone();
@@ -6051,6 +6108,7 @@ async fn run_product() -> Result<()> {
                         contribution_path: api_contribution_path,
                         founder_guard: api_founder_guard,
                         user_registry: api_user_registry,
+                        user_registry_ready: api_user_registry_ready,
                         user_registry_path: api_user_registry_path,
                         user_login: api_user_login,
                         network_control: api_network_control,

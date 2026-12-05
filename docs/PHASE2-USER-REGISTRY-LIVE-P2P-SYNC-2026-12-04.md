@@ -24,9 +24,11 @@ A follower must use the same pinned Founder key as its Network Control trust roo
 - `AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP=1` only for explicit first Network Control checkpoint enrollment
 - `AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP=1` only for explicit first User Registry checkpoint enrollment
 
-The follower's data directory must contain a valid Founder-signed `users.json` before first startup. On first enrollment, both checkpoint anchors are created from that verified snapshot. Unset both bootstrap variables after successful enrollment.
+The follower still needs a valid Founder-signed `network-control.json` for its initial Network Control trust state. A User Registry snapshot no longer needs to be pre-seeded: when `users.json` is absent, the follower starts with registry-dependent APIs returning HTTP 503 and waits for the pinned, admitted Founder to send stream 205. The follower verifies the signed snapshot and sequence, writes its Node-signed bootstrap marker before publishing the snapshot, then writes the checkpoint. A restart can resume from the marker if bootstrap was interrupted.
 
-**Current limitation:** automatic first-snapshot bootstrap is not implemented. A follower without a pre-seeded `users.json` cannot yet start in follower mode and request its initial registry over P2P. The existing Network Control follower path has the same pre-seeded-snapshot requirement. This PR implements live updates after a trusted initial state exists.
+`AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP=1` remains available only for an operator-provisioned Founder-signed `users.json` that has no local anchors. It is not needed for the authenticated P2P first-snapshot path. Unset the explicit bootstrap variables after any manual enrollment.
+
+**Remaining limitation:** automatic first-snapshot bootstrap is implemented for the User Registry, but Network Control still requires a pre-seeded Founder-signed snapshot and its initial checkpoint. The follower does not yet request or bootstrap its first Network Control snapshot over P2P.
 
 ## Authority and API behavior
 
@@ -66,7 +68,7 @@ The product smoke test `product_runtime_founder_pushes_network_control_over_encr
 
 The Founder sender now reads `users.json` through `user_registry::read_snapshot_bytes()`, which checks the 64 MiB metadata limit and caps the actual read at limit + 1 to detect concurrent growth. The public reader has an over-limit regression test using a sparse file.
 
-The two product follower fixtures now provision a Founder-signed `users.json` and set `AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP=1` only for the explicit initial enrollment. This reflects the current bootstrap contract; automatic first-snapshot request/bootstrap over P2P is still not implemented.
+The Founder-to-follower product smoke fixture now deliberately starts without `users.json` and without the User Registry bootstrap environment variable. It verifies that `/api/users` and AWEID login return HTTP 503 before enrollment, then waits for the initial signed snapshot over stream 205, checks the live registry and both durable anchors, and continues with the existing mutation/ACK assertions.
 
 ## Validation scope
 
