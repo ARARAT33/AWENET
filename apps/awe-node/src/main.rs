@@ -2080,14 +2080,14 @@ fn site_file_response(host: &HostState, id: &str, requested: &str) -> Vec<u8> {
     }
 }
 
-fn user_registry_required_route(path: &str) -> bool {
+fn user_registry_required_route(method: &str, path: &str) -> bool {
     path.starts_with("/api/auth/")
         || path == "/api/users"
         || path.starts_with("/api/users/")
         || path.starts_with("/api/admin/")
         || path == "/api/sites"
         || path.starts_with("/api/sites/")
-        || path == "/api/network/control"
+        || (path == "/api/network/control" && method == "POST")
 }
 
 async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<()> {
@@ -2143,7 +2143,7 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
     let method = parts.next().unwrap_or("GET");
     let target = parts.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/");
-    if !user_registry_ready.load(Ordering::Acquire) && user_registry_required_route(path) {
+    if !user_registry_ready.load(Ordering::Acquire) && user_registry_required_route(method, path) {
         return write_json_error(
             &mut stream,
             "503 Service Unavailable",
