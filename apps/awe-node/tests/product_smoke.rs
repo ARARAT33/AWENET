@@ -3232,7 +3232,7 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
         }
         assert!(
             follower_data.join("users.checkpoint.json").is_file()
-                && follower_data.join("users.bootstrap.json").is_file(),
+                && follower_data.join("users.checkpoint.bootstrap.json").is_file(),
             "first P2P bootstrap must persist both local anti-rollback anchors"
         );
 
