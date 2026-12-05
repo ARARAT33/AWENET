@@ -72,4 +72,4 @@ The Founder-to-follower product smoke fixture now deliberately starts without `u
 
 ## Validation scope
 
-The core integration test exercises two actual TCP Nodes using authenticated P2P, multi-chunk transfer, Founder-sender binding, follower replica apply and application ACK. The product smoke test additionally exercises the real Node processes, HTTP registration/read-only behavior, persisted snapshot verification and Founder ACK. Three-physical-device acceptance, automatic first-snapshot bootstrap, Site Manifest replication and end-to-end session invalidation after a replicated status change remain required before release.
+The core integration test exercises two actual TCP Nodes using authenticated P2P, multi-chunk transfer, Founder-sender binding, follower replica apply and application ACK. The product smoke test additionally exercises the real Node processes, HTTP registration/read-only behavior, persisted snapshot verification and Founder ACK. Three-physical-device acceptance, automatic first Network Control bootstrap, Site Manifest replication and end-to-end session invalidation after a replicated status change remain required before release.
