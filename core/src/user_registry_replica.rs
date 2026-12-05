@@ -1350,15 +1350,25 @@ mod tests {
         let checkpoint_path = temporary_path("bootstrap-checkpoint");
         let bytes = signed_snapshot(&registry, &founder);
         let replica = UserRegistryReplica::bootstrap_from_snapshot_bytes(
-            &snapshot_path, &bytes, &checkpoint_path, &founder.public.public_key, &follower,
-        ).unwrap();
+            &snapshot_path,
+            &bytes,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+        )
+        .unwrap();
         assert_eq!(replica.sequence(), 1);
         assert!(snapshot_path.is_file());
         assert!(checkpoint_path.is_file());
         assert!(marker_path(&checkpoint_path).is_file());
         let restored = UserRegistryReplica::load(
-            &snapshot_path, &checkpoint_path, &founder.public.public_key, &follower, false,
-        ).unwrap();
+            &snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            false,
+        )
+        .unwrap();
         assert_eq!(restored.sequence(), 1);
         let _ = fs::remove_file(snapshot_path);
         let _ = fs::remove_file(&checkpoint_path);
@@ -1375,15 +1385,24 @@ mod tests {
         let bytes = signed_snapshot(&registry, &founder);
         let candidate = verify_snapshot(&bytes, &founder.public.public_key).unwrap();
         let payload = anchor_payload(
-            &candidate.registry, &candidate.digest, &founder.public.public_key, &follower,
-        ).unwrap();
+            &candidate.registry,
+            &candidate.digest,
+            &founder.public.public_key,
+            &follower,
+        )
+        .unwrap();
         let marker = marker_path(&checkpoint_path);
         save_anchor(&marker, &payload, MARKER_CONTEXT, &follower).unwrap();
         assert!(!snapshot_path.exists());
         assert!(!checkpoint_path.exists());
         let restored = UserRegistryReplica::bootstrap_from_snapshot_bytes(
-            &snapshot_path, &bytes, &checkpoint_path, &founder.public.public_key, &follower,
-        ).unwrap();
+            &snapshot_path,
+            &bytes,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+        )
+        .unwrap();
         assert_eq!(restored.sequence(), 1);
         assert!(snapshot_path.is_file());
         assert!(checkpoint_path.is_file());
@@ -1402,8 +1421,12 @@ mod tests {
         let newer_bytes = signed_snapshot(&newer, &founder);
         let newer_candidate = verify_snapshot(&newer_bytes, &founder.public.public_key).unwrap();
         let payload = anchor_payload(
-            &newer_candidate.registry, &newer_candidate.digest, &founder.public.public_key, &follower,
-        ).unwrap();
+            &newer_candidate.registry,
+            &newer_candidate.digest,
+            &founder.public.public_key,
+            &follower,
+        )
+        .unwrap();
         let snapshot_path = temporary_path("bootstrap-stale-snapshot");
         let checkpoint_path = temporary_path("bootstrap-stale-checkpoint");
         let marker = marker_path(&checkpoint_path);
@@ -1412,14 +1435,17 @@ mod tests {
         let older_bytes = signed_snapshot(&older, &founder);
         assert_eq!(
             UserRegistryReplica::bootstrap_from_snapshot_bytes(
-                &snapshot_path, &older_bytes, &checkpoint_path, &founder.public.public_key, &follower,
-            ).unwrap_err(),
+                &snapshot_path,
+                &older_bytes,
+                &checkpoint_path,
+                &founder.public.public_key,
+                &follower,
+            )
+            .unwrap_err(),
             UserRegistryReplicaError::StaleSnapshot
         );
         assert!(!snapshot_path.exists());
         assert!(!checkpoint_path.exists());
         let _ = fs::remove_file(marker);
     }
-
-
 }

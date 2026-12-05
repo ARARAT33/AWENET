@@ -3205,7 +3205,9 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
         loop {
             let response = request_raw(
                 &follower_ui,
-                &format!("GET /api/users HTTP/1.1\r\nHost: {follower_ui}\r\nConnection: close\r\n\r\n"),
+                &format!(
+                    "GET /api/users HTTP/1.1\r\nHost: {follower_ui}\r\nConnection: close\r\n\r\n"
+                ),
             );
             if response.starts_with("HTTP/1.1 200 OK") {
                 let body = response.split("\r\n\r\n").nth(1).unwrap_or("");

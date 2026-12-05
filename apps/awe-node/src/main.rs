@@ -326,7 +326,6 @@ fn apply_user_registry_snapshot_bytes(
     applied.map_err(anyhow::Error::msg)
 }
 
-
 fn spawn_network_control_refresh_loop(
     path: PathBuf,
     checkpoint_path: PathBuf,
@@ -4809,7 +4808,8 @@ async fn run_product() -> Result<()> {
         Arc::new(Mutex::new(user_registry_replica));
     let user_registry_ready_state: UserRegistryReadyState =
         Arc::new(AtomicBool::new(user_registry_is_ready));
-    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));
+    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));
+    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));
     let founder_guard_path = data_dir.join("founder-passkeys.json");
     let founder_guard = Arc::new(Mutex::new(
         passkey_store::load_or_install(&founder_guard_path, &identity, now_unix())
