@@ -3157,6 +3157,14 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
                 && pending_users.contains("user_registry_bootstrap_pending"),
             "follower user APIs must fail closed before first Founder snapshot: {pending_users}"
         );
+        let pending_topology = request_raw(
+            &follower_ui,
+            &format!("GET /api/network/control HTTP/1.1\r\nHost: {follower_ui}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(
+            pending_topology.starts_with("HTTP/1.1 200 OK"),
+            "read-only topology status must remain available during User Registry bootstrap: {pending_topology}"
+        );
         let pending_login = post_raw(
             &follower_ui,
             "/api/auth/challenge",
