@@ -294,6 +294,10 @@ fn apply_user_registry_snapshot_bytes(
             context.local_node_identity,
         )
         .map_err(anyhow::Error::msg)?;
+        eprintln!(
+            "AWENET follower completed first Founder User Registry bootstrap at sequence {}",
+            replica.sequence()
+        );
         *active = replica.registry().clone();
         *replica_guard = Some(replica);
         context.ready.store(true, Ordering::Release);
@@ -4793,6 +4797,9 @@ async fn run_product() -> Result<()> {
         } else {
             // Registry-dependent APIs stay unavailable until the pinned,
             // admitted Founder sends and the follower durably applies stream 205.
+            eprintln!(
+                "AWENET follower waiting for its first Founder User Registry snapshot on stream 205; registry APIs return HTTP 503"
+            );
             (UserRegistry::new(&identity, now_unix()), None, false)
         }
     } else {
