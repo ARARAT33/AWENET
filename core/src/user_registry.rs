@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::Path,
 };
 use thiserror::Error;
@@ -22,6 +22,7 @@ use zeroize::Zeroize;
 
 pub const USER_REGISTRY_VERSION: u16 = 1;
 pub const MAX_USERS: usize = 100_000;
+pub const MAX_USER_REGISTRY_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const REGISTER_CONTEXT: &[u8] = b"AWENET-USER-REGISTER/v1\0";
 const MUTATION_CONTEXT: &[u8] = b"AWENET-USER-MUTATION/v1\0";
 const ADMIN_MUTATION_CONTEXT: &[u8] = b"AWENET-USER-ADMIN-MUTATION/v2\0";
@@ -113,6 +114,8 @@ pub enum UserRegistryError {
     InvalidTimestamp,
     #[error("unsupported user registry version")]
     InvalidStoreVersion,
+    #[error("user registry snapshot exceeds the maximum file size")]
+    StoreTooLarge,
     #[error("user registry belongs to another founder")]
     WrongFounder,
     #[error("user registry signature verification failed")]
@@ -181,6 +184,29 @@ impl UserRegistry {
 
     pub fn accounts(&self) -> Vec<UserAccount> {
         self.accounts.values().cloned().collect()
+    }
+
+    /// Returns a bounded, AWE-ID-sorted page strictly after the optional
+    /// exclusive cursor. The ordered map lets administrators page through a
+    /// large registry without cloning every account for each request.
+    pub fn accounts_after(&self, after: Option<&str>, limit: usize) -> Vec<UserAccount> {
+        match after {
+            Some(cursor) => self
+                .accounts
+                .range::<str, _>((
+                    std::ops::Bound::Excluded(cursor),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take(limit)
+                .map(|(_, account)| account.clone())
+                .collect(),
+            None => self
+                .accounts
+                .iter()
+                .take(limit)
+                .map(|(_, account)| account.clone())
+                .collect(),
+        }
     }
 
     /// Resolves active account roles to product capabilities. Suspended accounts
@@ -557,6 +583,39 @@ fn signing_bytes(registry: &UserRegistry) -> Result<Vec<u8>, UserRegistryError> 
     Ok(bytes)
 }
 
+fn validate_store_size(size: u64, limit: u64) -> Result<(), UserRegistryError> {
+    if size > limit {
+        Err(UserRegistryError::StoreTooLarge)
+    } else {
+        Ok(())
+    }
+}
+
+/// Reads at most `limit + 1` bytes so a concurrent file growth cannot bypass
+/// the size check after metadata has been inspected.
+fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, UserRegistryError> {
+    let file = fs::File::open(path).map_err(|error| UserRegistryError::Io(error.to_string()))?;
+    let size = file
+        .metadata()
+        .map_err(|error| UserRegistryError::Io(error.to_string()))?
+        .len();
+    validate_store_size(size, limit)?;
+
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| UserRegistryError::Io(error.to_string()))?;
+    validate_store_size(bytes.len() as u64, limit)?;
+    Ok(bytes)
+}
+
+/// Reads a Founder User Registry snapshot with the same 64 MiB bound used by
+/// verification and persistence. The reader checks file metadata and still
+/// caps the actual read at limit + 1 to detect concurrent file growth.
+pub fn read_snapshot_bytes(path: &Path) -> Result<Vec<u8>, UserRegistryError> {
+    read_bounded_file(path, MAX_USER_REGISTRY_FILE_BYTES)
+}
+
 /// Atomically saves a founder-signed registry snapshot. The raw signing key is
 /// never written to this file; only the signed public account directory is.
 pub fn save(
@@ -577,6 +636,7 @@ pub fn save(
     };
     let encoded = serde_json::to_vec_pretty(&file)
         .map_err(|error| UserRegistryError::Serialization(error.to_string()))?;
+    validate_store_size(encoded.len() as u64, MAX_USER_REGISTRY_FILE_BYTES)?;
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -642,22 +702,28 @@ pub fn save(
     Ok(())
 }
 
-/// Loads a registry only when its founder signature and internal invariants
-/// match the identity already installed on this node.
-pub fn load(path: &Path, founder: &Identity) -> Result<UserRegistry, UserRegistryError> {
-    let bytes = fs::read(path).map_err(|error| UserRegistryError::Io(error.to_string()))?;
-    let file: SignedRegistryFile = serde_json::from_slice(&bytes)
+/// Parses and verifies a founder-signed registry snapshot using only a pinned
+/// Founder public key. Followers can validate the registry without possessing
+/// the Founder's private identity or being able to sign registry mutations.
+pub fn load_verified_bytes(
+    bytes: &[u8],
+    trusted_founder_public_key: &[u8; 32],
+) -> Result<UserRegistry, UserRegistryError> {
+    validate_store_size(bytes.len() as u64, MAX_USER_REGISTRY_FILE_BYTES)?;
+    let file: SignedRegistryFile = serde_json::from_slice(bytes)
         .map_err(|error| UserRegistryError::Serialization(error.to_string()))?;
     if file.version != USER_REGISTRY_VERSION || file.registry.version != USER_REGISTRY_VERSION {
         return Err(UserRegistryError::InvalidStoreVersion);
     }
-    if file.registry.founder_awe_id != founder.public.awe_id.to_hex()
-        || file.registry.founder_public_key != founder.public.public_key
+
+    let expected_founder_awe_id = AweId::from_public_key(trusted_founder_public_key).to_hex();
+    if file.registry.founder_awe_id != expected_founder_awe_id
+        || file.registry.founder_public_key != *trusted_founder_public_key
     {
         return Err(UserRegistryError::WrongFounder);
     }
     if !Identity::verify(
-        &founder.public.public_key,
+        trusted_founder_public_key,
         &signing_bytes(&file.registry)?,
         &file.signature,
     ) {
@@ -665,6 +731,27 @@ pub fn load(path: &Path, founder: &Identity) -> Result<UserRegistry, UserRegistr
     }
     file.registry.validate()?;
     Ok(file.registry)
+}
+
+/// Loads and verifies a registry snapshot against a pinned Founder public key.
+/// This is a read-only trust boundary; it does not grant mutation authority or
+/// provide sequence anti-rollback protection for a distributed replica.
+pub fn load_verified(
+    path: &Path,
+    trusted_founder_public_key: &[u8; 32],
+) -> Result<UserRegistry, UserRegistryError> {
+    let bytes = read_bounded_file(path, MAX_USER_REGISTRY_FILE_BYTES)?;
+    load_verified_bytes(&bytes, trusted_founder_public_key)
+}
+
+/// Loads a registry only when its founder signature and internal invariants
+/// match the identity already installed on this node.
+pub fn load(path: &Path, founder: &Identity) -> Result<UserRegistry, UserRegistryError> {
+    let registry = load_verified(path, &founder.public.public_key)?;
+    if registry.founder_awe_id != founder.public.awe_id.to_hex() {
+        return Err(UserRegistryError::WrongFounder);
+    }
+    Ok(registry)
 }
 
 /// Loads an existing registry or creates the first founder-owned snapshot.
@@ -1180,6 +1267,43 @@ mod tests {
     }
 
     #[test]
+    fn signed_registry_verifies_with_pinned_founder_public_key() {
+        let founder = identity("founder");
+        let wrong_founder = identity("wrong-founder");
+        let alice = identity("alice-key");
+        let path = test_path("public-key-verification");
+        let mut registry = UserRegistry::new(&founder, 1);
+        register(&mut registry, &alice, "alice", 2);
+
+        save(&path, &registry, &founder).unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        // The follower-side verifier needs only the pinned public key.
+        assert_eq!(
+            load_verified_bytes(&bytes, &founder.public.public_key).unwrap(),
+            registry
+        );
+        assert_eq!(
+            load_verified(&path, &founder.public.public_key).unwrap(),
+            registry
+        );
+        assert_eq!(
+            load_verified_bytes(&bytes, &wrong_founder.public.public_key).unwrap_err(),
+            UserRegistryError::WrongFounder
+        );
+
+        let mut tampered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        tampered["registry"]["sequence"] = serde_json::json!(registry.sequence() + 1);
+        let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+        assert_eq!(
+            load_verified_bytes(&tampered_bytes, &founder.public.public_key).unwrap_err(),
+            UserRegistryError::InvalidStoreSignature
+        );
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn sequence_exhaustion_does_not_partially_register_a_user() {
         let founder = identity("founder");
         let alice = identity("alice-key");
@@ -1197,6 +1321,84 @@ mod tests {
         assert_eq!(registry.sequence(), u64::MAX);
         assert_eq!(registry.len(), 1);
         assert!(registry.get(&alice.public.awe_id.to_hex()).is_none());
+    }
+
+    #[test]
+    fn account_pages_are_sorted_exclusive_and_bounded() {
+        let founder = identity("founder");
+        let alice = identity("alice-key");
+        let bob = identity("bob-key");
+        let carol = identity("carol-key");
+        let mut registry = UserRegistry::new(&founder, 1);
+        register(&mut registry, &alice, "alice", 2);
+        register(&mut registry, &bob, "bob", 3);
+        register(&mut registry, &carol, "carol", 4);
+
+        let first = registry.accounts_after(None, 2);
+        assert_eq!(first.len(), 2);
+        assert!(first[0].awe_id < first[1].awe_id);
+
+        let cursor = first.last().unwrap().awe_id.clone();
+        let second = registry.accounts_after(Some(&cursor), 2);
+        assert_eq!(second.len(), 2);
+        assert!(cursor < second[0].awe_id);
+        assert!(second[0].awe_id < second[1].awe_id);
+
+        let mut all = first
+            .into_iter()
+            .chain(second)
+            .map(|account| account.awe_id)
+            .collect::<Vec<_>>();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 4);
+        assert!(registry
+            .accounts_after(Some(all.last().unwrap()), 2)
+            .is_empty());
+        assert!(registry.accounts_after(None, 0).is_empty());
+    }
+
+    #[test]
+    fn registry_snapshot_size_limit_is_enforced_before_parsing() {
+        assert_eq!(
+            validate_store_size(MAX_USER_REGISTRY_FILE_BYTES, MAX_USER_REGISTRY_FILE_BYTES),
+            Ok(())
+        );
+        assert_eq!(
+            validate_store_size(
+                MAX_USER_REGISTRY_FILE_BYTES + 1,
+                MAX_USER_REGISTRY_FILE_BYTES
+            ),
+            Err(UserRegistryError::StoreTooLarge)
+        );
+    }
+
+    #[test]
+    fn bounded_registry_file_read_detects_growth_past_limit() {
+        let path = test_path("bounded-read");
+        fs::write(&path, b"12345678").unwrap();
+        assert_eq!(read_bounded_file(&path, 8).unwrap(), b"12345678".to_vec());
+
+        fs::write(&path, b"123456789").unwrap();
+        assert_eq!(
+            read_bounded_file(&path, 8).unwrap_err(),
+            UserRegistryError::StoreTooLarge
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn public_snapshot_reader_rejects_files_over_the_registry_limit() {
+        let path = test_path("public-bounded-read");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_USER_REGISTRY_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        assert_eq!(
+            read_snapshot_bytes(&path).unwrap_err(),
+            UserRegistryError::StoreTooLarge
+        );
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

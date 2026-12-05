@@ -54,6 +54,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+fn data_admission_cost(payload_len: usize) -> u64 {
+    1u64.saturating_add((payload_len / 4096) as u64)
+}
+
 #[derive(Debug, Error)]
 pub enum NetworkError {
     #[error("I/O error: {0}")]
@@ -70,6 +74,12 @@ pub enum NetworkError {
     FrameTooLarge,
     #[error("node is under backpressure")]
     Backpressure,
+    #[error("peer is not admitted by this node's network control plane")]
+    PeerNotAdmitted,
+    #[error("peer admission policy is unavailable")]
+    PeerAdmissionPolicyUnavailable,
+    #[error("message is not allowed by the current local network policy")]
+    PolicyDenied,
 }
 
 impl NetworkError {
@@ -854,6 +864,7 @@ fn xor_distance(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
 
 type ActiveConnections = Arc<RwLock<HashMap<[u8; 32], Arc<tokio::sync::Mutex<SecureConnection>>>>>;
 type InboxQueue = Arc<Mutex<Vec<([u8; 32], u32, Vec<u8>)>>>;
+type PeerAuthorizer = Arc<dyn Fn(&[u8; 32], &[u8; 32]) -> bool + Send + Sync>;
 
 #[derive(Clone)]
 #[allow(clippy::type_complexity)]
@@ -869,6 +880,7 @@ pub struct Node {
     inbox: InboxQueue,
     inbox_bytes: Arc<Mutex<usize>>,
     outbound_limit: Arc<tokio::sync::Semaphore>,
+    peer_authorizer: Arc<Mutex<Option<PeerAuthorizer>>>,
 }
 impl Node {
     pub fn new(identity: Identity, listen_addr: SocketAddr) -> Self {
@@ -892,10 +904,62 @@ impl Node {
             inbox: Arc::new(Mutex::new(Vec::new())),
             inbox_bytes: Arc::new(Mutex::new(0)),
             outbound_limit: Arc::new(tokio::sync::Semaphore::new(MAX_OUTBOUND_CONCURRENCY)),
+            peer_authorizer: Arc::new(Mutex::new(None)),
         }
     }
     pub fn node_descriptor(&self) -> String {
         format_node_descriptor(self.identity.public.awe_id.as_bytes())
+    }
+
+    /// Installs a local topology-backed peer admission policy. Set this before
+    /// starting listen(); the closure may read shared state to reflect later
+    /// admissions, health changes, and removals without replacing the policy.
+    pub fn set_peer_authorizer<F>(&self, authorizer: F) -> Result<(), NetworkError>
+    where
+        F: Fn(&[u8; 32], &[u8; 32]) -> bool + Send + Sync + 'static,
+    {
+        let mut policy = self
+            .peer_authorizer
+            .lock()
+            .map_err(|_| NetworkError::PeerAdmissionPolicyUnavailable)?;
+        *policy = Some(Arc::new(authorizer));
+        Ok(())
+    }
+
+    /// Restores the legacy open-peer behavior. Callers should use this only
+    /// when intentionally disabling topology admission.
+    pub fn clear_peer_authorizer(&self) -> Result<(), NetworkError> {
+        let mut policy = self
+            .peer_authorizer
+            .lock()
+            .map_err(|_| NetworkError::PeerAdmissionPolicyUnavailable)?;
+        *policy = None;
+        Ok(())
+    }
+
+    pub fn peer_admission_enforced(&self) -> bool {
+        self.peer_authorizer
+            .lock()
+            .map(|policy| policy.is_some())
+            .unwrap_or(true)
+    }
+
+    fn authorize_peer(
+        &self,
+        remote_id: &[u8; 32],
+        remote_public_key: &[u8; 32],
+    ) -> Result<(), NetworkError> {
+        let policy = self
+            .peer_authorizer
+            .lock()
+            .map_err(|_| NetworkError::PeerAdmissionPolicyUnavailable)?;
+        if policy
+            .as_ref()
+            .is_some_and(|authorize| !authorize(remote_id, remote_public_key))
+        {
+            return Err(NetworkError::PeerNotAdmitted);
+        }
+        Ok(())
     }
     async fn handle(
         stream: TcpStream,
@@ -906,12 +970,24 @@ impl Node {
         peers: Arc<RwLock<HashMap<[u8; 32], PeerRecord>>>,
         admission: Arc<Mutex<PeerAdmission>>,
         defense: Arc<Mutex<PeerDefense>>,
+        peer_authorizer: Arc<Mutex<Option<PeerAuthorizer>>>,
         inbox: InboxQueue,
         inbox_bytes: Arc<Mutex<usize>>,
     ) {
         let Ok(mut c) = handshake(stream, identity, listen_addr, false).await else {
             return;
         };
+        let authorized = peer_authorizer
+            .lock()
+            .map(|policy| {
+                policy
+                    .as_ref()
+                    .is_none_or(|authorize| authorize(&c.remote_id, &c.remote_public_key))
+            })
+            .unwrap_or(false);
+        if !authorized {
+            return;
+        }
         if !admission
             .lock()
             .expect("admission lock poisoned")
@@ -950,13 +1026,35 @@ impl Node {
         }
         let mut seq = 0u64;
         loop {
+            let still_authorized = peer_authorizer
+                .lock()
+                .map(|policy| {
+                    policy
+                        .as_ref()
+                        .is_none_or(|authorize| authorize(&c.remote_id, &c.remote_public_key))
+                })
+                .unwrap_or(false);
+            if !still_authorized {
+                return;
+            }
             match timeout(HEARTBEAT, c.recv()).await {
                 Ok(Ok(message)) => {
+                    let authorized_after_receive = peer_authorizer
+                        .lock()
+                        .map(|policy| {
+                            policy.as_ref().is_none_or(|authorize| {
+                                authorize(&c.remote_id, &c.remote_public_key)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !authorized_after_receive {
+                        return;
+                    }
                     let cost = match &message {
                         Control::Ping { .. } | Control::Pong { .. } => 1,
                         Control::FindNode { .. } => 4,
                         Control::Nodes { records } => 4 + records.len() as u64,
-                        Control::Data { payload, .. } => 1 + (payload.len() as u64 / 4096),
+                        Control::Data { payload, .. } => data_admission_cost(payload.len()),
                         Control::DataAck { .. } => 1,
                         Control::Hello { .. } => PEER_RATE_CAPACITY + 1,
                     };
@@ -1090,6 +1188,7 @@ impl Node {
             let peers = Arc::clone(&self.peers);
             let admission = Arc::clone(&self.admission);
             let defense = Arc::clone(&self.defense);
+            let peer_authorizer = Arc::clone(&self.peer_authorizer);
             let inbox = Arc::clone(&self.inbox);
             let inbox_bytes = Arc::clone(&self.inbox_bytes);
             let listen_addr = self.listen_addr;
@@ -1103,6 +1202,7 @@ impl Node {
                     peers,
                     admission,
                     defense,
+                    peer_authorizer,
                     inbox,
                     inbox_bytes,
                 )
@@ -1116,7 +1216,9 @@ impl Node {
             .await
             .map_err(|_| NetworkError::Timeout)??;
         let _ = s.set_nodelay(true);
-        handshake(s, Arc::clone(&self.identity), self.listen_addr, true).await
+        let connection = handshake(s, Arc::clone(&self.identity), self.listen_addr, true).await?;
+        self.authorize_peer(&connection.remote_id, &connection.remote_public_key)?;
+        Ok(connection)
     }
     pub async fn bootstrap(&self, addresses: &[SocketAddr]) -> Result<usize, NetworkError> {
         // Multi-source bootstrap: no single seed is a dependency.
@@ -1245,7 +1347,14 @@ impl Node {
             .acquire()
             .await
             .map_err(|_| NetworkError::Protocol("outbound limiter closed".into()))?;
-        let connection = if let Some(connection) = self.active.read().await.get(peer_id).cloned() {
+        // End the read-guard scope before the cache-miss path acquires the
+        // write lock. Keeping the guard in the if-let scrutinee can deadlock
+        // because its temporary lifetime may extend through the else branch.
+        let existing_connection = {
+            let active = self.active.read().await;
+            active.get(peer_id).cloned()
+        };
+        let connection = if let Some(connection) = existing_connection {
             connection
         } else {
             let address = self
@@ -1263,6 +1372,20 @@ impl Node {
             connection
         };
         let mut connection = connection.lock().await;
+        if connection.remote_id != *peer_id {
+            drop(connection);
+            self.active.write().await.remove(peer_id);
+            return Err(NetworkError::Protocol(
+                "authenticated endpoint does not match requested peer ID".into(),
+            ));
+        }
+        if let Err(error) =
+            self.authorize_peer(&connection.remote_id, &connection.remote_public_key)
+        {
+            drop(connection);
+            self.active.write().await.remove(peer_id);
+            return Err(error);
+        }
         let started = Instant::now();
         let result = connection
             .send_data(stream, payload)
@@ -1296,7 +1419,96 @@ impl Node {
             .and_then(|peer| peer.addresses.first().copied())
             .ok_or_else(|| NetworkError::Protocol("peer address is unknown".into()))?;
         let mut connection = self.connect(address).await?;
+        if connection.remote_id != *peer_id {
+            return Err(NetworkError::Protocol(
+                "authenticated endpoint does not match requested peer ID".into(),
+            ));
+        }
         connection.send_data_roundtrip(stream, payload).await
+    }
+
+    /// Sends a batch over one fresh authenticated connection and waits for a
+    /// network-level DataAck for every message. This bounds in-flight delivery
+    /// and avoids opening a separate TCP session for each snapshot chunk.
+    pub async fn send_to_peer_confirmed_batch(
+        &self,
+        peer_id: &[u8; 32],
+        stream: u32,
+        payloads: Vec<Vec<u8>>,
+    ) -> Result<Vec<std::time::Duration>, NetworkError> {
+        self.send_to_peer_confirmed_batch_with_guard(peer_id, stream, payloads, |_| Ok(()))
+            .await
+    }
+
+    /// Sends a confirmed batch while re-evaluating a caller-owned policy before
+    /// every message. This lets long transfers stop promptly when stream or
+    /// message-size policy changes after the batch has started.
+    pub async fn send_to_peer_confirmed_batch_with_guard<F>(
+        &self,
+        peer_id: &[u8; 32],
+        stream: u32,
+        payloads: Vec<Vec<u8>>,
+        mut before_each_send: F,
+    ) -> Result<Vec<std::time::Duration>, NetworkError>
+    where
+        F: FnMut(usize) -> Result<(), NetworkError>,
+    {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _outbound_permit = self
+            .outbound_limit
+            .acquire()
+            .await
+            .map_err(|_| NetworkError::Protocol("outbound limiter closed".into()))?;
+        let address = self
+            .peers
+            .read()
+            .await
+            .get(peer_id)
+            .and_then(|peer| peer.addresses.first().copied())
+            .ok_or_else(|| NetworkError::Protocol("peer address is unknown".into()))?;
+        let mut connection = self.connect(address).await?;
+        if connection.remote_id != *peer_id {
+            return Err(NetworkError::Protocol(
+                "authenticated endpoint does not match requested peer ID".into(),
+            ));
+        }
+        let mut acknowledgements = Vec::with_capacity(payloads.len());
+        // The receiving Node charges Data messages at 1 + bytes / 4096 tokens.
+        // Keep this transfer below 75% of the configured per-peer refill rate,
+        // including the inbound handshake token, so large snapshots do not
+        // trip the receiver's abuse limiter while still leaving room for other
+        // control and application traffic.
+        let admission_budget = PEER_RATE_REFILL_PER_SECOND.saturating_mul(3) / 4;
+        let mut rate_window_started = Instant::now();
+        let mut admission_cost_in_window = 1u64; // inbound handshake
+        for payload in payloads {
+            let admission_cost = data_admission_cost(payload.len());
+            if admission_cost > admission_budget {
+                return Err(NetworkError::Protocol(
+                    "confirmed batch message exceeds the paced peer admission budget".into(),
+                ));
+            }
+            if admission_cost_in_window.saturating_add(admission_cost) > admission_budget {
+                let remaining =
+                    Duration::from_secs(1).saturating_sub(rate_window_started.elapsed());
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
+                rate_window_started = Instant::now();
+                admission_cost_in_window = 0;
+            }
+            // Re-check both the authenticated peer admission and the caller's
+            // current policy after pacing, immediately before each chunk.
+            before_each_send(payload.len())?;
+            // Keep peer admission as the final synchronous guard before the
+            // write, so policy-lock contention cannot widen the revocation gap.
+            self.authorize_peer(&connection.remote_id, &connection.remote_public_key)?;
+            acknowledgements.push(connection.send_data_roundtrip(stream, payload).await?);
+            admission_cost_in_window = admission_cost_in_window.saturating_add(admission_cost);
+        }
+        Ok(acknowledgements)
     }
 
     pub fn take_inbox(&self) -> Vec<([u8; 32], u32, Vec<u8>)> {
@@ -1328,6 +1540,13 @@ impl Node {
             .cloned()
             .ok_or_else(|| NetworkError::Protocol("peer is not actively connected".into()))?;
         let mut connection = connection.lock().await;
+        if let Err(error) =
+            self.authorize_peer(&connection.remote_id, &connection.remote_public_key)
+        {
+            drop(connection);
+            self.active.write().await.remove(peer_id);
+            return Err(error);
+        }
         connection.ping_roundtrip(now()).await
     }
 
@@ -1428,6 +1647,22 @@ fn now() -> u64 {
 mod tests {
     use super::*;
     use crate::identity::Username;
+
+    async fn wait_for_listener(address: SocketAddr) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match TcpStream::connect(address).await {
+                Ok(stream) => {
+                    drop(stream);
+                    return;
+                }
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("test listener did not bind at {address}: {error}"),
+            }
+        }
+    }
     #[test]
     fn transport_bucket_hides_exact_payload_length() {
         // These constants define the AWE/WIRE-v1 framing contract.
@@ -1712,92 +1947,544 @@ mod tests {
         assert_eq!(egress_res.service_y, target_service);
         assert_eq!(egress_res.request_payload, req_data);
     }
-}
-#[test]
-fn peer_store_is_bounded_and_evicts_oldest() {
-    let mut peers = HashMap::new();
-    for i in 0..=MAX_PEER_RECORDS {
-        let mut id = [0u8; 32];
-        id[..8].copy_from_slice(&(i as u64).to_be_bytes());
-        insert_peer_bounded(
-            &mut peers,
+    #[test]
+    fn peer_store_is_bounded_and_evicts_oldest() {
+        let mut peers = HashMap::new();
+        for i in 0..=MAX_PEER_RECORDS {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            insert_peer_bounded(
+                &mut peers,
+                PeerRecord {
+                    awe_id: id,
+                    public_key: id,
+                    addresses: vec![],
+                    protocol_version: VERSION,
+                    last_seen_unix: i as u64,
+                },
+            );
+        }
+        assert_eq!(peers.len(), MAX_PEER_RECORDS);
+        let mut oldest = [0u8; 32];
+        oldest[..8].copy_from_slice(&0u64.to_be_bytes());
+        assert!(!peers.contains_key(&oldest));
+    }
+
+    #[test]
+    fn inbox_limits_are_finite() {
+        const {
+            assert!(MAX_INBOX_MESSAGES < 10_000);
+            assert!(MAX_INBOX_BYTES <= 64 * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn only_connection_loss_is_a_clean_disconnect() {
+        use std::io::ErrorKind;
+        assert!(
+            NetworkError::Io(ErrorKind::UnexpectedEof.into()).is_disconnect(),
+            "EOF is the peer closing the socket"
+        );
+        assert!(NetworkError::Io(ErrorKind::ConnectionReset.into()).is_disconnect());
+        assert!(NetworkError::Io(ErrorKind::ConnectionAborted.into()).is_disconnect());
+        assert!(NetworkError::Io(ErrorKind::BrokenPipe.into()).is_disconnect());
+        assert!(!NetworkError::Protocol("replayed frame".into()).is_disconnect());
+        assert!(!NetworkError::Authentication.is_disconnect());
+        assert!(!NetworkError::FrameTooLarge.is_disconnect());
+        assert!(!NetworkError::Timeout.is_disconnect());
+    }
+
+    #[tokio::test]
+    async fn routine_short_lived_connections_do_not_quarantine_the_peer() {
+        use crate::defense::DEFAULT_MAX_STRIKES;
+        use crate::identity::Username;
+        // Reserve an ephemeral port for the server node, then release it for
+        // the real listener.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr: SocketAddr = format!("127.0.0.1:{}", probe.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+        drop(probe);
+
+        let server = Node::new(
+            Identity::generate(Username::new("defense-server").unwrap()),
+            server_addr,
+        );
+        let server_for_listener = server.clone();
+        tokio::spawn(async move {
+            let _ = server_for_listener.listen().await;
+        });
+
+        let client = Node::new(
+            Identity::generate(Username::new("defense-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        client.bootstrap(&[server_addr]).await.unwrap();
+        let server_id = *server.identity.public.awe_id.as_bytes();
+
+        // Every confirmed send opens a fresh connection and drops it after the
+        // authenticated acknowledgement, exactly like messenger delivery and
+        // verifier report delivery do. Two full strike budgets of these used to
+        // quarantine the client on the server, after which every later
+        // confirmed send failed with a broken pipe because the server closed
+        // the quarantined peer's connections right after the handshake.
+        for attempt in 0..(DEFAULT_MAX_STRIKES as usize * 2) {
+            client
+                .send_to_peer_confirmed(&server_id, 100, b"routine".to_vec())
+                .await
+                .unwrap_or_else(|error| panic!("confirmed send {attempt} failed: {error}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_batch_delivers_each_message_over_one_fresh_peer_connection() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let server = Node::new(
+            Identity::generate(Username::new("batch-server").unwrap()),
+            address,
+        );
+        let server_for_listener = server.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = server_for_listener.listen().await;
+        });
+
+        let client = Node::new(
+            Identity::generate(Username::new("batch-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        client.bootstrap(&[address]).await.unwrap();
+        let server_id = *server.identity.public.awe_id.as_bytes();
+
+        let acknowledgements = client
+            .send_to_peer_confirmed_batch(
+                &server_id,
+                204,
+                vec![b"snapshot-chunk-0".to_vec(), b"snapshot-chunk-1".to_vec()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(acknowledgements.len(), 2);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let received = server.take_inbox();
+            if received.len() == 2 {
+                assert_eq!(received[0].1, 204);
+                assert_eq!(received[0].2, b"snapshot-chunk-0");
+                assert_eq!(received[1].1, 204);
+                assert_eq!(received[1].2, b"snapshot-chunk-1");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not receive both confirmed batch messages"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn confirmed_sends_reject_a_peer_address_that_resolves_to_another_identity() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let impostor = Node::new(
+            Identity::generate(Username::new("batch-impostor").unwrap()),
+            address,
+        );
+        let impostor_for_listener = impostor.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = impostor_for_listener.listen().await;
+        });
+
+        wait_for_listener(address).await;
+
+        let target = Identity::generate(Username::new("batch-target").unwrap());
+        let client = Node::new(
+            Identity::generate(Username::new("batch-address-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        client.peers.write().await.insert(
+            *target.public.awe_id.as_bytes(),
             PeerRecord {
-                awe_id: id,
-                public_key: id,
-                addresses: vec![],
+                awe_id: *target.public.awe_id.as_bytes(),
+                public_key: target.public.public_key,
+                addresses: vec![address],
                 protocol_version: VERSION,
-                last_seen_unix: i as u64,
+                last_seen_unix: now(),
             },
         );
-    }
-    assert_eq!(peers.len(), MAX_PEER_RECORDS);
-    let mut oldest = [0u8; 32];
-    oldest[..8].copy_from_slice(&0u64.to_be_bytes());
-    assert!(!peers.contains_key(&oldest));
-}
 
-#[test]
-fn inbox_limits_are_finite() {
-    const {
-        assert!(MAX_INBOX_MESSAGES < 10_000);
-        assert!(MAX_INBOX_BYTES <= 64 * 1024 * 1024);
-    }
-}
-
-#[test]
-fn only_connection_loss_is_a_clean_disconnect() {
-    use std::io::ErrorKind;
-    assert!(
-        NetworkError::Io(ErrorKind::UnexpectedEof.into()).is_disconnect(),
-        "EOF is the peer closing the socket"
-    );
-    assert!(NetworkError::Io(ErrorKind::ConnectionReset.into()).is_disconnect());
-    assert!(NetworkError::Io(ErrorKind::ConnectionAborted.into()).is_disconnect());
-    assert!(NetworkError::Io(ErrorKind::BrokenPipe.into()).is_disconnect());
-    assert!(!NetworkError::Protocol("replayed frame".into()).is_disconnect());
-    assert!(!NetworkError::Authentication.is_disconnect());
-    assert!(!NetworkError::FrameTooLarge.is_disconnect());
-    assert!(!NetworkError::Timeout.is_disconnect());
-}
-
-#[tokio::test]
-async fn routine_short_lived_connections_do_not_quarantine_the_peer() {
-    use crate::defense::DEFAULT_MAX_STRIKES;
-    use crate::identity::Username;
-    // Reserve an ephemeral port for the server node, then release it for
-    // the real listener.
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let server_addr: SocketAddr = format!("127.0.0.1:{}", probe.local_addr().unwrap().port())
-        .parse()
-        .unwrap();
-    drop(probe);
-
-    let server = Node::new(
-        Identity::generate(Username::new("defense-server").unwrap()),
-        server_addr,
-    );
-    let server_for_listener = server.clone();
-    tokio::spawn(async move {
-        let _ = server_for_listener.listen().await;
-    });
-
-    let client = Node::new(
-        Identity::generate(Username::new("defense-client").unwrap()),
-        "127.0.0.1:0".parse().unwrap(),
-    );
-    client.bootstrap(&[server_addr]).await.unwrap();
-    let server_id = *server.identity.public.awe_id.as_bytes();
-
-    // Every confirmed send opens a fresh connection and drops it after the
-    // authenticated acknowledgement, exactly like messenger delivery and
-    // verifier report delivery do. Two full strike budgets of these used to
-    // quarantine the client on the server, after which every later
-    // confirmed send failed with a broken pipe because the server closed
-    // the quarantined peer's connections right after the handshake.
-    for attempt in 0..(DEFAULT_MAX_STRIKES as usize * 2) {
-        client
-            .send_to_peer_confirmed(&server_id, 100, b"routine".to_vec())
+        let batch_error = client
+            .send_to_peer_confirmed_batch(
+                target.public.awe_id.as_bytes(),
+                204,
+                vec![b"must-not-leak".to_vec()],
+            )
             .await
-            .unwrap_or_else(|error| panic!("confirmed send {attempt} failed: {error}"));
+            .unwrap_err();
+        assert!(matches!(
+            batch_error,
+            NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
+        ));
+
+        let single_error = client
+            .send_to_peer_confirmed(
+                target.public.awe_id.as_bytes(),
+                204,
+                b"must-not-leak".to_vec(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            single_error,
+            NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
+        ));
+
+        let unconfirmed_error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_to_peer(
+                target.public.awe_id.as_bytes(),
+                204,
+                b"must-not-leak".to_vec(),
+            ),
+        )
+        .await
+        .expect("uncached send must not deadlock while caching its connection")
+        .unwrap_err();
+        assert!(matches!(
+            unconfirmed_error,
+            NetworkError::Protocol(message) if message.contains("does not match requested peer ID")
+        ));
+        assert!(impostor.take_inbox().is_empty());
+
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn send_to_peer_establishes_and_caches_an_uncached_connection() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let server = Node::new(
+            Identity::generate(Username::new("uncached-send-server").unwrap()),
+            address,
+        );
+        let server_for_listener = server.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = server_for_listener.listen().await;
+        });
+        wait_for_listener(address).await;
+
+        let client = Node::new(
+            Identity::generate(Username::new("uncached-send-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let server_id = *server.identity.public.awe_id.as_bytes();
+        client.peers.write().await.insert(
+            server_id,
+            PeerRecord {
+                awe_id: server_id,
+                public_key: server.identity.public.public_key,
+                addresses: vec![address],
+                protocol_version: VERSION,
+                last_seen_unix: now(),
+            },
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_to_peer(&server_id, 204, b"uncached-send".to_vec()),
+        )
+        .await
+        .expect("uncached send should finish without an active-map lock deadlock")
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let received = loop {
+            let received = server.take_inbox();
+            if !received.is_empty() {
+                break received;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not receive the uncached send"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].1, 204);
+        assert_eq!(received[0].2, b"uncached-send");
+        assert!(client.active.read().await.contains_key(&server_id));
+
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn confirmed_batch_stops_sending_after_local_admission_is_revoked() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let server = Node::new(
+            Identity::generate(Username::new("revocation-server").unwrap()),
+            address,
+        );
+        let server_for_listener = server.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = server_for_listener.listen().await;
+        });
+        wait_for_listener(address).await;
+
+        let client = Node::new(
+            Identity::generate(Username::new("revocation-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let server_id = *server.identity.public.awe_id.as_bytes();
+        let server_public_key = server.identity.public.public_key;
+        client.peers.write().await.insert(
+            server_id,
+            PeerRecord {
+                awe_id: server_id,
+                public_key: server_public_key,
+                addresses: vec![address],
+                protocol_version: VERSION,
+                last_seen_unix: now(),
+            },
+        );
+
+        // connect() performs the first authorization check, the first chunk
+        // performs the second, and the third check simulates revocation before
+        // the second chunk. The first chunk must be delivered; the second must
+        // never enter the transport inbox.
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let policy_checks = Arc::clone(&checks);
+        client
+            .set_peer_authorizer(move |remote_id, remote_public_key| {
+                let check = policy_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                remote_id == &server_id && remote_public_key == &server_public_key && check < 2
+            })
+            .unwrap();
+
+        let error = client
+            .send_to_peer_confirmed_batch(
+                &server_id,
+                204,
+                vec![b"first-chunk".to_vec(), b"must-not-be-sent".to_vec()],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NetworkError::PeerNotAdmitted));
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let received = server.take_inbox();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].1, 204);
+        assert_eq!(received[0].2, b"first-chunk");
+
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn confirmed_batch_stops_sending_when_live_policy_guard_denies_next_chunk() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let server = Node::new(
+            Identity::generate(Username::new("policy-guard-server").unwrap()),
+            address,
+        );
+        let server_for_listener = server.clone();
+        let listener_task = tokio::spawn(async move {
+            let _ = server_for_listener.listen().await;
+        });
+        wait_for_listener(address).await;
+
+        let client = Node::new(
+            Identity::generate(Username::new("policy-guard-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let server_id = *server.identity.public.awe_id.as_bytes();
+        client.peers.write().await.insert(
+            server_id,
+            PeerRecord {
+                awe_id: server_id,
+                public_key: server.identity.public.public_key,
+                addresses: vec![address],
+                protocol_version: VERSION,
+                last_seen_unix: now(),
+            },
+        );
+
+        // Simulate a policy change between the first and second chunk. The
+        // already-delivered prefix is not a valid snapshot and the second
+        // chunk must never enter the receiver's inbox.
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guard_checks = Arc::clone(&checks);
+        let error = client
+            .send_to_peer_confirmed_batch_with_guard(
+                &server_id,
+                204,
+                vec![b"first-chunk".to_vec(), b"policy-revoked".to_vec()],
+                move |_payload_len| {
+                    let check = guard_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if check == 0 {
+                        Ok(())
+                    } else {
+                        Err(NetworkError::PolicyDenied)
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NetworkError::PolicyDenied));
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let received = server.take_inbox();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].1, 204);
+        assert_eq!(received[0].2, b"first-chunk");
+
+        listener_task.abort();
+    }
+
+    #[test]
+    fn data_admission_cost_uses_the_same_four_kibibyte_buckets_for_sender_and_receiver() {
+        assert_eq!(data_admission_cost(0), 1);
+        assert_eq!(data_admission_cost(4095), 1);
+        assert_eq!(data_admission_cost(4096), 2);
+        assert_eq!(data_admission_cost(12 * 1024), 4);
+        assert_eq!(data_admission_cost(24 * 1024 + 512), 7);
+    }
+
+    #[test]
+    fn peer_admission_policy_state_reflects_configuration() {
+        let node = Node::new(
+            Identity::generate(Username::new("peer-admission-policy-state").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+
+        assert!(!node.peer_admission_enforced());
+        node.set_peer_authorizer(|_, _| false).unwrap();
+        assert!(node.peer_admission_enforced());
+        node.clear_peer_authorizer().unwrap();
+        assert!(!node.peer_admission_enforced());
+    }
+
+    #[tokio::test]
+    async fn listener_accepts_only_the_exact_admitted_peer_identity() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let admitted_identity =
+            Identity::generate(Username::new("admitted-transport-peer").unwrap());
+        let admitted_id = *admitted_identity.public.awe_id.as_bytes();
+        let admitted_public_key = admitted_identity.public.public_key;
+        let allow_admitted_peer = Arc::new(AtomicBool::new(true));
+        let allow_policy = Arc::clone(&allow_admitted_peer);
+        let server = Node::new(
+            Identity::generate(Username::new("admission-policy-server").unwrap()),
+            address,
+        );
+        server
+            .set_peer_authorizer(move |remote_id, remote_public_key| {
+                allow_policy.load(Ordering::SeqCst)
+                    && *remote_id == admitted_id
+                    && *remote_public_key == admitted_public_key
+            })
+            .unwrap();
+
+        let listener_node = server.clone();
+        let listener_task = tokio::spawn(async move {
+            listener_node.listen().await.unwrap();
+        });
+        let mut listening = false;
+        for _ in 0..100 {
+            if let Ok(stream) = TcpStream::connect(address).await {
+                drop(stream);
+                listening = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(listening, "node listener did not start");
+
+        // A cryptographically valid but unadmitted peer completes the HELLO
+        // exchange, then is closed before it can exchange application data.
+        let denied_node = Node::new(
+            Identity::generate(Username::new("denied-transport-peer").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut denied_connection = denied_node.connect(address).await.unwrap();
+        let denied_ping =
+            timeout(Duration::from_secs(2), denied_connection.ping_roundtrip(1)).await;
+        assert!(
+            !matches!(denied_ping, Ok(Ok(_))),
+            "unadmitted peer received a successful heartbeat"
+        );
+
+        // The exact admitted AWEID/public-key pair is allowed through the
+        // same listener and receives a real heartbeat response.
+        let admitted_node = Node::new(admitted_identity, "127.0.0.1:0".parse().unwrap());
+        let mut admitted_connection = admitted_node.connect(address).await.unwrap();
+        let admitted_ping = timeout(
+            Duration::from_secs(2),
+            admitted_connection.ping_roundtrip(2),
+        )
+        .await
+        .expect("admitted peer heartbeat timed out");
+        assert!(admitted_ping.is_ok(), "admitted peer was rejected");
+
+        // The same live connection is revoked by the shared policy. The
+        // receiver checks admission after receiving the next frame and does
+        // not process or acknowledge that frame.
+        allow_admitted_peer.store(false, Ordering::SeqCst);
+        let revoked_ping = timeout(
+            Duration::from_secs(2),
+            admitted_connection.ping_roundtrip(3),
+        )
+        .await;
+        assert!(
+            !matches!(revoked_ping, Ok(Ok(_))),
+            "revoked peer continued to receive successful heartbeats"
+        );
+
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn outbound_connect_rejects_a_remote_peer_not_in_local_admission() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let remote_identity =
+            Identity::generate(Username::new("outbound-unadmitted-server").unwrap());
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handshake(stream, Arc::new(remote_identity), address, false)
+                .await
+                .unwrap();
+        });
+
+        let local = Node::new(
+            Identity::generate(Username::new("outbound-admission-client").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        local.set_peer_authorizer(|_, _| false).unwrap();
+        assert!(matches!(
+            local.connect(address).await,
+            Err(NetworkError::PeerNotAdmitted)
+        ));
+        server_task.await.unwrap();
     }
 }

@@ -1,6 +1,6 @@
 use awep2p_core::{
     identity::{AweSecret, Identity, Username},
-    network_control::{self, NetworkAction, NetworkControlPlane},
+    network_control::{self, node_admission_message, NetworkAction, NetworkControlPlane},
     network_topology::CentreLinkMode,
     user_registry::{self, UserRegistry, UserRole, UserStatus},
 };
@@ -67,6 +67,23 @@ fn get(addr: &str, path: &str) -> String {
     )
 }
 
+fn get_bearer_raw(addr: &str, path: &str, token: &str) -> String {
+    request_raw(
+        addr,
+        &format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+}
+
+fn get_bearer(addr: &str, path: &str, token: &str) -> String {
+    get_bearer_raw(addr, path, token)
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or("")
+        .to_string()
+}
+
 fn post(addr: &str, path: &str, body: &str) -> String {
     request(
         addr,
@@ -85,6 +102,66 @@ fn post_raw(addr: &str, path: &str, body: &str) -> String {
             body.len()
         ),
     )
+}
+
+fn post_bearer_raw(addr: &str, path: &str, body: &str, token: &str) -> String {
+    request_raw(
+        addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+fn post_bearer(addr: &str, path: &str, body: &str, token: &str) -> String {
+    post_bearer_raw(addr, path, body, token)
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn delete_bearer_raw(addr: &str, path: &str, token: &str) -> String {
+    request_raw(
+        addr,
+        &format!(
+            "DELETE {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+}
+
+fn login_user(addr: &str, identity: &Identity) -> String {
+    let awe_id = identity.public.awe_id.to_hex();
+    let challenge: serde_json::Value = serde_json::from_str(&post(
+        addr,
+        "/api/auth/challenge",
+        &serde_json::json!({"awe_id": awe_id}).to_string(),
+    ))
+    .expect("AWEID login challenge JSON");
+    assert_eq!(challenge["status"], "challenge_issued");
+    let message = hex::decode(
+        challenge["message"]
+            .as_str()
+            .expect("login challenge message"),
+    )
+    .expect("decode login challenge message");
+    let signature = identity.sign(&message);
+    let login: serde_json::Value = serde_json::from_str(&post(
+        addr,
+        "/api/auth/login",
+        &serde_json::json!({
+            "challenge_id": challenge["challenge_id"],
+            "signature": hex::encode(signature)
+        })
+        .to_string(),
+    ))
+    .expect("AWEID login response JSON");
+    assert_eq!(login["status"], "authenticated");
+    login["token"]
+        .as_str()
+        .expect("opaque bearer session token")
+        .to_string()
 }
 
 fn generated_join_token(response: &str, prefix: &str) -> String {
@@ -148,12 +225,32 @@ type NodeLog = Arc<Mutex<String>>;
 const NODE_LOG_LIMIT: usize = 64 * 1024;
 
 fn spawn_node(bin: &PathBuf, data: &PathBuf, listen: u16, ui: u16) -> (Child, NodeLog) {
-    let mut child = Command::new(bin)
+    spawn_node_with_env(bin, data, listen, ui, &[])
+}
+
+fn spawn_node_with_env(
+    bin: &PathBuf,
+    data: &PathBuf,
+    listen: u16,
+    ui: u16,
+    extra_env: &[(&str, &str)],
+) -> (Child, NodeLog) {
+    let mut command = Command::new(bin);
+    command
         .env("AWE_DATA_DIR", data)
         .env("AWE_LISTEN_ADDR", format!("127.0.0.1:{listen}"))
         .env("AWE_UI_ADDR", format!("127.0.0.1:{ui}"))
         .env("AWE_NO_BROWSER", "1")
         .env("AWE_NO_NATIVE_UI", "1")
+        // Keep smoke tests independent from environment variables inherited
+        // from the runner; each test opts into network admission explicitly.
+        .env_remove("AWE_REQUIRE_ADMITTED_PEERS")
+        .env_remove("AWE_NETWORK_FOUNDER_PUBLIC_KEY")
+        .env_remove("AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP");
+    for (key, value) in extra_env {
+        command.env(*key, *value);
+    }
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -264,8 +361,27 @@ fn three_node_product_smoke() {
         wait_for_health("127.0.0.1:46202");
         wait_for_health("127.0.0.1:46203");
 
+        let site_owner_session_token = login_user("127.0.0.1:46201", &founder_identity);
+        let unauthenticated_site_list = request_raw(
+            "127.0.0.1:46201",
+            "GET /api/sites HTTP/1.1\r\nHost: 127.0.0.1:46201\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            unauthenticated_site_list.starts_with("HTTP/1.1 401 Unauthorized"),
+            "site management listing must require an AWEID session: {unauthenticated_site_list}"
+        );
         let body=serde_json::json!({"domain":"smoke-site","version":1,"files":[{"path":"/index.html","content_type":"text/html; charset=utf-8","content":"<h1>site v1</h1>"},{"path":"/style.css","content_type":"text/css","content":"h1{}"}]}).to_string();
-        let published = post_raw("127.0.0.1:46201", "/api/sites/publish", &body);
+        let unauthenticated_publish = post_raw("127.0.0.1:46201", "/api/sites/publish", &body);
+        assert!(
+            unauthenticated_publish.starts_with("HTTP/1.1 401 Unauthorized"),
+            "site publishing must require an AWEID session: {unauthenticated_publish}"
+        );
+        let published = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/sites/publish",
+            &body,
+            &site_owner_session_token,
+        );
         assert!(
             published.starts_with("HTTP/1.1 201 Created"),
             "site publish: {published}"
@@ -274,6 +390,10 @@ fn three_node_product_smoke() {
             serde_json::from_str(published.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
         let id = parsed["site_id"].as_str().unwrap().to_string();
         assert_eq!(parsed["cleanup_pending"], false);
+        assert_eq!(
+            parsed["owner_awe_id"],
+            founder_identity.public.awe_id.to_hex()
+        );
         assert_eq!(parsed["garbage_collected_objects"].as_u64(), Some(0));
         let host_objects = dirs[0].join("host/objects/objects");
         assert_eq!(
@@ -283,17 +403,29 @@ fn three_node_product_smoke() {
         );
         let expected = format!("awe://site-{id}");
         assert_eq!(parsed["url"].as_str(), Some(expected.as_str()));
-        let list: serde_json::Value =
-            serde_json::from_str(&get("127.0.0.1:46201", "/api/sites")).unwrap();
+        let list: serde_json::Value = serde_json::from_str(&get_bearer(
+            "127.0.0.1:46201",
+            "/api/sites",
+            &site_owner_session_token,
+        ))
+        .unwrap();
         assert_eq!(list["cleanup_pending"], false);
         assert!(list["sites"]
             .as_array()
             .unwrap()
             .iter()
             .any(|v| v["site_id"] == id));
-        let detail: serde_json::Value =
-            serde_json::from_str(&get("127.0.0.1:46201", "/api/sites/smoke-site")).unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&get_bearer(
+            "127.0.0.1:46201",
+            "/api/sites/smoke-site",
+            &site_owner_session_token,
+        ))
+        .unwrap();
         assert_eq!(detail["version"].as_u64(), Some(1));
+        assert_eq!(
+            detail["owner_awe_id"],
+            founder_identity.public.awe_id.to_hex()
+        );
         let redirect=request_raw("127.0.0.1:46201",&format!("GET /site/{id}/index.html HTTP/1.1\r\nHost: 127.0.0.1:46201\r\nConnection: close\r\n\r\n"));
         assert!(
             redirect.starts_with("HTTP/1.1 302 Found")
@@ -337,7 +469,12 @@ fn three_node_product_smoke() {
             cross.starts_with("HTTP/1.1 403 Forbidden"),
             "cross site: {cross}"
         );
-        let same = post_raw("127.0.0.1:46201", "/api/sites/publish", &body);
+        let same = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/sites/publish",
+            &body,
+            &site_owner_session_token,
+        );
         assert!(
             same.starts_with("HTTP/1.1 409 Conflict"),
             "same version accepted: {same}"
@@ -345,7 +482,12 @@ fn three_node_product_smoke() {
         let mut v2 = serde_json::from_str::<serde_json::Value>(&body).unwrap();
         v2["version"] = serde_json::json!(2);
         v2["files"][0]["content"] = serde_json::json!("<h1>site v2</h1>");
-        let updated = post_raw("127.0.0.1:46201", "/api/sites/publish", &v2.to_string());
+        let updated = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/sites/publish",
+            &v2.to_string(),
+            &site_owner_session_token,
+        );
         assert!(
             updated.starts_with("HTTP/1.1 201 Created"),
             "update: {updated}"
@@ -366,7 +508,11 @@ fn three_node_product_smoke() {
             old.starts_with("HTTP/1.1 404 Not Found"),
             "old ID still resolves: {old}"
         );
-        let removed=request_raw("127.0.0.1:46201","DELETE /api/sites/smoke-site HTTP/1.1\r\nHost: 127.0.0.1:46201\r\nConnection: close\r\n\r\n");
+        let removed = delete_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/sites/smoke-site",
+            &site_owner_session_token,
+        );
         assert!(
             removed.starts_with("HTTP/1.1 200 OK") && removed.contains("unpublished"),
             "unpublish: {removed}"
@@ -380,8 +526,12 @@ fn three_node_product_smoke() {
             0,
             "unpublish should reclaim all site objects that no other manifest references"
         );
-        let after: serde_json::Value =
-            serde_json::from_str(&get("127.0.0.1:46201", "/api/sites")).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&get_bearer(
+            "127.0.0.1:46201",
+            "/api/sites",
+            &site_owner_session_token,
+        ))
+        .unwrap();
         assert_eq!(after["count"].as_u64(), Some(0));
         assert_eq!(after["cleanup_pending"], false);
         let same_origin = request_raw(
@@ -649,6 +799,7 @@ fn three_node_product_smoke() {
             Some(1),
             "fresh node should start with only its founder account"
         );
+        let founder_session_token = login_user("127.0.0.1:46201", &founder);
 
         let new_user = Identity::generate(Username::new("phase2-user".to_string()).unwrap());
         let registration_message =
@@ -690,6 +841,137 @@ fn three_node_product_smoke() {
             "second signed AWEID registration failed: {managed_registration}"
         );
         let managed_user_id = managed_user.public.awe_id.to_hex();
+
+        let session_challenge: serde_json::Value = serde_json::from_str(&post(
+            "127.0.0.1:46201",
+            "/api/auth/challenge",
+            &serde_json::json!({"awe_id": managed_user_id, "ttl_secs": 120}).to_string(),
+        ))
+        .expect("AWEID login challenge JSON");
+        assert_eq!(session_challenge["status"], "challenge_issued");
+        let challenge_id = session_challenge["challenge_id"]
+            .as_str()
+            .expect("challenge id")
+            .to_string();
+        let challenge_message = hex::decode(
+            session_challenge["message"]
+                .as_str()
+                .expect("domain-separated challenge message"),
+        )
+        .expect("decode login challenge message");
+        let login_signature = managed_user.sign(&challenge_message);
+        let login_response: serde_json::Value = serde_json::from_str(&post(
+            "127.0.0.1:46201",
+            "/api/auth/login",
+            &serde_json::json!({
+                "challenge_id": challenge_id,
+                "signature": hex::encode(login_signature),
+                "session_ttl_secs": 3600
+            })
+            .to_string(),
+        ))
+        .expect("AWEID login response JSON");
+        assert_eq!(login_response["status"], "authenticated");
+        let managed_session_token = login_response["token"]
+            .as_str()
+            .expect("opaque bearer session token")
+            .to_string();
+
+        // A site belongs to the authenticated AWEID, not to the node that
+        // stores and signs its manifest. A second user may publish on this
+        // node but cannot read or remove another user's management record.
+        let managed_site_body = serde_json::json!({
+            "domain": "managed-user-site",
+            "version": 1,
+            "files": [{
+                "path": "/index.html",
+                "content_type": "text/html; charset=utf-8",
+                "content": "<h1>managed user site</h1>"
+            }]
+        })
+        .to_string();
+        let managed_site_publish = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/sites/publish",
+            &managed_site_body,
+            &managed_session_token,
+        );
+        assert!(
+            managed_site_publish.starts_with("HTTP/1.1 201 Created"),
+            "managed user site publish failed: {managed_site_publish}"
+        );
+        let managed_site_detail = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/sites/managed-user-site",
+            &managed_session_token,
+        );
+        assert!(
+            managed_site_detail.starts_with("HTTP/1.1 200 OK")
+                && managed_site_detail.contains(&managed_user_id),
+            "site owner could not read their site: {managed_site_detail}"
+        );
+        let founder_cross_read = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/sites/managed-user-site",
+            &site_owner_session_token,
+        );
+        assert!(
+            founder_cross_read.starts_with("HTTP/1.1 403 Forbidden"),
+            "a different AWEID must not read the user's management record: {founder_cross_read}"
+        );
+        let founder_cross_delete = delete_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/sites/managed-user-site",
+            &site_owner_session_token,
+        );
+        assert!(
+            founder_cross_delete.starts_with("HTTP/1.1 403 Forbidden"),
+            "a different AWEID must not unpublish the user's site: {founder_cross_delete}"
+        );
+        let managed_site_removed = delete_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/sites/managed-user-site",
+            &managed_session_token,
+        );
+        assert!(
+            managed_site_removed.starts_with("HTTP/1.1 200 OK"),
+            "site owner could not unpublish their site: {managed_site_removed}"
+        );
+        let authenticated = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/auth/session",
+            &managed_session_token,
+        );
+        assert!(
+            authenticated.starts_with("HTTP/1.1 200 OK")
+                && authenticated.contains(&managed_user_id),
+            "valid AWEID session was not accepted: {authenticated}"
+        );
+
+        let peer_user_registration = post(
+            "127.0.0.1:46202",
+            "/api/users/register",
+            &serde_json::json!({
+                "username": "managed-user",
+                "public_key": hex::encode(managed_user.public.public_key),
+                "signature": hex::encode(managed_registration_signature)
+            })
+            .to_string(),
+        );
+        assert!(
+            peer_user_registration.contains(r#""status":"created""#),
+            "the same AWEID could not be registered on a second node: {peer_user_registration}"
+        );
+
+        let cross_node_session = get_bearer_raw(
+            "127.0.0.1:46202",
+            "/api/auth/session",
+            &managed_session_token,
+        );
+        assert!(
+            cross_node_session.starts_with("HTTP/1.1 401 Unauthorized"),
+            "a node-local bearer token must not authenticate on another node: {cross_node_session}"
+        );
 
         let network_admin =
             Identity::generate(Username::new("network-admin-key".to_string()).unwrap());
@@ -739,6 +1021,148 @@ fn three_node_product_smoke() {
             )
             .expect("build expected network admin registry sequence");
 
+        let unauthenticated_directory = request_raw(
+            "127.0.0.1:46201",
+            "GET /api/admin/users HTTP/1.1\r\nHost: 127.0.0.1:46201\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            unauthenticated_directory.starts_with("HTTP/1.1 401 Unauthorized"),
+            "the account directory must require a bearer session: {unauthenticated_directory}"
+        );
+        let regular_user_directory = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/admin/users",
+            &managed_session_token,
+        );
+        assert!(
+            regular_user_directory.starts_with("HTTP/1.1 403 Forbidden"),
+            "a regular user must not enumerate the private account directory: {regular_user_directory}"
+        );
+
+        let first_page_raw = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/admin/users?limit=2",
+            &founder_session_token,
+        );
+        assert!(
+            first_page_raw.starts_with("HTTP/1.1 200 OK"),
+            "Founder could not read the first account page: {first_page_raw}"
+        );
+        let first_page: serde_json::Value =
+            serde_json::from_str(first_page_raw.split("\r\n\r\n").nth(1).unwrap_or(""))
+                .expect("first admin user page JSON");
+        assert_eq!(first_page["total"].as_u64(), Some(4));
+        assert_eq!(first_page["limit"].as_u64(), Some(2));
+        assert_eq!(first_page["users"].as_array().map(Vec::len), Some(2));
+        let cursor = first_page["next_cursor"]
+            .as_str()
+            .expect("next page cursor")
+            .to_string();
+        assert!(
+            first_page["users"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|account| account.get("private_key").is_none()),
+            "the account directory must never expose private keys"
+        );
+
+        let second_page_raw = get_bearer_raw(
+            "127.0.0.1:46201",
+            &format!("/api/admin/users?after={cursor}&limit=2"),
+            &founder_session_token,
+        );
+        assert!(
+            second_page_raw.starts_with("HTTP/1.1 200 OK"),
+            "Founder could not read the next account page: {second_page_raw}"
+        );
+        let second_page: serde_json::Value =
+            serde_json::from_str(second_page_raw.split("\r\n\r\n").nth(1).unwrap_or(""))
+                .expect("second admin user page JSON");
+        assert_eq!(second_page["users"].as_array().map(Vec::len), Some(2));
+        assert!(second_page["next_cursor"].is_null());
+
+        let mut page_ids = first_page["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(second_page["users"].as_array().unwrap())
+            .map(|account| account["awe_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        page_ids.sort();
+        page_ids.dedup();
+        assert_eq!(
+            page_ids.len(),
+            4,
+            "cursor pages must not repeat or skip users"
+        );
+
+        let invalid_limit = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/admin/users?limit=101",
+            &founder_session_token,
+        );
+        assert!(
+            invalid_limit.starts_with("HTTP/1.1 400 Bad Request"),
+            "the account directory must reject oversized pages: {invalid_limit}"
+        );
+        let invalid_cursor = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/admin/users?after=not-an-awe-id",
+            &founder_session_token,
+        );
+        assert!(
+            invalid_cursor.starts_with("HTTP/1.1 400 Bad Request"),
+            "the account directory must reject malformed cursors: {invalid_cursor}"
+        );
+
+        let zero_limit = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/admin/users?limit=0",
+            &founder_session_token,
+        );
+        assert!(
+            zero_limit.starts_with("HTTP/1.1 400 Bad Request"),
+            "the account directory must reject an empty page size: {zero_limit}"
+        );
+        let duplicate_limit = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/admin/users?limit=2&limit=3",
+            &founder_session_token,
+        );
+        assert!(
+            duplicate_limit.starts_with("HTTP/1.1 400 Bad Request"),
+            "the account directory must reject duplicate limits: {duplicate_limit}"
+        );
+        let duplicate_cursor = get_bearer_raw(
+            "127.0.0.1:46201",
+            &format!("/api/admin/users?after={cursor}&after={cursor}"),
+            &founder_session_token,
+        );
+        assert!(
+            duplicate_cursor.starts_with("HTTP/1.1 400 Bad Request"),
+            "the account directory must reject duplicate cursors: {duplicate_cursor}"
+        );
+        let unsupported_query = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/admin/users?sort=role",
+            &founder_session_token,
+        );
+        assert!(
+            unsupported_query.starts_with("HTTP/1.1 400 Bad Request"),
+            "the account directory must reject unsupported query keys: {unsupported_query}"
+        );
+        let invalid_session_token = "00".repeat(32);
+        let invalid_session = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/admin/users",
+            &invalid_session_token,
+        );
+        assert!(
+            invalid_session.starts_with("HTTP/1.1 401 Unauthorized"),
+            "the account directory must reject unknown bearer sessions: {invalid_session}"
+        );
+
         let server_time = initial_users
             .get("server_time_unix")
             .and_then(|value| value.as_u64())
@@ -748,7 +1172,7 @@ fn three_node_product_smoke() {
             .role_change_message(&new_user_id, UserRole::Admin, role_at)
             .expect("founder role-change message");
         let impostor = Identity::generate(Username::new("not-founder".to_string()).unwrap());
-        let rejected_role = post(
+        let rejected_role = post_bearer(
             "127.0.0.1:46201",
             "/api/admin/users/role",
             &serde_json::json!({
@@ -758,6 +1182,7 @@ fn three_node_product_smoke() {
                 "signature": hex::encode(impostor.sign(&role_message))
             })
             .to_string(),
+            &founder_session_token,
         );
         assert!(
             rejected_role.contains("identity proof signature is invalid"),
@@ -765,7 +1190,8 @@ fn three_node_product_smoke() {
         );
 
         let role_signature = founder.sign(&role_message);
-        let promoted = post(
+
+        let unauthenticated_role = post_raw(
             "127.0.0.1:46201",
             "/api/admin/users/role",
             &serde_json::json!({
@@ -777,8 +1203,34 @@ fn three_node_product_smoke() {
             .to_string(),
         );
         assert!(
+            unauthenticated_role.starts_with("HTTP/1.1 401 Unauthorized"),
+            "role changes must require an authenticated Founder session: {unauthenticated_role}"
+        );
+        let promoted = post_bearer(
+            "127.0.0.1:46201",
+            "/api/admin/users/role",
+            &serde_json::json!({
+                "awe_id": new_user_id,
+                "role": "admin",
+                "at_unix": role_at,
+                "signature": hex::encode(role_signature)
+            })
+            .to_string(),
+            &founder_session_token,
+        );
+        assert!(
             promoted.contains(r#""status":"updated""#) && promoted.contains(r#""role":"admin""#),
             "founder-signed promotion failed: {promoted}"
+        );
+        let admin_session_token = login_user("127.0.0.1:46201", &new_user);
+        let admin_directory = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/admin/users?limit=1",
+            &admin_session_token,
+        );
+        assert!(
+            admin_directory.starts_with("HTTP/1.1 200 OK"),
+            "an active Admin must be able to read the account directory: {admin_directory}"
         );
         expected_registry
             .set_role(&new_user_id, UserRole::Admin, role_at, &role_signature)
@@ -805,10 +1257,11 @@ fn three_node_product_smoke() {
             "signature": hex::encode(admin_status_signature)
         })
         .to_string();
-        let admin_suspended = post_raw(
+        let admin_suspended = post_bearer_raw(
             "127.0.0.1:46201",
             "/api/admin/users/status",
             &admin_suspended_body,
+            &admin_session_token,
         );
         assert!(
             admin_suspended.starts_with("HTTP/1.1 200 OK")
@@ -816,6 +1269,16 @@ fn three_node_product_smoke() {
                 && admin_suspended.contains(&format!(r#""actor_awe_id":"{new_user_id}""#)),
             "active admin could not suspend a regular user: {admin_suspended}"
         );
+        let suspended_session = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/auth/session",
+            &managed_session_token,
+        );
+        assert!(
+            suspended_session.starts_with("HTTP/1.1 401 Unauthorized"),
+            "suspending an account must revoke its existing session: {suspended_session}"
+        );
+
         expected_registry
             .admin_set_status(
                 &new_user_id,
@@ -827,10 +1290,11 @@ fn three_node_product_smoke() {
             )
             .expect("advance expected registry after admin suspension");
 
-        let replayed_admin_status = post_raw(
+        let replayed_admin_status = post_bearer_raw(
             "127.0.0.1:46201",
             "/api/admin/users/status",
             &admin_suspended_body,
+            &admin_session_token,
         );
         assert!(
             replayed_admin_status.starts_with("HTTP/1.1 403 Forbidden"),
@@ -848,7 +1312,7 @@ fn three_node_product_smoke() {
             )
             .expect("admin reactivation message");
         let reactivate_signature = new_user.sign(&reactivate_message);
-        let reactivated = post_raw(
+        let reactivated = post_bearer_raw(
             "127.0.0.1:46201",
             "/api/admin/users/status",
             &serde_json::json!({
@@ -859,12 +1323,53 @@ fn three_node_product_smoke() {
                 "signature": hex::encode(reactivate_signature)
             })
             .to_string(),
+            &admin_session_token,
         );
         assert!(
             reactivated.starts_with("HTTP/1.1 200 OK")
                 && reactivated.contains(r#""status":"active""#),
             "active admin could not reactivate a regular user: {reactivated}"
         );
+        let reactivated_old_session = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/auth/session",
+            &managed_session_token,
+        );
+        assert!(
+            reactivated_old_session.starts_with("HTTP/1.1 401 Unauthorized"),
+            "reactivation must not revive a session from the previous account sequence: {reactivated_old_session}"
+        );
+
+        let renewed_challenge: serde_json::Value = serde_json::from_str(&post(
+            "127.0.0.1:46201",
+            "/api/auth/challenge",
+            &serde_json::json!({"awe_id": managed_user_id, "ttl_secs": 120}).to_string(),
+        ))
+        .expect("renewed AWEID login challenge JSON");
+        let renewed_challenge_message = hex::decode(
+            renewed_challenge["message"]
+                .as_str()
+                .expect("renewed challenge message"),
+        )
+        .expect("decode renewed challenge message");
+        let renewed_signature = managed_user.sign(&renewed_challenge_message);
+        let renewed_login: serde_json::Value = serde_json::from_str(&post(
+            "127.0.0.1:46201",
+            "/api/auth/login",
+            &serde_json::json!({
+                "challenge_id": renewed_challenge["challenge_id"],
+                "signature": hex::encode(renewed_signature),
+                "session_ttl_secs": 3600
+            })
+            .to_string(),
+        ))
+        .expect("renewed AWEID login response JSON");
+        assert_eq!(renewed_login["status"], "authenticated");
+        let renewed_session_token = renewed_login["token"]
+            .as_str()
+            .expect("renewed bearer session token")
+            .to_string();
+
         expected_registry
             .admin_set_status(
                 &new_user_id,
@@ -876,12 +1381,33 @@ fn three_node_product_smoke() {
             )
             .expect("advance expected registry after admin reactivation");
 
+        let logout = request_raw(
+            "127.0.0.1:46201",
+            &format!(
+                "POST /api/auth/logout HTTP/1.1\r\nHost: 127.0.0.1:46201\r\nAuthorization: Bearer {renewed_session_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(
+            logout.starts_with("HTTP/1.1 200 OK") && logout.contains(r#""revoked":true"#),
+            "explicit logout did not revoke the active session: {logout}"
+        );
+
+        let logged_out_session = get_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/auth/session",
+            &renewed_session_token,
+        );
+        assert!(
+            logged_out_session.starts_with("HTTP/1.1 401 Unauthorized"),
+            "a logged-out bearer token remained valid: {logged_out_session}"
+        );
+
         // Admins cannot promote accounts; role assignment remains founder-only.
         let attempted_promotion_at = reactivate_at + 1;
         let attempted_promotion_message = expected_registry
             .role_change_message(&managed_user_id, UserRole::Admin, attempted_promotion_at)
             .expect("founder role-change message for admin restriction test");
-        let attempted_promotion = post_raw(
+        let attempted_promotion = post_bearer_raw(
             "127.0.0.1:46201",
             "/api/admin/users/role",
             &serde_json::json!({
@@ -891,6 +1417,7 @@ fn three_node_product_smoke() {
                 "signature": hex::encode(new_user.sign(&attempted_promotion_message))
             })
             .to_string(),
+            &admin_session_token,
         );
         assert!(
             attempted_promotion.starts_with("HTTP/1.1 403 Forbidden"),
@@ -898,7 +1425,7 @@ fn three_node_product_smoke() {
         );
 
         // Admins cannot manage the founder or another privileged account.
-        let protected_target = post_raw(
+        let protected_target = post_bearer_raw(
             "127.0.0.1:46201",
             "/api/admin/users/status",
             &serde_json::json!({
@@ -909,6 +1436,7 @@ fn three_node_product_smoke() {
                 "signature": hex::encode([0u8; 64])
             })
             .to_string(),
+            &admin_session_token,
         );
         assert!(
             protected_target.starts_with("HTTP/1.1 403 Forbidden")
@@ -923,7 +1451,7 @@ fn three_node_product_smoke() {
             .status_change_message(&new_user_id, UserStatus::Suspended, status_at)
             .expect("founder status-change message");
         let status_signature = founder.sign(&status_message);
-        let suspended = post(
+        let suspended = post_bearer(
             "127.0.0.1:46201",
             "/api/admin/users/status",
             &serde_json::json!({
@@ -933,6 +1461,7 @@ fn three_node_product_smoke() {
                 "signature": hex::encode(status_signature)
             })
             .to_string(),
+            &founder_session_token,
         );
         assert!(
             suspended.contains(r#""status":"updated""#)
@@ -948,7 +1477,7 @@ fn three_node_product_smoke() {
             )
             .expect("advance expected registry after founder suspension");
 
-        let suspended_admin_attempt = post_raw(
+        let suspended_admin_attempt = post_bearer_raw(
             "127.0.0.1:46201",
             "/api/admin/users/status",
             &serde_json::json!({
@@ -959,10 +1488,10 @@ fn three_node_product_smoke() {
                 "signature": hex::encode([0u8; 64])
             })
             .to_string(),
+            &admin_session_token,
         );
         assert!(
-            suspended_admin_attempt.starts_with("HTTP/1.1 403 Forbidden")
-                && suspended_admin_attempt.contains("actor does not have permission"),
+            suspended_admin_attempt.starts_with("HTTP/1.1 401 Unauthorized"),
             "suspended admin retained moderation rights: {suspended_admin_attempt}"
         );
 
@@ -971,7 +1500,7 @@ fn three_node_product_smoke() {
             .role_change_message(&network_admin_id, UserRole::Admin, network_admin_role_at)
             .expect("network admin founder role-change message");
         let network_admin_role_signature = founder.sign(&network_admin_role_message);
-        let network_admin_promoted = post(
+        let network_admin_promoted = post_bearer(
             "127.0.0.1:46201",
             "/api/admin/users/role",
             &serde_json::json!({
@@ -981,6 +1510,7 @@ fn three_node_product_smoke() {
                 "signature": hex::encode(network_admin_role_signature)
             })
             .to_string(),
+            &founder_session_token,
         );
         assert!(
             network_admin_promoted.contains(r#""status":"updated""#)
@@ -1356,6 +1886,16 @@ fn three_node_product_smoke() {
         // Exercise the real HTTP network control plane with founder-signed
         // mutations. The test mirrors the signing sequence locally and checks
         // the persisted snapshot after all lifecycle operations.
+        let network_admin_session_token = login_user("127.0.0.1:46201", &network_admin);
+        // Admit the identity of the already-running second smoke-test node,
+        // not a synthetic key unrelated to a live Node process.
+        let admitted_node_identity = AweSecret::from_bytes(
+            &fs::read(dirs[1].join("node.awesecret")).expect("read second node identity"),
+        )
+        .expect("decode second node identity")
+        .authenticate()
+        .expect("authenticate second node identity");
+
         let initial_control: serde_json::Value =
             serde_json::from_str(&get("127.0.0.1:46201", "/api/network/control"))
                 .expect("initial network control JSON");
@@ -1396,7 +1936,28 @@ fn three_node_product_smoke() {
             "signature": hex::encode(admin_signature)
         })
         .to_string();
-        let admin_applied = post_raw("127.0.0.1:46201", "/api/network/control", &admin_body);
+        let unauthenticated_network =
+            post_raw("127.0.0.1:46201", "/api/network/control", &admin_body);
+        assert!(
+            unauthenticated_network.starts_with("HTTP/1.1 401 Unauthorized"),
+            "network mutations must require an authenticated session: {unauthenticated_network}"
+        );
+        let mismatched_network_session = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/network/control",
+            &admin_body,
+            &founder_session_token,
+        );
+        assert!(
+            mismatched_network_session.starts_with("HTTP/1.1 403 Forbidden"),
+            "the bearer session must match actor_awe_id: {mismatched_network_session}"
+        );
+        let admin_applied = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/network/control",
+            &admin_body,
+            &network_admin_session_token,
+        );
         assert!(
             admin_applied.starts_with("HTTP/1.1 200 OK")
                 && admin_applied.contains(r#""actor_awe_id":"#),
@@ -1427,6 +1988,177 @@ fn three_node_product_smoke() {
             Some(network_admin_id.as_str())
         );
 
+        // An Admin may not insert an arbitrary, unverified node ID. The new
+        // admission action requires proof from the key that will own the Node ID.
+        let admission_at = signing_state.updated_at_unix() + 1;
+        let unverified_add = NetworkAction::AddNode {
+            centre_id: "dc-admin-temporary".into(),
+            node_id: "unverified-node".into(),
+        };
+        let unverified_message = signing_state
+            .admin_signing_message(
+                expected_registry.sequence(),
+                &network_admin_id,
+                &unverified_add,
+                admission_at,
+            )
+            .expect("build unverified node mutation");
+        let unverified_signature = network_admin.sign(&unverified_message);
+        let unverified_response = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/network/control",
+            &serde_json::json!({
+                "actor_awe_id": network_admin_id,
+                "action": unverified_add,
+                "at_unix": admission_at,
+                "signature": hex::encode(unverified_signature)
+            })
+            .to_string(),
+            &network_admin_session_token,
+        );
+        assert!(
+            unverified_response.starts_with("HTTP/1.1 403 Forbidden")
+                && unverified_response.contains("reserved for the founder or runtime telemetry"),
+            "Admin inserted a node without admission proof: {unverified_response}"
+        );
+
+        let next_sequence = signing_state
+            .next_sequence()
+            .expect("next node admission sequence");
+        let proof_message = node_admission_message(
+            signing_state.founder_awe_id(),
+            "dc-admin-temporary",
+            &admitted_node_identity.public.public_key,
+            next_sequence,
+            admission_at,
+        )
+        .expect("build node admission proof message");
+        let invalid_admission = NetworkAction::AdmitNode {
+            centre_id: "dc-admin-temporary".into(),
+            public_key: admitted_node_identity.public.public_key,
+            proof_signature: managed_user.sign(&proof_message),
+        };
+        let invalid_admin_message = signing_state
+            .admin_signing_message(
+                expected_registry.sequence(),
+                &network_admin_id,
+                &invalid_admission,
+                admission_at,
+            )
+            .expect("build invalid admission admin message");
+        let invalid_admin_signature = network_admin.sign(&invalid_admin_message);
+        let invalid_admission_response = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/network/control",
+            &serde_json::json!({
+                "actor_awe_id": network_admin_id,
+                "action": invalid_admission,
+                "at_unix": admission_at,
+                "signature": hex::encode(invalid_admin_signature)
+            })
+            .to_string(),
+            &network_admin_session_token,
+        );
+        assert!(
+            invalid_admission_response.starts_with("HTTP/1.1 403 Forbidden")
+                && invalid_admission_response.contains("proof-of-possession signature is invalid"),
+            "node admission accepted a proof from the wrong key: {invalid_admission_response}"
+        );
+
+        let proof_output = Command::new(&bin)
+            .arg("admission-proof")
+            .arg(dirs[1].join("node.awesecret"))
+            .arg(signing_state.founder_awe_id())
+            .arg("dc-admin-temporary")
+            .arg(next_sequence.to_string())
+            .arg(admission_at.to_string())
+            .output()
+            .expect("run joining-node admission proof CLI");
+        assert!(
+            proof_output.status.success(),
+            "admission proof CLI failed: {}",
+            String::from_utf8_lossy(&proof_output.stderr)
+        );
+        let proof_json: serde_json::Value =
+            serde_json::from_slice(&proof_output.stdout).expect("admission proof CLI JSON");
+        assert_eq!(
+            proof_json["node_awe_id"],
+            admitted_node_identity.public.awe_id.to_hex()
+        );
+        let admit_node: NetworkAction =
+            serde_json::from_value(proof_json["action"].clone()).expect("CLI AdmitNode action");
+        let NetworkAction::AdmitNode {
+            public_key,
+            proof_signature,
+            ..
+        } = &admit_node
+        else {
+            panic!("admission proof CLI must emit an AdmitNode action");
+        };
+        assert_eq!(*public_key, admitted_node_identity.public.public_key);
+        assert!(Identity::verify(
+            public_key,
+            &proof_message,
+            proof_signature
+        ));
+        let admit_admin_message = signing_state
+            .admin_signing_message(
+                expected_registry.sequence(),
+                &network_admin_id,
+                &admit_node,
+                admission_at,
+            )
+            .expect("build node admission admin message");
+        let admit_admin_signature = network_admin.sign(&admit_admin_message);
+        let admitted_response = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/network/control",
+            &serde_json::json!({
+                "actor_awe_id": network_admin_id,
+                "action": admit_node,
+                "at_unix": admission_at,
+                "signature": hex::encode(admit_admin_signature)
+            })
+            .to_string(),
+            &network_admin_session_token,
+        );
+        assert!(
+            admitted_response.starts_with("HTTP/1.1 200 OK"),
+            "Admin could not admit a node with valid node proof: {admitted_response}"
+        );
+        signing_state
+            .apply_authorized(
+                &expected_registry,
+                &network_admin_id,
+                &admit_node,
+                admission_at,
+                admission_at,
+                &admit_admin_signature,
+            )
+            .expect("mirror the authenticated node admission");
+        let admitted_id = admitted_node_identity.public.awe_id.to_hex();
+        let admitted_topology: serde_json::Value =
+            serde_json::from_str(&get("127.0.0.1:46201", "/api/network/control"))
+                .expect("admitted topology JSON");
+        let admitted_record = &admitted_topology["topology"]["centres"]["dc-admin-temporary"]
+            ["nodes"][admitted_id.as_str()];
+        assert_eq!(
+            admitted_record["public_key"],
+            serde_json::json!(admitted_node_identity.public.public_key)
+        );
+        assert_eq!(
+            admitted_record["admitted_at_unix"].as_u64(),
+            Some(admission_at)
+        );
+        let durable_admission =
+            network_control::load(&dirs[0].join("network-control.json"), &founder_identity)
+                .expect("durable node admission snapshot");
+        assert_eq!(
+            durable_admission.topology().centres["dc-admin-temporary"].nodes[&admitted_id]
+                .public_key,
+            Some(admitted_node_identity.public.public_key)
+        );
+
         let forbidden_user_action = NetworkAction::CreateCentre {
             centre_id: "dc-user-forbidden".into(),
         };
@@ -1440,7 +2172,8 @@ fn three_node_product_smoke() {
             )
             .expect("build ordinary user topology message");
         let forbidden_user_signature = managed_user.sign(&forbidden_user_message);
-        let forbidden_user = post_raw(
+        let active_user_session_token = login_user("127.0.0.1:46201", &managed_user);
+        let forbidden_user = post_bearer_raw(
             "127.0.0.1:46201",
             "/api/network/control",
             &serde_json::json!({
@@ -1450,10 +2183,11 @@ fn three_node_product_smoke() {
                 "signature": hex::encode(forbidden_user_signature)
             })
             .to_string(),
+            &active_user_session_token,
         );
         assert!(
             forbidden_user.starts_with("HTTP/1.1 403 Forbidden")
-                && forbidden_user.contains("does not have permission"),
+                && forbidden_user.contains("session_actor_not_authorized"),
             "ordinary user changed network topology: {forbidden_user}"
         );
 
@@ -1471,7 +2205,7 @@ fn three_node_product_smoke() {
             )
             .expect("build protected telemetry message");
         let forbidden_telemetry_signature = network_admin.sign(&forbidden_telemetry_message);
-        let telemetry_denied = post_raw(
+        let telemetry_denied = post_bearer_raw(
             "127.0.0.1:46201",
             "/api/network/control",
             &serde_json::json!({
@@ -1481,6 +2215,7 @@ fn three_node_product_smoke() {
                 "signature": hex::encode(forbidden_telemetry_signature)
             })
             .to_string(),
+            &network_admin_session_token,
         );
         assert!(
             telemetry_denied.starts_with("HTTP/1.1 403 Forbidden")
@@ -1548,7 +2283,12 @@ fn three_node_product_smoke() {
                 "signature": hex::encode(signature)
             })
             .to_string();
-            let raw = post_raw("127.0.0.1:46201", "/api/network/control", &body);
+            let raw = post_bearer_raw(
+                "127.0.0.1:46201",
+                "/api/network/control",
+                &body,
+                &founder_session_token,
+            );
             assert!(
                 raw.starts_with("HTTP/1.1 200 OK"),
                 "network mutation failed: {raw}"
@@ -1570,7 +2310,12 @@ fn three_node_product_smoke() {
             "signature": hex::encode(replay_signature)
         })
         .to_string();
-        let replay = post_raw("127.0.0.1:46201", "/api/network/control", &replay_body);
+        let replay = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/network/control",
+            &replay_body,
+            &founder_session_token,
+        );
         assert!(
             replay.starts_with("HTTP/1.1 409 Conflict"),
             "stale replay was not rejected as a conflict: {replay}"
@@ -1591,7 +2336,12 @@ fn three_node_product_smoke() {
             "signature": hex::encode(forged_signature)
         })
         .to_string();
-        let forged = post_raw("127.0.0.1:46201", "/api/network/control", &forged_body);
+        let forged = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/network/control",
+            &forged_body,
+            &founder_session_token,
+        );
         assert!(
             forged.starts_with("HTTP/1.1 403 Forbidden"),
             "forged mutation was not rejected: {forged}"
@@ -1611,7 +2361,12 @@ fn three_node_product_smoke() {
             "signature": hex::encode(remove_signature)
         })
         .to_string();
-        let blocked = post_raw("127.0.0.1:46201", "/api/network/control", &remove_body);
+        let blocked = post_bearer_raw(
+            "127.0.0.1:46201",
+            "/api/network/control",
+            &remove_body,
+            &founder_session_token,
+        );
         assert!(
             blocked.starts_with("HTTP/1.1 409 Conflict"),
             "referenced centre removal was not blocked: {blocked}"
@@ -1984,4 +2739,754 @@ fn three_node_product_smoke() {
     }
     let _ = fs::remove_dir_all(&root);
     result.expect("product smoke test failed");
+}
+
+#[test]
+fn product_runtime_follower_uses_pinned_founder_snapshot_and_hot_reloads() {
+    let bin = PathBuf::from(env::var_os("CARGO_BIN_EXE_awe-node").expect("awe-node binary"));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "awenet-product-follower-refresh-{}-{nonce}",
+        std::process::id()
+    ));
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("create follower data directory");
+
+    let founder = Identity::generate(Username::new("product-follower-founder").unwrap());
+    let initial_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs();
+    let mut control = NetworkControlPlane::new(&founder, initial_time);
+    let initial_control = control.clone();
+    let control_path = data.join("network-control.json");
+    network_control::save(&control_path, &control, &founder)
+        .expect("write Founder-signed follower snapshot");
+    let user_registry_path = data.join("users.json");
+    let initial_user_registry = UserRegistry::new(&founder, initial_time);
+    user_registry::save(&user_registry_path, &initial_user_registry, &founder)
+        .expect("write Founder-signed follower User Registry bootstrap snapshot");
+
+    let transport_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("reserve transport port");
+    let ui_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve UI port");
+    let transport_port = transport_listener.local_addr().unwrap().port();
+    let ui_port = ui_listener.local_addr().unwrap().port();
+    drop(transport_listener);
+    drop(ui_listener);
+    let ui_addr = format!("127.0.0.1:{ui_port}");
+    let founder_public_key = hex::encode(founder.public.public_key);
+    let (mut child, log) = spawn_node_with_env(
+        &bin,
+        &data,
+        transport_port,
+        ui_port,
+        &[
+            ("AWE_REQUIRE_ADMITTED_PEERS", "1"),
+            (
+                "AWE_NETWORK_FOUNDER_PUBLIC_KEY",
+                founder_public_key.as_str(),
+            ),
+            ("AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP", "1"),
+            ("AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP", "1"),
+        ],
+    );
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for_health(&ui_addr);
+
+        let status: serde_json::Value =
+            serde_json::from_str(&get(&ui_addr, "/api/status")).expect("follower status JSON");
+        assert_eq!(
+            status["peer_admission_enforced"], true,
+            "product runtime must install the admission policy: {status}"
+        );
+
+        let initial: serde_json::Value =
+            serde_json::from_str(&get(&ui_addr, "/api/network/control"))
+                .expect("initial follower control JSON");
+        assert_eq!(initial["status"], "ok");
+        let expected_founder_id = founder.public.awe_id.to_hex();
+        assert_eq!(
+            initial["founder_awe_id"].as_str(),
+            Some(expected_founder_id.as_str()),
+            "default product runtime must trust the configured Founder, not its local Node identity"
+        );
+        assert_eq!(initial["sequence"].as_u64(), Some(0));
+
+        let action = NetworkAction::CreateCentre {
+            centre_id: "dc-product-follower-refresh".into(),
+        };
+        let update_time = initial_time.saturating_add(1);
+        let message = control
+            .signing_message(&action, update_time)
+            .expect("build Founder mutation message");
+        control
+            .apply_signed(
+                &founder,
+                &action,
+                update_time,
+                update_time,
+                &founder.sign(&message),
+            )
+            .expect("apply Founder mutation");
+        network_control::save(&control_path, &control, &founder)
+            .expect("atomically publish updated Founder snapshot");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let current: serde_json::Value =
+                serde_json::from_str(&get(&ui_addr, "/api/network/control"))
+                    .expect("refreshed follower control JSON");
+            if current["sequence"].as_u64() == Some(1) {
+                assert!(
+                    current["topology"]["centres"]
+                        .get("dc-product-follower-refresh")
+                        .is_some(),
+                    "refreshed topology must contain the new Data Centre: {current}"
+                );
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "product follower did not apply the newer Founder snapshot: {current}\nnode output:\n{}",
+                    node_log_tail(&log, 1200)
+                );
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+
+        let checkpoint_path = data.join("network-control.checkpoint.json");
+        assert!(
+            checkpoint_path.is_file(),
+            "follower must persist its local rollback checkpoint"
+        );
+
+        // Simulate a restart after the follower has accepted sequence 1,
+        // then replay the still-valid Founder-signed sequence-0 snapshot.
+        let _ = child.kill();
+        let _ = child.wait();
+        network_control::save(&control_path, &initial_control, &founder)
+            .expect("restore old but correctly signed Founder snapshot");
+        let replay_transport_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("reserve replay transport port");
+        let replay_ui_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("reserve replay UI port");
+        let replay_transport_port = replay_transport_listener.local_addr().unwrap().port();
+        let replay_ui_port = replay_ui_listener.local_addr().unwrap().port();
+        drop(replay_transport_listener);
+        drop(replay_ui_listener);
+        let (replay_child, replay_log) = spawn_node_with_env(
+            &bin,
+            &data,
+            replay_transport_port,
+            replay_ui_port,
+            &[
+                ("AWE_REQUIRE_ADMITTED_PEERS", "1"),
+                (
+                    "AWE_NETWORK_FOUNDER_PUBLIC_KEY",
+                    founder_public_key.as_str(),
+                ),
+            ],
+        );
+        child = replay_child;
+
+        let replay_deadline = Instant::now() + Duration::from_secs(10);
+        let mut replay_status = None;
+        while Instant::now() < replay_deadline {
+            if let Some(status) = child.try_wait().expect("poll replay follower process") {
+                replay_status = Some(status);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let replay_status =
+            replay_status.expect("restarted follower must fail closed on a stale snapshot");
+        assert!(
+            !replay_status.success(),
+            "restarted follower unexpectedly accepted a stale Founder snapshot"
+        );
+
+        let log_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < log_deadline
+            && !node_log_tail(&replay_log, 4000)
+                .contains("network control snapshot is older than the active snapshot")
+        {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            node_log_tail(&replay_log, 4000)
+                .contains("network control snapshot is older than the active snapshot"),
+            "follower must report the rollback rejection; output: {}",
+            node_log_tail(&replay_log, 4000)
+        );
+    }));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&root);
+    result.expect("product follower runtime refresh and restart rollback smoke test failed");
+}
+
+#[test]
+fn product_runtime_local_founder_does_not_start_follower_checkpoint_refresh() {
+    let bin = PathBuf::from(env::var_os("CARGO_BIN_EXE_awe-node").expect("awe-node binary"));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "awenet-product-local-founder-checkpoint-{}-{nonce}",
+        std::process::id()
+    ));
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("create Founder data directory");
+
+    let transport_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("reserve transport port");
+    let ui_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve UI port");
+    let transport_port = transport_listener.local_addr().unwrap().port();
+    let ui_port = ui_listener.local_addr().unwrap().port();
+    drop(transport_listener);
+    drop(ui_listener);
+    let ui_addr = format!("127.0.0.1:{ui_port}");
+    let (mut child, log) = spawn_node_with_env(
+        &bin,
+        &data,
+        transport_port,
+        ui_port,
+        &[("AWE_REQUIRE_ADMITTED_PEERS", "1")],
+    );
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for_health(&ui_addr);
+        let status: serde_json::Value =
+            serde_json::from_str(&get(&ui_addr, "/api/status")).expect("Founder status JSON");
+        assert_eq!(
+            status["peer_admission_enforced"], true,
+            "local Founder must still enforce admitted peers: {status}"
+        );
+
+        // Wait longer than one refresh interval. A local Founder owns and
+        // mutates its in-memory control plane directly; it has no follower
+        // checkpoint to reload, so no checkpoint error should be emitted.
+        thread::sleep(Duration::from_secs(6));
+        assert!(
+            data.join("network-control.json").is_file(),
+            "local Founder must initialize its signed network-control store"
+        );
+        assert!(
+            !data.join("network-control.checkpoint.json").exists(),
+            "local Founder must not enroll a follower rollback checkpoint"
+        );
+        let output = node_log_tail(&log, 4000);
+        assert!(
+            !output.contains("AWENET rejected network snapshot update"),
+            "local Founder must not run the follower checkpoint refresh loop: {output}"
+        );
+        assert!(
+            child
+                .try_wait()
+                .expect("poll local Founder process")
+                .is_none(),
+            "local Founder process must remain alive"
+        );
+    }));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&root);
+    result.expect("local Founder checkpoint-refresh smoke test failed");
+}
+
+#[test]
+fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
+    let bin = PathBuf::from(env::var_os("CARGO_BIN_EXE_awe-node").expect("awe-node binary"));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "awenet-product-founder-sync-{}-{nonce}",
+        std::process::id()
+    ));
+    let founder_data = root.join("founder");
+    let follower_data = root.join("follower");
+    fs::create_dir_all(&founder_data).expect("create Founder data directory");
+    fs::create_dir_all(&follower_data).expect("create follower data directory");
+
+    let founder = Identity::generate(Username::new("sync-founder").unwrap());
+    let follower = Identity::generate(Username::new("sync-follower").unwrap());
+    fs::write(
+        founder_data.join("node.awesecret"),
+        AweSecret::generate(&founder)
+            .to_bytes()
+            .expect("serialize Founder node secret"),
+    )
+    .expect("persist Founder node identity");
+    fs::write(
+        follower_data.join("node.awesecret"),
+        AweSecret::generate(&follower)
+            .to_bytes()
+            .expect("serialize follower node secret"),
+    )
+    .expect("persist follower node identity");
+
+    let initial_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs();
+    let mut control = NetworkControlPlane::new(&founder, initial_time);
+
+    let create_centre = NetworkAction::CreateCentre {
+        centre_id: "dc-sync-primary".into(),
+    };
+    let create_at = initial_time.saturating_add(1);
+    let create_message = control
+        .signing_message(&create_centre, create_at)
+        .expect("build initial Data Centre mutation");
+    control
+        .apply_signed(
+            &founder,
+            &create_centre,
+            create_at,
+            create_at,
+            &founder.sign(&create_message),
+        )
+        .expect("create initial Data Centre");
+
+    let admission_at = initial_time.saturating_add(2);
+    let admission_sequence = control.next_sequence().expect("admission sequence");
+    let proof = node_admission_message(
+        control.founder_awe_id(),
+        "dc-sync-primary",
+        &follower.public.public_key,
+        admission_sequence,
+        admission_at,
+    )
+    .expect("build follower proof of possession");
+    let admit_follower = NetworkAction::AdmitNode {
+        centre_id: "dc-sync-primary".into(),
+        public_key: follower.public.public_key,
+        proof_signature: follower.sign(&proof),
+    };
+    let admission_message = control
+        .signing_message(&admit_follower, admission_at)
+        .expect("build Founder admission mutation");
+    control
+        .apply_signed(
+            &founder,
+            &admit_follower,
+            admission_at,
+            admission_at,
+            &founder.sign(&admission_message),
+        )
+        .expect("admit follower into Founder topology");
+
+    let founder_snapshot_path = founder_data.join("network-control.json");
+    network_control::save(&founder_snapshot_path, &control, &founder)
+        .expect("save initial Founder-signed topology");
+    fs::copy(
+        &founder_snapshot_path,
+        follower_data.join("network-control.json"),
+    )
+    .expect("provision initial pinned Founder snapshot");
+    let founder_user_registry_path = founder_data.join("users.json");
+    let initial_user_registry = UserRegistry::new(&founder, initial_time);
+    user_registry::save(
+        &founder_user_registry_path,
+        &initial_user_registry,
+        &founder,
+    )
+    .expect("write initial Founder-signed User Registry");
+
+    let listeners: Vec<_> = (0..4)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("reserve local port"))
+        .collect();
+    let ports = listeners
+        .iter()
+        .map(|listener| listener.local_addr().expect("reserved address").port())
+        .collect::<Vec<_>>();
+    drop(listeners);
+    let founder_transport = ports[0];
+    let founder_ui_port = ports[1];
+    let follower_transport = ports[2];
+    let follower_ui_port = ports[3];
+    let founder_ui = format!("127.0.0.1:{founder_ui_port}");
+    let follower_ui = format!("127.0.0.1:{follower_ui_port}");
+    let founder_public_key = hex::encode(founder.public.public_key);
+
+    let (mut founder_child, founder_log) = spawn_node_with_env(
+        &bin,
+        &founder_data,
+        founder_transport,
+        founder_ui_port,
+        &[("AWE_REQUIRE_ADMITTED_PEERS", "1")],
+    );
+    let (mut follower_child, follower_log) = spawn_node_with_env(
+        &bin,
+        &follower_data,
+        follower_transport,
+        follower_ui_port,
+        &[
+            ("AWE_REQUIRE_ADMITTED_PEERS", "1"),
+            (
+                "AWE_NETWORK_FOUNDER_PUBLIC_KEY",
+                founder_public_key.as_str(),
+            ),
+            ("AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP", "1"),
+        ],
+    );
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for_health(&founder_ui);
+        wait_for_health(&follower_ui);
+        assert!(
+            !follower_data.join("users.json").exists(),
+            "follower fixture must start without a pre-seeded User Registry"
+        );
+        let pending_users = request_raw(
+            &follower_ui,
+            &format!("GET /api/users HTTP/1.1\r\nHost: {follower_ui}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(
+            pending_users.starts_with("HTTP/1.1 503 Service Unavailable")
+                && pending_users.contains("user_registry_bootstrap_pending"),
+            "follower user APIs must fail closed before first Founder snapshot: {pending_users}"
+        );
+        let pending_topology = request_raw(
+            &follower_ui,
+            &format!("GET /api/network/control HTTP/1.1\r\nHost: {follower_ui}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(
+            pending_topology.starts_with("HTTP/1.1 200 OK"),
+            "read-only topology status must remain available during User Registry bootstrap: {pending_topology}"
+        );
+        let pending_login = post_raw(
+            &follower_ui,
+            "/api/auth/challenge",
+            &serde_json::json!({"awe_id": follower.public.awe_id.to_hex()}).to_string(),
+        );
+        assert!(
+            pending_login.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "AWEID login must remain unavailable until the Founder registry is verified: {pending_login}"
+        );
+        let founder_token = login_user(&founder_ui, &founder);
+
+        let connect_response = post(
+            &follower_ui,
+            "/api/connect",
+            &format!("address=127.0.0.1:{founder_transport}"),
+        );
+        assert!(
+            connect_response.contains("connecting"),
+            "follower could not start the authenticated Founder connection: {connect_response}"
+        );
+
+        let follower_id = follower.public.awe_id.to_hex();
+        let peer_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status: serde_json::Value = serde_json::from_str(&get(&founder_ui, "/api/status"))
+                .expect("Founder status JSON");
+            let has_follower = status["peers"].as_array().is_some_and(|peers| {
+                peers
+                    .iter()
+                    .any(|peer| peer["awe_id"].as_str() == Some(follower_id.as_str()))
+            });
+            if has_follower {
+                break;
+            }
+            if Instant::now() >= peer_deadline {
+                panic!(
+                    "Founder did not observe the admitted follower; status={status}\nFounder log:\n{}\nFollower log:\n{}",
+                    node_log_tail(&founder_log, 2000),
+                    node_log_tail(&follower_log, 2000)
+                );
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let registry_bootstrap_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let response = request_raw(
+                &follower_ui,
+                &format!(
+                    "GET /api/users HTTP/1.1\r\nHost: {follower_ui}\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            if response.starts_with("HTTP/1.1 200 OK") {
+                let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
+                let registry: serde_json::Value =
+                    serde_json::from_str(body).expect("bootstrapped follower User Registry JSON");
+                assert_eq!(registry["founder_awe_id"], founder.public.awe_id.to_hex());
+                assert_eq!(registry["sequence"].as_u64(), Some(1));
+                break;
+            }
+            assert!(
+                response.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "unexpected response while waiting for first Founder User Registry snapshot: {response}"
+            );
+            if Instant::now() >= registry_bootstrap_deadline {
+                panic!(
+                    "follower did not bootstrap its first User Registry over P2P\nFounder log:\n{}\nFollower log:\n{}",
+                    node_log_tail(&founder_log, 4000),
+                    node_log_tail(&follower_log, 4000)
+                );
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        assert!(
+            follower_data.join("users.checkpoint.json").is_file()
+                && follower_data
+                    .join("users.checkpoint.bootstrap.json")
+                    .is_file(),
+            "first P2P bootstrap must persist both local anti-rollback anchors"
+        );
+
+        let action = NetworkAction::CreateCentre {
+            centre_id: "dc-auto-sync-target".into(),
+        };
+        // The fixture's initial admission is deliberately timestamped at
+        // initial_time + 2; do not sign a follow-up mutation before that commit.
+        // Runtime peer telemetry may have advanced the live Founder control
+        // timestamp after this fixture was created. Read the actual product
+        // state and sign slightly ahead of its server clock (within the
+        // control plane's bounded future-skew allowance) so the test exercises
+        // replication rather than racing a background telemetry mutation.
+        let founder_before_mutation: serde_json::Value =
+            serde_json::from_str(&get(&founder_ui, "/api/network/control"))
+                .expect("Founder network-control state before mutation");
+        let server_time = founder_before_mutation["server_time_unix"]
+            .as_u64()
+            .expect("Founder server time");
+        let live_snapshot_bytes =
+            fs::read(&founder_snapshot_path).expect("read live Founder snapshot");
+        let live_control = network_control::load_verified_snapshot_bytes(
+            &live_snapshot_bytes,
+            &founder.public.public_key,
+        )
+        .expect("verify live Founder snapshot")
+        .control()
+        .clone();
+        assert_eq!(
+            founder_before_mutation["sequence"].as_u64(),
+            Some(live_control.sequence()),
+            "Founder API and durable signed snapshot must agree on sequence"
+        );
+        assert_eq!(
+            founder_before_mutation["updated_at_unix"].as_u64(),
+            Some(live_control.updated_at_unix()),
+            "Founder API and durable signed snapshot must agree on timestamp"
+        );
+        let update_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs()
+            .max(live_control.updated_at_unix().saturating_add(1))
+            .max(server_time.saturating_add(2));
+        let mutation_message = live_control
+            .signing_message(&action, update_at)
+            .expect("build live Founder mutation");
+        let response = post_bearer(
+            &founder_ui,
+            "/api/network/control",
+            &serde_json::json!({
+                "action": action,
+                "at_unix": update_at,
+                "signature": hex::encode(founder.sign(&mutation_message))
+            })
+            .to_string(),
+            &founder_token,
+        );
+        let applied: serde_json::Value =
+            serde_json::from_str(&response).expect("Founder mutation response JSON");
+        assert_eq!(
+            applied["status"].as_str(),
+            Some("applied"),
+            "Founder mutation failed: {applied}"
+        );
+        let expected_sequence = applied["sequence"]
+            .as_u64()
+            .expect("Founder mutation sequence");
+
+        let sync_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let current: serde_json::Value =
+                serde_json::from_str(&get(&follower_ui, "/api/network/control"))
+                    .expect("follower network-control JSON");
+            if current["sequence"].as_u64() == Some(expected_sequence)
+                && current["topology"]["centres"]
+                    .get("dc-auto-sync-target")
+                    .is_some()
+            {
+                break;
+            }
+            if Instant::now() >= sync_deadline {
+                panic!(
+                    "follower did not receive and apply the Founder snapshot: {current}\nFounder log:\n{}\nFollower log:\n{}",
+                    node_log_tail(&founder_log, 4000),
+                    node_log_tail(&follower_log, 4000)
+                );
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+
+        let checkpoint_path = follower_data.join("network-control.checkpoint.json");
+        let marker_path = checkpoint_path.with_extension("bootstrap.json");
+        let checkpoint: serde_json::Value =
+            serde_json::from_slice(&fs::read(&checkpoint_path).expect("read follower checkpoint"))
+                .expect("checkpoint envelope JSON");
+        let checkpoint_payload: serde_json::Value = serde_json::from_str(
+            checkpoint["payload"]
+                .as_str()
+                .expect("checkpoint payload string"),
+        )
+        .expect("checkpoint payload JSON");
+        let marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker_path).expect("read follower marker"))
+                .expect("marker envelope JSON");
+        let marker_payload: serde_json::Value =
+            serde_json::from_str(marker["payload"].as_str().expect("marker payload string"))
+                .expect("marker payload JSON");
+        assert_eq!(
+            checkpoint_payload["sequence"].as_u64(),
+            Some(expected_sequence)
+        );
+        assert_eq!(marker_payload["sequence"].as_u64(), Some(expected_sequence));
+
+        let ack_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < ack_deadline
+            && !node_log_tail(&founder_log, 4000)
+                .contains("received network snapshot acknowledgement")
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            node_log_tail(&founder_log, 4000).contains("received network snapshot acknowledgement"),
+            "Founder did not observe the follower's application acknowledgement:\n{}",
+            node_log_tail(&founder_log, 4000)
+        );
+
+        // A Founder-owned User Registry mutation must replicate over stream
+        // 205, become visible through the follower's live API, and be ACKed.
+        let replicated_user =
+            Identity::generate(Username::new("replicated-user".to_string()).unwrap());
+        let replicated_registration_message = UserRegistry::registration_message(
+            "replicated-user",
+            &replicated_user.public.public_key,
+        );
+        let replicated_registration_signature =
+            replicated_user.sign(&replicated_registration_message);
+        let registration_response = post(
+            &founder_ui,
+            "/api/users/register",
+            &serde_json::json!({
+                "username": "replicated-user",
+                "public_key": hex::encode(replicated_user.public.public_key),
+                "signature": hex::encode(replicated_registration_signature)
+            })
+            .to_string(),
+        );
+        let registration: serde_json::Value = serde_json::from_str(&registration_response)
+            .expect("Founder User Registry registration JSON");
+        assert_eq!(
+            registration["status"].as_str(),
+            Some("created"),
+            "Founder could not register the replication test AWEID: {registration}"
+        );
+        let expected_registry_sequence = registration["sequence"]
+            .as_u64()
+            .expect("Founder User Registry sequence");
+        let replicated_user_id = replicated_user.public.awe_id.to_hex();
+
+        let registry_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let follower_registry: serde_json::Value =
+                serde_json::from_str(&get(&follower_ui, "/api/users"))
+                    .expect("follower live User Registry JSON");
+            let has_replicated_user = follower_registry["users"].as_array().is_some_and(|users| {
+                users
+                    .iter()
+                    .any(|user| user["awe_id"].as_str() == Some(replicated_user_id.as_str()))
+            });
+            if follower_registry["sequence"].as_u64() == Some(expected_registry_sequence)
+                && has_replicated_user
+            {
+                break;
+            }
+            if Instant::now() >= registry_deadline {
+                panic!(
+                    "follower did not apply Founder User Registry sequence {expected_registry_sequence}: {follower_registry}\nFounder log:\n{}\nFollower log:\n{}",
+                    node_log_tail(&founder_log, 4000),
+                    node_log_tail(&follower_log, 4000)
+                );
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+
+        let follower_snapshot_path = follower_data.join("users.json");
+        let follower_snapshot_bytes =
+            fs::read(&follower_snapshot_path).expect("read persisted follower User Registry");
+        let persisted_registry = user_registry::load_verified_bytes(
+            &follower_snapshot_bytes,
+            &founder.public.public_key,
+        )
+        .expect("verify persisted follower User Registry");
+        assert_eq!(
+            persisted_registry.sequence(),
+            expected_registry_sequence,
+            "the follower must persist the accepted Founder-signed registry sequence"
+        );
+        assert!(
+            persisted_registry.get(&replicated_user_id).is_some(),
+            "the follower's durable registry snapshot must contain the replicated AWEID"
+        );
+
+        let follower_only_user =
+            Identity::generate(Username::new("follower-only-user".to_string()).unwrap());
+        let follower_only_message = UserRegistry::registration_message(
+            "follower-only-user",
+            &follower_only_user.public.public_key,
+        );
+        let follower_only_response = post_raw(
+            &follower_ui,
+            "/api/users/register",
+            &serde_json::json!({
+                "username": "follower-only-user",
+                "public_key": hex::encode(follower_only_user.public.public_key),
+                "signature": hex::encode(follower_only_user.sign(&follower_only_message))
+            })
+            .to_string(),
+        );
+        assert!(
+            follower_only_response.starts_with("HTTP/1.1 403 Forbidden"),
+            "follower must reject local Founder-owned User Registry mutations: {follower_only_response}"
+        );
+
+        let registry_ack_deadline = Instant::now() + Duration::from_secs(10);
+        let expected_ack_fragment =
+            format!("received User Registry acknowledgement from {} for sequence {expected_registry_sequence}", follower.public.awe_id.to_hex());
+        while Instant::now() < registry_ack_deadline
+            && !node_log_tail(&founder_log, 6000).contains(&expected_ack_fragment)
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            node_log_tail(&founder_log, 6000).contains(&expected_ack_fragment),
+            "Founder did not observe the follower's User Registry application ACK for sequence {expected_registry_sequence}:\n{}",
+            node_log_tail(&founder_log, 6000)
+        );
+
+        assert_eq!(control.founder_awe_id(), founder.public.awe_id.to_hex());
+    }));
+
+    let _ = founder_child.kill();
+    let _ = founder_child.wait();
+    let _ = follower_child.kill();
+    let _ = follower_child.wait();
+    let _ = fs::remove_dir_all(&root);
+    result.expect("Founder-to-follower encrypted network-control sync smoke test failed");
 }

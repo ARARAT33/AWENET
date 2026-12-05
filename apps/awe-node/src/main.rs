@@ -16,8 +16,12 @@ use awep2p_core::marketplace_sync::{
     self as marketplace_sync, RemoteCatalog, MARKETPLACE_SYNC_STREAM,
 };
 use awep2p_core::messenger::format_uid;
-use awep2p_core::network::{format_node_descriptor, Node};
+use awep2p_core::network::{format_node_descriptor, NetworkError, Node};
 use awep2p_core::network_control::{self, NetworkAction, NetworkControlError, NetworkControlPlane};
+use awep2p_core::network_control_sync::{
+    self as network_control_sync, NetworkControlSyncMessage, SnapshotAck, SnapshotAckStatus,
+    SnapshotAssembler, NETWORK_CONTROL_SYNC_STREAM, NETWORK_CONTROL_SYNC_VERSION,
+};
 use awep2p_core::onebank::{classify_tier, ResourceContribution};
 use awep2p_core::onecoin::{OnecoinLedger, OnecoinTransaction, ATOMS_PER_COIN};
 use awep2p_core::onecoin_consensus_runtime::{
@@ -29,19 +33,27 @@ use awep2p_core::reputation::NodeReputation;
 use awep2p_core::storage::{encode_shards, recover_shards, LocalNodeStore, StoragePolicy};
 use awep2p_core::store::{AppCapability, Store};
 use awep2p_core::supervisor::{PeerSupervisor, SupervisorConfig};
+use awep2p_core::user_auth::{user_login_message, UserLogin, UserLoginError};
 use awep2p_core::user_registry::{
     self, UserAccount, UserRegistry, UserRegistryError, UserRole, UserStatus,
+};
+use awep2p_core::user_registry_replica::UserRegistryReplica;
+use awep2p_core::user_registry_sync::{
+    self as user_registry_sync, UserRegistrySyncMessage, USER_REGISTRY_SYNC_STREAM,
 };
 use awep2p_core::verifier_net::{self as verifier_net_store, VerifierNet};
 use awep2p_core::verifier_transport::{
     self as verifier_transport, VerifierSide, VERIFIER_TRANSPORT_STREAM,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -83,8 +95,780 @@ type OnecoinLedgerState = Arc<Mutex<OnecoinLedger>>;
 type ContributionState = Arc<Mutex<ResourceContribution>>;
 type FounderGuardState = Arc<Mutex<FounderGuard>>;
 type UserRegistryState = Arc<Mutex<UserRegistry>>;
+type UserRegistryReplicaState = Arc<Mutex<Option<UserRegistryReplica>>>;
+type UserRegistryReadyState = Arc<AtomicBool>;
+type UserLoginState = Arc<Mutex<UserLogin>>;
 type NetworkControlState = Arc<Mutex<NetworkControlPlane>>;
+type NetworkControlSyncAcks = Arc<Mutex<network_control_sync::SnapshotAckTracker>>;
+type UserRegistrySyncAcks = Arc<Mutex<network_control_sync::SnapshotAckTracker>>;
 type HostState = Arc<Mutex<AweHost>>;
+
+fn peer_admission_enforcement_enabled() -> bool {
+    env::var("AWE_REQUIRE_ADMITTED_PEERS")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn network_checkpoint_bootstrap_enabled() -> bool {
+    env::var("AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn user_registry_checkpoint_bootstrap_enabled() -> bool {
+    env::var("AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn parse_network_founder_public_key(value: &str) -> Result<[u8; 32]> {
+    let bytes = hex::decode(value.trim())
+        .context("AWE_NETWORK_FOUNDER_PUBLIC_KEY must be a 64-character hexadecimal public key")?;
+    bytes.try_into().map_err(|_| {
+        anyhow::anyhow!("AWE_NETWORK_FOUNDER_PUBLIC_KEY must decode to exactly 32 bytes")
+    })
+}
+
+fn load_node_network_control(
+    path: &std::path::Path,
+    checkpoint_path: &std::path::Path,
+    local_identity: &Identity,
+) -> Result<(NetworkControlPlane, [u8; 32])> {
+    match env::var("AWE_NETWORK_FOUNDER_PUBLIC_KEY") {
+        Ok(value) => {
+            let trusted_key = parse_network_founder_public_key(&value)?;
+            if trusted_key == local_identity.public.public_key {
+                // An explicitly pinned copy of this Node's own key is still
+                // local-Founder mode, not follower mode. Verify/create the
+                // Founder store without enrolling a follower checkpoint.
+                let control = network_control::load_or_create(path, local_identity, now_unix())
+                    .map_err(anyhow::Error::msg)?;
+                return Ok((control, trusted_key));
+            }
+            let allow_checkpoint_bootstrap = network_checkpoint_bootstrap_enabled();
+            if allow_checkpoint_bootstrap {
+                eprintln!(
+                    "WARNING: AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP is enabled; unset it after this verified startup"
+                );
+            }
+            let control = network_control::load_verified_with_checkpoint(
+                path,
+                checkpoint_path,
+                &trusted_key,
+                local_identity,
+                allow_checkpoint_bootstrap,
+            )
+            .map_err(anyhow::Error::msg)?;
+            Ok((control, trusted_key))
+        }
+        Err(env::VarError::NotPresent) => {
+            let trusted_key = local_identity.public.public_key;
+            let control = network_control::load_or_create(path, local_identity, now_unix())
+                .map_err(anyhow::Error::msg)?;
+            Ok((control, trusted_key))
+        }
+        Err(env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("AWE_NETWORK_FOUNDER_PUBLIC_KEY must be valid UTF-8")
+        }
+    }
+}
+
+fn refresh_network_control_once(
+    path: &std::path::Path,
+    checkpoint_path: &std::path::Path,
+    trusted_founder_public_key: &[u8; 32],
+    local_node_identity: &Identity,
+    control: &NetworkControlState,
+) -> Result<bool> {
+    // Serialize file reads with the state transition. Otherwise a refresh can
+    // read an old file, wait for a newer network-delivered snapshot to commit,
+    // and then try to apply the stale candidate after the newer state.
+    let mut active = control
+        .lock()
+        .map_err(|_| anyhow::anyhow!("network control state lock is poisoned"))?;
+    let candidate = network_control::load_verified_snapshot(path, trusted_founder_public_key)
+        .map_err(anyhow::Error::msg)?;
+    active
+        .replace_with_verified_snapshot_and_checkpoint(
+            candidate,
+            checkpoint_path,
+            trusted_founder_public_key,
+            local_node_identity,
+        )
+        .map_err(anyhow::Error::msg)
+}
+
+struct NetworkControlSnapshotApplyContext<'a> {
+    path: &'a std::path::Path,
+    checkpoint_path: &'a std::path::Path,
+    trusted_founder_public_key: &'a [u8; 32],
+    local_node_identity: &'a Identity,
+    control: &'a NetworkControlState,
+}
+
+fn apply_network_control_snapshot_bytes(
+    context: NetworkControlSnapshotApplyContext<'_>,
+    expected_sequence: u64,
+    expected_digest: [u8; 32],
+    bytes: &[u8],
+) -> Result<bool> {
+    network_control_sync::verify_snapshot_metadata(
+        bytes,
+        expected_sequence,
+        expected_digest,
+        context.trusted_founder_public_key,
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    let mut active = context
+        .control
+        .lock()
+        .map_err(|_| anyhow::anyhow!("network control state lock is poisoned"))?;
+    active
+        .replace_with_verified_snapshot_and_checkpoint_from_bytes(
+            context.path,
+            bytes,
+            context.checkpoint_path,
+            context.trusted_founder_public_key,
+            context.local_node_identity,
+        )
+        .map_err(anyhow::Error::msg)
+}
+
+struct UserRegistrySnapshotApplyContext<'a> {
+    snapshot_path: &'a std::path::Path,
+    checkpoint_path: &'a std::path::Path,
+    trusted_founder_public_key: &'a [u8; 32],
+    local_node_identity: &'a Identity,
+    replica: &'a UserRegistryReplicaState,
+    registry: &'a UserRegistryState,
+    ready: &'a UserRegistryReadyState,
+}
+
+fn apply_user_registry_snapshot_bytes(
+    context: UserRegistrySnapshotApplyContext<'_>,
+    expected_sequence: u64,
+    expected_digest: [u8; 32],
+    bytes: &[u8],
+) -> Result<bool> {
+    let candidate = user_registry::load_verified_bytes(bytes, context.trusted_founder_public_key)
+        .map_err(anyhow::Error::msg)?;
+    if candidate.sequence() != expected_sequence
+        || *blake3::hash(bytes).as_bytes() != expected_digest
+    {
+        anyhow::bail!("Founder User Registry snapshot metadata does not match its signed envelope");
+    }
+
+    let mut active = context
+        .registry
+        .lock()
+        .map_err(|_| anyhow::anyhow!("user registry state lock is poisoned"))?;
+    let mut replica_guard = context
+        .replica
+        .lock()
+        .map_err(|_| anyhow::anyhow!("user registry replica lock is poisoned"))?;
+
+    if replica_guard.is_none() {
+        // The pinned Founder and admitted P2P sender were checked by the
+        // dispatcher before this first-snapshot bootstrap path is reached.
+        let replica = UserRegistryReplica::bootstrap_from_snapshot_bytes(
+            context.snapshot_path,
+            bytes,
+            context.checkpoint_path,
+            context.trusted_founder_public_key,
+            context.local_node_identity,
+        )
+        .map_err(anyhow::Error::msg)?;
+        eprintln!(
+            "AWENET follower completed first Founder User Registry bootstrap at sequence {}",
+            replica.sequence()
+        );
+        *active = replica.registry().clone();
+        *replica_guard = Some(replica);
+        context.ready.store(true, Ordering::Release);
+        return Ok(true);
+    }
+
+    let replica = replica_guard.as_mut().expect("replica presence checked");
+    if active.sequence() > replica.sequence() {
+        anyhow::bail!("live User Registry is ahead of its durable follower replica");
+    }
+
+    let previous_sequence = replica.sequence();
+    let applied = replica.apply_snapshot_bytes(
+        context.snapshot_path,
+        bytes,
+        context.checkpoint_path,
+        context.trusted_founder_public_key,
+        context.local_node_identity,
+    );
+    // Publish the already-committed registry even if the redundant checkpoint
+    // mirror needs a retry; the durable snapshot and high-water marker are valid.
+    *active = replica.registry().clone();
+    if replica.sequence() != previous_sequence
+        && (replica.sequence() != expected_sequence
+            || replica.snapshot_digest() != &expected_digest)
+    {
+        anyhow::bail!("durable User Registry replica does not match the transferred snapshot");
+    }
+    context.ready.store(true, Ordering::Release);
+    applied.map_err(anyhow::Error::msg)
+}
+
+fn spawn_network_control_refresh_loop(
+    path: PathBuf,
+    checkpoint_path: PathBuf,
+    trusted_founder_public_key: [u8; 32],
+    local_node_identity: Arc<Identity>,
+    control: NetworkControlState,
+) {
+    let _refresh_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // interval's first tick is immediate; the startup snapshot was already
+        // verified, so wait one full interval before reading it again.
+        interval.tick().await;
+        let mut last_error: Option<String> = None;
+
+        loop {
+            interval.tick().await;
+            let refresh_path = path.clone();
+            let refresh_checkpoint_path = checkpoint_path.clone();
+            let refresh_state = Arc::clone(&control);
+            let refresh_local_identity = Arc::clone(&local_node_identity);
+            let trusted_key = trusted_founder_public_key;
+            let result = tokio::task::spawn_blocking(move || {
+                refresh_network_control_once(
+                    &refresh_path,
+                    &refresh_checkpoint_path,
+                    &trusted_key,
+                    refresh_local_identity.as_ref(),
+                    &refresh_state,
+                )
+            })
+            .await;
+
+            match result {
+                Ok(Ok(true)) => {
+                    let sequence = control
+                        .lock()
+                        .map(|state| state.sequence())
+                        .unwrap_or_default();
+                    eprintln!(
+                        "AWENET applied newer Founder-signed network snapshot (sequence {sequence})"
+                    );
+                    last_error = None;
+                }
+                Ok(Ok(false)) => {
+                    last_error = None;
+                }
+                Ok(Err(error)) => {
+                    let message = error.to_string();
+                    if last_error.as_deref() != Some(message.as_str()) {
+                        eprintln!(
+                            "AWENET rejected network snapshot update; retaining last verified state: {message}"
+                        );
+                    }
+                    last_error = Some(message);
+                }
+                Err(error) => {
+                    let message = format!("snapshot refresh worker failed: {error}");
+                    if last_error.as_deref() != Some(message.as_str()) {
+                        eprintln!(
+                            "AWENET rejected network snapshot update; retaining last verified state: {message}"
+                        );
+                    }
+                    last_error = Some(message);
+                }
+            }
+        }
+    });
+}
+
+async fn send_network_control_sync_ack(
+    node: &Node,
+    peer_id: &[u8; 32],
+    sequence: u64,
+    snapshot_digest: [u8; 32],
+    status: SnapshotAckStatus,
+) {
+    let acknowledgement = NetworkControlSyncMessage::SnapshotAck(SnapshotAck {
+        version: NETWORK_CONTROL_SYNC_VERSION,
+        sequence,
+        snapshot_digest,
+        status,
+    });
+    match network_control_sync::encode(&acknowledgement) {
+        Ok(encoded) => {
+            if let Err(error) = node
+                .send_to_peer_confirmed(peer_id, NETWORK_CONTROL_SYNC_STREAM, encoded)
+                .await
+            {
+                eprintln!("AWENET confirmed snapshot acknowledgement to Founder failed: {error}");
+            }
+        }
+        Err(error) => {
+            eprintln!("AWENET snapshot acknowledgement encoding failed: {error}");
+        }
+    }
+}
+
+async fn send_user_registry_sync_ack(
+    node: &Node,
+    peer_id: &[u8; 32],
+    sequence: u64,
+    snapshot_digest: [u8; 32],
+    status: SnapshotAckStatus,
+) {
+    let acknowledgement = UserRegistrySyncMessage::SnapshotAck(SnapshotAck {
+        version: NETWORK_CONTROL_SYNC_VERSION,
+        sequence,
+        snapshot_digest,
+        status,
+    });
+    match user_registry_sync::encode(&acknowledgement) {
+        Ok(encoded) => {
+            if let Err(error) = node
+                .send_to_peer_confirmed(peer_id, USER_REGISTRY_SYNC_STREAM, encoded)
+                .await
+            {
+                eprintln!(
+                    "AWENET confirmed User Registry acknowledgement to Founder failed: {error}"
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!("AWENET User Registry acknowledgement encoding failed: {error}");
+        }
+    }
+}
+
+fn spawn_user_registry_sync_loop(
+    node: Node,
+    snapshot_path: PathBuf,
+    control: NetworkControlState,
+    policy: PolicyState,
+    acknowledgements: UserRegistrySyncAcks,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        let mut last_attempts = BTreeMap::<[u8; 32], (u64, [u8; 32], std::time::Instant)>::new();
+
+        loop {
+            interval.tick().await;
+            let runtime_policy = current_policy(&policy);
+            if !runtime_policy.allows_stream(USER_REGISTRY_SYNC_STREAM) {
+                continue;
+            }
+
+            let read_path = snapshot_path.clone();
+            let founder_public_key = node.identity.public.public_key;
+            let local_founder_id = node.identity.public.awe_id.to_hex();
+            let loaded = tokio::task::spawn_blocking(move || -> Result<_> {
+                let bytes =
+                    user_registry::read_snapshot_bytes(&read_path).map_err(anyhow::Error::msg)?;
+                let registry = user_registry::load_verified_bytes(&bytes, &founder_public_key)
+                    .map_err(anyhow::Error::msg)?;
+                if registry.founder_awe_id() != local_founder_id {
+                    anyhow::bail!(
+                        "User Registry sync refused a store not signed by the local Founder"
+                    );
+                }
+                Ok((bytes, registry.sequence()))
+            })
+            .await;
+            let (bytes, sequence) = match loaded {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => {
+                    eprintln!("AWENET Founder User Registry sync could not load its signed store: {error}");
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("AWENET Founder User Registry sync worker failed: {error}");
+                    continue;
+                }
+            };
+
+            let digest = *blake3::hash(&bytes).as_bytes();
+            let messages = match user_registry_sync::chunk_snapshot(&bytes, sequence, digest) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    eprintln!("AWENET Founder User Registry snapshot is not transferable: {error}");
+                    continue;
+                }
+            };
+            let current_control = match control.lock() {
+                Ok(state) => state.clone(),
+                Err(_) => {
+                    eprintln!("AWENET User Registry sync paused: network-control lock is poisoned");
+                    continue;
+                }
+            };
+            let peers = node.peers().await;
+            let now = std::time::Instant::now();
+            let peer_ids = peers
+                .iter()
+                .map(|peer| peer.awe_id)
+                .collect::<BTreeSet<_>>();
+            last_attempts.retain(|peer_id, _| peer_ids.contains(peer_id));
+            if let Ok(mut tracker) = acknowledgements.lock() {
+                tracker.retain_peers(&peer_ids);
+            } else {
+                eprintln!("AWENET User Registry sync paused: acknowledgement tracker is poisoned");
+                continue;
+            }
+
+            for peer in peers {
+                if !current_control.is_node_admitted(&hex::encode(peer.awe_id), &peer.public_key) {
+                    last_attempts.remove(&peer.awe_id);
+                    if let Ok(mut tracker) = acknowledgements.lock() {
+                        tracker.forget_peer(&peer.awe_id);
+                    }
+                    continue;
+                }
+
+                let acknowledged = acknowledgements
+                    .lock()
+                    .ok()
+                    .and_then(|tracker| tracker.status_for(&peer.awe_id, sequence, &digest));
+                match acknowledged {
+                    Some(SnapshotAckStatus::Applied | SnapshotAckStatus::AlreadyCurrent) => {
+                        last_attempts.remove(&peer.awe_id);
+                        continue;
+                    }
+                    Some(SnapshotAckStatus::Rejected) | None => {}
+                }
+
+                if last_attempts.get(&peer.awe_id).is_some_and(
+                    |(attempted_sequence, attempted_digest, attempted_at)| {
+                        *attempted_sequence == sequence
+                            && *attempted_digest == digest
+                            && now.saturating_duration_since(*attempted_at)
+                                < std::time::Duration::from_secs(30)
+                    },
+                ) {
+                    continue;
+                }
+
+                let registered = acknowledgements
+                    .lock()
+                    .map(|mut tracker| tracker.begin_transfer(peer.awe_id, sequence, digest))
+                    .is_ok();
+                if !registered {
+                    eprintln!("AWENET User Registry sync could not register pending transfer");
+                    continue;
+                }
+
+                let mut payloads = Vec::with_capacity(messages.len());
+                let mut sent_all = true;
+                for message in &messages {
+                    let payload = match user_registry_sync::encode(message) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            eprintln!("AWENET User Registry chunk encoding failed: {error}");
+                            sent_all = false;
+                            break;
+                        }
+                    };
+                    if !runtime_policy.allows_message(payload.len()) {
+                        eprintln!(
+                            "AWENET User Registry sync paused: chunk size {} exceeds local policy limit {}",
+                            payload.len(),
+                            runtime_policy.max_message_bytes
+                        );
+                        sent_all = false;
+                        break;
+                    }
+                    payloads.push(payload);
+                }
+
+                if sent_all {
+                    let batch_policy = Arc::clone(&policy);
+                    match node
+                        .send_to_peer_confirmed_batch_with_guard(
+                            &peer.awe_id,
+                            USER_REGISTRY_SYNC_STREAM,
+                            payloads,
+                            move |payload_len| {
+                                let latest_policy = current_policy(&batch_policy);
+                                if latest_policy.allows_stream(USER_REGISTRY_SYNC_STREAM)
+                                    && latest_policy.allows_message(payload_len)
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(NetworkError::PolicyDenied)
+                                }
+                            },
+                        )
+                        .await
+                    {
+                        Ok(receipts) => {
+                            eprintln!(
+                                "AWENET delivered {} Founder User Registry chunks to {} with network-level acknowledgements",
+                                receipts.len(),
+                                hex::encode(peer.awe_id)
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "AWENET Founder User Registry batch delivery to {} failed: {error}",
+                                hex::encode(peer.awe_id)
+                            );
+                            sent_all = false;
+                        }
+                    }
+                }
+
+                last_attempts.insert(peer.awe_id, (sequence, digest, std::time::Instant::now()));
+                if sent_all {
+                    eprintln!(
+                        "AWENET sent Founder User Registry sequence {sequence} to admitted Node {}",
+                        hex::encode(peer.awe_id)
+                    );
+                } else if let Ok(mut tracker) = acknowledgements.lock() {
+                    tracker.cancel_transfer(peer.awe_id, sequence, digest);
+                }
+            }
+        }
+    });
+}
+
+fn spawn_network_control_sync_loop(
+    node: Node,
+    snapshot_path: PathBuf,
+    control: NetworkControlState,
+    policy: PolicyState,
+    acknowledgements: NetworkControlSyncAcks,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        let mut last_attempts = BTreeMap::<[u8; 32], (u64, [u8; 32], std::time::Instant)>::new();
+
+        loop {
+            interval.tick().await;
+            let runtime_policy = current_policy(&policy);
+            if !runtime_policy.allows_stream(NETWORK_CONTROL_SYNC_STREAM) {
+                continue;
+            }
+
+            let read_path = snapshot_path.clone();
+            let founder_public_key = node.identity.public.public_key;
+            let loaded = tokio::task::spawn_blocking(move || -> Result<_> {
+                let bytes = fs::read(read_path)?;
+                let snapshot =
+                    network_control::load_verified_snapshot_bytes(&bytes, &founder_public_key)
+                        .map_err(anyhow::Error::msg)?;
+                Ok((bytes, snapshot))
+            })
+            .await;
+            let (bytes, snapshot) = match loaded {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "AWENET Founder snapshot sync could not load its signed store: {error}"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("AWENET Founder snapshot sync worker failed: {error}");
+                    continue;
+                }
+            };
+
+            let local_founder_id = node.identity.public.awe_id.to_hex();
+            if snapshot.control().founder_awe_id() != local_founder_id.as_str() {
+                eprintln!("AWENET snapshot sync refused a store not signed by the local Founder");
+                continue;
+            }
+            let sequence = snapshot.sequence();
+            let digest = snapshot.digest();
+            let messages = match network_control_sync::chunk_snapshot(&bytes, sequence, digest) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    eprintln!("AWENET Founder snapshot is not transferable: {error}");
+                    continue;
+                }
+            };
+            let current_control = match control.lock() {
+                Ok(state) => state.clone(),
+                Err(_) => {
+                    eprintln!(
+                        "AWENET Founder snapshot sync paused: network-control lock is poisoned"
+                    );
+                    continue;
+                }
+            };
+            let peers = node.peers().await;
+            let now = std::time::Instant::now();
+            let peer_ids = peers
+                .iter()
+                .map(|peer| peer.awe_id)
+                .collect::<BTreeSet<_>>();
+            last_attempts.retain(|peer_id, _| peer_ids.contains(peer_id));
+            if let Ok(mut tracker) = acknowledgements.lock() {
+                tracker.retain_peers(&peer_ids);
+            } else {
+                eprintln!(
+                    "AWENET Founder snapshot sync paused: acknowledgement tracker is poisoned"
+                );
+                continue;
+            }
+
+            for peer in peers {
+                if !current_control.is_node_admitted(&hex::encode(peer.awe_id), &peer.public_key) {
+                    last_attempts.remove(&peer.awe_id);
+                    if let Ok(mut tracker) = acknowledgements.lock() {
+                        tracker.forget_peer(&peer.awe_id);
+                    }
+                    continue;
+                }
+
+                let acknowledged = acknowledgements
+                    .lock()
+                    .ok()
+                    .and_then(|tracker| tracker.status_for(&peer.awe_id, sequence, &digest));
+                match acknowledged {
+                    Some(SnapshotAckStatus::Applied | SnapshotAckStatus::AlreadyCurrent) => {
+                        last_attempts.remove(&peer.awe_id);
+                        continue;
+                    }
+                    Some(SnapshotAckStatus::Rejected) => {
+                        // Retry after the same bounded backoff as a missing ACK.
+                    }
+                    None => {}
+                }
+
+                if last_attempts.get(&peer.awe_id).is_some_and(
+                    |(attempted_sequence, attempted_digest, attempted_at)| {
+                        *attempted_sequence == sequence
+                            && *attempted_digest == digest
+                            && now.saturating_duration_since(*attempted_at)
+                                < std::time::Duration::from_secs(30)
+                    },
+                ) {
+                    continue;
+                }
+
+                let registered = acknowledgements
+                    .lock()
+                    .map(|mut tracker| tracker.begin_transfer(peer.awe_id, sequence, digest))
+                    .is_ok();
+                if !registered {
+                    eprintln!(
+                        "AWENET Founder snapshot sync paused: could not register pending transfer"
+                    );
+                    continue;
+                }
+                let mut payloads = Vec::with_capacity(messages.len());
+                let mut sent_all = true;
+                for message in &messages {
+                    let payload = match network_control_sync::encode(message) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            eprintln!("AWENET snapshot chunk encoding failed: {error}");
+                            sent_all = false;
+                            break;
+                        }
+                    };
+                    if !runtime_policy.allows_message(payload.len()) {
+                        eprintln!(
+                            "AWENET snapshot sync paused: chunk size {} exceeds local policy limit {}",
+                            payload.len(),
+                            runtime_policy.max_message_bytes
+                        );
+                        sent_all = false;
+                        break;
+                    }
+                    payloads.push(payload);
+                }
+
+                if sent_all {
+                    let batch_policy = Arc::clone(&policy);
+                    match node
+                        .send_to_peer_confirmed_batch_with_guard(
+                            &peer.awe_id,
+                            NETWORK_CONTROL_SYNC_STREAM,
+                            payloads,
+                            move |payload_len| {
+                                let latest_policy = current_policy(&batch_policy);
+                                if latest_policy.allows_stream(NETWORK_CONTROL_SYNC_STREAM)
+                                    && latest_policy.allows_message(payload_len)
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(NetworkError::PolicyDenied)
+                                }
+                            },
+                        )
+                        .await
+                    {
+                        Ok(acknowledgements) => {
+                            eprintln!(
+                                "AWENET delivered {} Founder snapshot chunks to {} with network-level acknowledgements",
+                                acknowledgements.len(),
+                                hex::encode(peer.awe_id)
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "AWENET Founder snapshot batch delivery to {} failed: {error}",
+                                hex::encode(peer.awe_id)
+                            );
+                            sent_all = false;
+                        }
+                    }
+                }
+
+                // Start retry backoff after the complete delivery attempt, not
+                // before it: a maximum-size paced snapshot can take over a minute.
+                last_attempts.insert(peer.awe_id, (sequence, digest, std::time::Instant::now()));
+
+                if sent_all {
+                    eprintln!(
+                        "AWENET sent Founder network snapshot sequence {sequence} to admitted Node {}",
+                        hex::encode(peer.awe_id)
+                    );
+                } else if let Ok(mut tracker) = acknowledgements.lock() {
+                    tracker.cancel_transfer(peer.awe_id, sequence, digest);
+                }
+            }
+        }
+    });
+}
+
+fn install_network_peer_admission(node: &Node, control: NetworkControlState) -> Result<()> {
+    node.set_peer_authorizer(move |remote_id, remote_public_key| {
+        let remote_awe_id = hex::encode(remote_id);
+        control
+            .lock()
+            .map(|state| {
+                state.is_trusted_founder(remote_id, remote_public_key)
+                    || state.is_node_admitted(&remote_awe_id, remote_public_key)
+            })
+            .unwrap_or(false)
+    })
+    .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
 
 #[derive(Clone)]
 struct UiState {
@@ -104,7 +888,9 @@ struct UiState {
     contribution_path: PathBuf,
     founder_guard: FounderGuardState,
     user_registry: UserRegistryState,
+    user_registry_ready: UserRegistryReadyState,
     user_registry_path: PathBuf,
+    user_login: UserLoginState,
     network_control: NetworkControlState,
     network_control_path: PathBuf,
     economy: economy_api::EconomyState,
@@ -151,7 +937,7 @@ fn default_vault() -> PathBuf {
 }
 
 fn usage() -> ! {
-    eprintln!("AWEp2P\n\nUsage:\n  awe-node                 Start the complete local product\n  awe-node app             Start UI + local node\n  awe-node secret <username> [out-file]\n  awe-node init <username> [vault-file]\n  awe-node run <vault-file> <password> <listen-addr> [bootstrap-addr ...]\n  awe-node id <vault-file> <password> <username>\n  awe-node status [vault-file]\n  awe-node diagnostics\n  awe-node mesh <listen-port>\n  awe-node health\n  awe-node probe <address>");
+    eprintln!("AWEp2P\n\nUsage:\n  awe-node                 Start the complete local product\n  awe-node app             Start UI + local node\n  awe-node secret <username> [out-file]\n  awe-node init <username> [vault-file]\n  awe-node run <vault-file> <password> <listen-addr> [bootstrap-addr ...]\n  awe-node id <vault-file> <password> <username>\n  awe-node status [vault-file]\n  awe-node diagnostics\n  awe-node mesh <listen-port>\n  awe-node health\n  awe-node probe <address>\n  awe-node admission-proof <secret-file> <founder-awe-id> <centre-id> <next-sequence> <at-unix>");
     std::process::exit(2)
 }
 
@@ -209,6 +995,46 @@ fn load_identity(path: &PathBuf, password: &str, username: &str) -> Result<Ident
         password,
     )
     .map_err(anyhow::Error::msg)
+}
+
+fn build_node_admission_proof(
+    secret_path: &PathBuf,
+    founder_awe_id: &str,
+    centre_id: &str,
+    next_sequence: u64,
+    at_unix: u64,
+) -> Result<serde_json::Value> {
+    if next_sequence == 0 {
+        anyhow::bail!("next_sequence must be greater than zero");
+    }
+    let secret_bytes = fs::read(secret_path)
+        .with_context(|| format!("failed to read node secret: {}", secret_path.display()))?;
+    let identity = AweSecret::from_bytes(&secret_bytes)
+        .map_err(anyhow::Error::msg)?
+        .authenticate()
+        .map_err(anyhow::Error::msg)?;
+    let message = network_control::node_admission_message(
+        founder_awe_id,
+        centre_id,
+        &identity.public.public_key,
+        next_sequence,
+        at_unix,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let action = NetworkAction::AdmitNode {
+        centre_id: centre_id.to_owned(),
+        public_key: identity.public.public_key,
+        proof_signature: identity.sign(&message),
+    };
+    Ok(serde_json::json!({
+        "node_awe_id": identity.public.awe_id.to_hex(),
+        "public_key": hex::encode(identity.public.public_key),
+        "founder_awe_id": founder_awe_id,
+        "centre_id": centre_id,
+        "next_sequence": next_sequence,
+        "at_unix": at_unix,
+        "action": action
+    }))
 }
 
 fn http_response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
@@ -537,6 +1363,95 @@ fn parse_hex_array<const N: usize>(value: &str, field: &str) -> Result<[u8; N], 
         .map_err(|_| format!("{field} must contain exactly {N} bytes"))
 }
 
+fn parse_bearer_token(request: &str) -> Result<[u8; 32], String> {
+    let value = request
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then_some(value.trim())
+        })
+        .ok_or_else(|| "authorization bearer token is required".to_string())?;
+    let mut parts = value.split_whitespace();
+    let scheme = parts.next().unwrap_or("");
+    let token = parts.next().unwrap_or("");
+    if !scheme.eq_ignore_ascii_case("bearer") || parts.next().is_some() {
+        return Err("authorization must use one Bearer token".into());
+    }
+    parse_hex_array::<32>(token, "bearer token")
+}
+
+fn user_login_error_status(error: &UserLoginError) -> &'static str {
+    match error {
+        UserLoginError::UnknownOrInactive => "404 Not Found",
+        UserLoginError::InvalidChallenge
+        | UserLoginError::InvalidSignature
+        | UserLoginError::InvalidToken => "401 Unauthorized",
+        UserLoginError::ChallengeCapacity | UserLoginError::SessionCapacity => {
+            "429 Too Many Requests"
+        }
+        UserLoginError::TimestampOverflow => "400 Bad Request",
+        UserLoginError::RandomnessUnavailable => "503 Service Unavailable",
+    }
+}
+
+fn validate_user_bearer_session(
+    registry: &UserRegistry,
+    login: &mut UserLogin,
+    token: &[u8; 32],
+) -> Result<UserAccount, UserLoginError> {
+    login.validate_session(registry, token, now_unix())
+}
+
+/// Runs one site-management operation under an active AWEID session.
+/// The lock order is User Registry -> User Login -> Site Host, matching the
+/// privileged control-plane routes and preventing suspension/logout from
+/// racing a site ownership mutation.
+fn site_api_with_session<F>(
+    request: &str,
+    user_registry: &UserRegistryState,
+    user_login: &UserLoginState,
+    operation: F,
+) -> (&'static str, &'static str, String)
+where
+    F: FnOnce(&UserAccount) -> (&'static str, &'static str, String),
+{
+    let token = match parse_bearer_token(request) {
+        Ok(token) => token,
+        Err(error) => {
+            return (
+                "401 Unauthorized",
+                "application/json; charset=utf-8",
+                serde_json::json!({"status":"error","error":error}).to_string(),
+            )
+        }
+    };
+
+    match user_registry.lock() {
+        Ok(registry) => match user_login.lock() {
+            Ok(mut login) => match validate_user_bearer_session(&registry, &mut login, &token) {
+                Ok(account) => operation(&account),
+                Err(_) => (
+                    "401 Unauthorized",
+                    "application/json; charset=utf-8",
+                    r#"{"status":"error","error":"invalid_or_expired_session"}"#.into(),
+                ),
+            },
+            Err(_) => (
+                "500 Internal Server Error",
+                "application/json; charset=utf-8",
+                r#"{"status":"error","error":"user_login_lock_failed"}"#.into(),
+            ),
+        },
+        Err(_) => (
+            "500 Internal Server Error",
+            "application/json; charset=utf-8",
+            r#"{"status":"error","error":"user_registry_lock_failed"}"#.into(),
+        ),
+    }
+}
+
 fn user_account_json(account: &UserAccount) -> serde_json::Value {
     serde_json::json!({
         "awe_id": account.awe_id,
@@ -548,6 +1463,44 @@ fn user_account_json(account: &UserAccount) -> serde_json::Value {
         "updated_at_unix": account.updated_at_unix,
         "sequence": account.sequence
     })
+}
+
+fn parse_admin_user_page(request: &str) -> Result<(Option<String>, usize), &'static str> {
+    let target = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let query = target.split_once('?').map(|(_, query)| query).unwrap_or("");
+    let mut after = None;
+    let mut limit = 50usize;
+    let mut limit_seen = false;
+
+    for pair in query.split('&').filter(|part| !part.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "after" => {
+                if after.is_some() {
+                    return Err("duplicate_after_cursor");
+                }
+                let id = AweId::from_hex(value).map_err(|_| "invalid_after_cursor")?;
+                after = Some(id.to_hex());
+            }
+            "limit" => {
+                if limit_seen {
+                    return Err("duplicate_limit");
+                }
+                limit_seen = true;
+                limit = value.parse::<usize>().map_err(|_| "invalid_limit")?;
+                if !(1..=100).contains(&limit) {
+                    return Err("limit_out_of_range");
+                }
+            }
+            _ => return Err("unsupported_query_parameter"),
+        }
+    }
+
+    Ok((after, limit))
 }
 
 fn user_registry_error_status(error: &UserRegistryError) -> &'static str {
@@ -568,6 +1521,7 @@ fn network_control_error_status(error: &NetworkControlError) -> &'static str {
     match error {
         NetworkControlError::NotFounder
         | NetworkControlError::InvalidSignature
+        | NetworkControlError::InvalidNodeProof
         | NetworkControlError::WrongFounder
         | NetworkControlError::RegistryMismatch
         | NetworkControlError::InsufficientPrivileges
@@ -575,6 +1529,11 @@ fn network_control_error_status(error: &NetworkControlError) -> &'static str {
         NetworkControlError::UnknownActor => "404 Not Found",
         NetworkControlError::SequenceExhausted
         | NetworkControlError::TimestampWentBackwards
+        | NetworkControlError::StaleSnapshot
+        | NetworkControlError::SnapshotEquivocation
+        | NetworkControlError::CheckpointMissing
+        | NetworkControlError::CheckpointBootstrapConsumed
+        | NetworkControlError::InvalidCheckpoint
         | NetworkControlError::Topology(_) => "409 Conflict",
         NetworkControlError::ActionTooLarge | NetworkControlError::StoreTooLarge => {
             "413 Payload Too Large"
@@ -589,7 +1548,27 @@ fn network_control_error_status(error: &NetworkControlError) -> &'static str {
     }
 }
 
-fn site_api_list(host: &HostState, identity: &Identity) -> (&'static str, &'static str, String) {
+fn site_manifest_owned_by(
+    manifest: &awep2p_core::host::SiteManifest,
+    account: &UserAccount,
+    node_identity: &Identity,
+) -> bool {
+    if manifest.owner_awe_id.is_empty() {
+        // Backward compatibility: old manifests had only the node publisher
+        // key. They remain manageable by the matching local founder AWEID.
+        account.awe_id == node_identity.public.awe_id.to_hex()
+            && manifest.owner_key.as_slice() == node_identity.public.public_key.as_slice()
+    } else {
+        manifest.owner_awe_id == account.awe_id
+            && manifest.owner_public_key == Some(account.public_key)
+    }
+}
+
+fn site_api_list(
+    host: &HostState,
+    identity: &Identity,
+    account: &UserAccount,
+) -> (&'static str, &'static str, String) {
     let guard = match host.lock() {
         Ok(g) => g,
         Err(_) => {
@@ -600,18 +1579,60 @@ fn site_api_list(host: &HostState, identity: &Identity) -> (&'static str, &'stat
             )
         }
     };
-    match guard.list_manifests(){Ok(manifests)=>{
-  let sites=manifests.into_iter().filter(|m|m.owner_key.as_slice()==identity.public.public_key.as_slice()).map(|m|{
-   let bytes=m.files.iter().fold(0u64,|n,f|n.saturating_add(f.size));let id=hex::encode(m.root_hash);let open=m.open();
-   serde_json::json!({"site_id":id,"name":m.domain,"version":m.version,"files":m.files.len(),"bytes":bytes,"open":open,"url":format!("awe://site-{id}")})
-  }).collect::<Vec<_>>();let count=sites.len();
-  ("200 OK","application/json; charset=utf-8",serde_json::json!({"status":"ok","sites":sites,"count":count,"cleanup_pending":guard.cleanup_pending()}).to_string())
- },Err(e)=>("500 Internal Server Error","application/json; charset=utf-8",serde_json::json!({"status":"error","error":format!("cannot list site manifests: {e}"),"cleanup_pending":guard.cleanup_pending()}).to_string())}
+    match guard.list_manifests() {
+        Ok(manifests) => {
+            let sites = manifests
+                .into_iter()
+                .filter(|manifest| site_manifest_owned_by(manifest, account, identity))
+                .map(|manifest| {
+                    let bytes = manifest
+                        .files
+                        .iter()
+                        .fold(0u64, |total, file| total.saturating_add(file.size));
+                    let id = hex::encode(manifest.root_hash);
+                    let open = manifest.open();
+                    serde_json::json!({
+                        "site_id": id,
+                        "name": manifest.domain,
+                        "version": manifest.version,
+                        "files": manifest.files.len(),
+                        "bytes": bytes,
+                        "open": open,
+                        "owner_awe_id": account.awe_id,
+                        "url": format!("awe://site-{id}")
+                    })
+                })
+                .collect::<Vec<_>>();
+            let count = sites.len();
+            (
+                "200 OK",
+                "application/json; charset=utf-8",
+                serde_json::json!({
+                    "status":"ok",
+                    "sites":sites,
+                    "count":count,
+                    "cleanup_pending":guard.cleanup_pending()
+                })
+                .to_string(),
+            )
+        }
+        Err(error) => (
+            "500 Internal Server Error",
+            "application/json; charset=utf-8",
+            serde_json::json!({
+                "status":"error",
+                "error":format!("cannot list site manifests: {error}"),
+                "cleanup_pending":guard.cleanup_pending()
+            })
+            .to_string(),
+        ),
+    }
 }
 fn site_api_get(
     domain: &str,
     host: &HostState,
     identity: &Identity,
+    account: &UserAccount,
 ) -> (&'static str, &'static str, String) {
     let domain = domain.trim().to_ascii_lowercase();
     if !awep2p_core::registry::valid_name(&domain) {
@@ -632,30 +1653,45 @@ fn site_api_get(
         }
     };
     match guard.load_manifest(&domain) {
-        Ok(m) if m.owner_key.as_slice() == identity.public.public_key.as_slice() => {
-            let id = hex::encode(m.root_hash);
-            let name = m.domain.clone();
-            let version = m.version;
-            let files = m.files.clone();
-            let open = m.open();
-            ("200 OK","application/json; charset=utf-8",serde_json::json!({"status":"ok","site_id":id,"name":name,"version":version,"files":files,"open":open}).to_string())
+        Ok(manifest) if site_manifest_owned_by(&manifest, account, identity) => {
+            let id = hex::encode(manifest.root_hash);
+            let name = manifest.domain.clone();
+            let version = manifest.version;
+            let files = manifest.files.clone();
+            let open = manifest.open();
+            (
+                "200 OK",
+                "application/json; charset=utf-8",
+                serde_json::json!({
+                    "status":"ok",
+                    "site_id":id,
+                    "name":name,
+                    "version":version,
+                    "files":files,
+                    "open":open,
+                    "owner_awe_id":account.awe_id
+                })
+                .to_string(),
+            )
         }
         Ok(_) => (
             "403 Forbidden",
             "application/json; charset=utf-8",
-            serde_json::json!({"status":"error","error":"site is not owned by this node identity"})
-                .to_string(),
+            r#"{"status":"error","error":"site_owner_mismatch"}"#.into(),
         ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
             "404 Not Found",
             "application/json; charset=utf-8",
-            serde_json::json!({"status":"error","error":"site_not_found"}).to_string(),
+            r#"{"status":"error","error":"site_not_found"}"#.into(),
         ),
-        Err(e) => (
+        Err(error) => (
             "500 Internal Server Error",
             "application/json; charset=utf-8",
-            serde_json::json!({"status":"error","error":format!("cannot load site manifest: {e}")})
-                .to_string(),
+            serde_json::json!({
+                "status":"error",
+                "error":format!("cannot load site manifest: {error}")
+            })
+            .to_string(),
         ),
     }
 }
@@ -663,6 +1699,7 @@ fn site_api_publish(
     body: &str,
     host: &HostState,
     identity: &Identity,
+    account: &UserAccount,
 ) -> (&'static str, &'static str, String) {
     let payload = match serde_json::from_str::<serde_json::Value>(body) {
         Ok(v) => v,
@@ -816,12 +1853,11 @@ fn site_api_publish(
     };
     match g.load_manifest(&domain) {
         Ok(old) => {
-            if old.owner_key.as_slice() != identity.public.public_key.as_slice() {
+            if !site_manifest_owned_by(&old, account, identity) {
                 return (
                     "403 Forbidden",
                     "application/json; charset=utf-8",
-                    serde_json::json!({"status":"error","error":"site belongs to another owner"})
-                        .to_string(),
+                    r#"{"status":"error","error":"site_owner_mismatch"}"#.into(),
                 );
             }
             if version <= old.version {
@@ -865,7 +1901,14 @@ fn site_api_publish(
             }
         }
     }
-    let manifest = match g.publish_manifest(&domain, version, identity, hosted) {
+    let manifest = match g.publish_manifest_for_user(
+        &domain,
+        version,
+        identity,
+        &account.awe_id,
+        &account.public_key,
+        hosted,
+    ) {
         Ok(v) => v,
         Err(e) => {
             let _ = g.collect_garbage();
@@ -897,6 +1940,7 @@ fn site_api_publish(
             "name": manifest.domain,
             "version": manifest.version,
             "site_id": id,
+            "owner_awe_id": account.awe_id,
             "files": manifest.files.len(),
             "url": format!("awe://site-{id}"),
             "garbage_collected_objects": garbage_collected_objects,
@@ -909,6 +1953,7 @@ fn site_api_unpublish(
     domain: &str,
     host: &HostState,
     identity: &Identity,
+    account: &UserAccount,
 ) -> (&'static str, &'static str, String) {
     let domain = domain.trim().to_ascii_lowercase();
     if !awep2p_core::registry::valid_name(&domain) {
@@ -944,12 +1989,11 @@ fn site_api_unpublish(
                 .to_string(),
         ),
     };
-    if manifest.owner_key.as_slice() != identity.public.public_key.as_slice() {
+    if !site_manifest_owned_by(&manifest, account, identity) {
         return (
             "403 Forbidden",
             "application/json; charset=utf-8",
-            serde_json::json!({"status":"error","error":"site belongs to another owner"})
-                .to_string(),
+            r#"{"status":"error","error":"site_owner_mismatch"}"#.into(),
         );
     }
     if let Err(error) = g.remove_manifest(&domain) {
@@ -975,6 +2019,7 @@ fn site_api_unpublish(
             "status": "unpublished",
             "name": domain,
             "site_id": hex::encode(manifest.root_hash),
+            "owner_awe_id": account.awe_id,
             "garbage_collected_objects": garbage_collected_objects,
             "cleanup_pending": cleanup_pending
         })
@@ -1035,6 +2080,16 @@ fn site_file_response(host: &HostState, id: &str, requested: &str) -> Vec<u8> {
     }
 }
 
+fn user_registry_required_route(method: &str, path: &str) -> bool {
+    path.starts_with("/api/auth/")
+        || path == "/api/users"
+        || path.starts_with("/api/users/")
+        || path.starts_with("/api/admin/")
+        || path == "/api/sites"
+        || path.starts_with("/api/sites/")
+        || (path == "/api/network/control" && method == "POST")
+}
+
 async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<()> {
     let UiState {
         node,
@@ -1054,7 +2109,9 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
         contribution_path,
         founder_guard,
         user_registry,
+        user_registry_ready,
         user_registry_path,
+        user_login,
         network_control,
         network_control_path,
         economy,
@@ -1064,6 +2121,11 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
         marketplace_catalog,
         ui_address,
     } = state;
+    let local_node_awe_id = node.identity.public.awe_id.to_hex();
+    let local_founder = network_control
+        .lock()
+        .map(|control| control.founder_awe_id() == local_node_awe_id.as_str())
+        .unwrap_or(false);
     let request = read_http_request(&mut stream).await?;
     if !local_request_allowed(&request) {
         stream
@@ -1081,6 +2143,14 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
     let method = parts.next().unwrap_or("GET");
     let target = parts.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/");
+    if !user_registry_ready.load(Ordering::Acquire) && user_registry_required_route(method, path) {
+        return write_json_error(
+            &mut stream,
+            "503 Service Unavailable",
+            "user_registry_bootstrap_pending",
+        )
+        .await;
+    }
     let request_host = request
         .lines()
         .skip(1)
@@ -1348,6 +2418,14 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
             }
         },
         "/api/network/control" if method == "POST" => {
+            if !local_founder {
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "network_control_is_founder_authoritative",
+                )
+                .await;
+            }
             let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
             if body.len() > network_control::MAX_NETWORK_ACTION_BYTES.saturating_add(4096) {
                 return write_json_error(&mut stream, "413 Payload Too Large", "network_action_request_too_large").await;
@@ -1382,79 +2460,281 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
                 Ok(value) => value,
                 Err(error) => return write_json_error(&mut stream, "400 Bad Request", &error).await,
             };
-            // Lock order is User Registry -> Network Control. Keep the
-            // registry locked until the topology commit so suspension/revocation
-            // cannot race a previously authorized request. Do not await while a
-            // std::sync::MutexGuard is alive: the request future must remain Send.
-            let registry_guard = if actor_awe_id.is_some() {
-                user_registry.lock().ok()
-            } else {
-                None
+            let token = match parse_bearer_token(&request) {
+                Ok(value) => value,
+                Err(error) => return write_json_error(&mut stream, "401 Unauthorized", &error).await,
             };
-            let registry_lock_failed = actor_awe_id.is_some() && registry_guard.is_none();
-            let response = if registry_lock_failed {
-                (
-                    "500 Internal Server Error",
-                    "application/json; charset=utf-8",
-                    r#"{"status":"error","error":"user_registry_lock_failed"}"#.into(),
-                )
-            } else {
-                match network_control.lock() {
-                    Ok(mut current) => {
-                        let result = if let Some(actor) = actor_awe_id.as_deref() {
-                            match registry_guard.as_ref() {
-                                Some(registry) => current.apply_and_save_authorized(
-                                    &network_control_path,
-                                    &node.identity,
-                                    registry,
-                                    actor,
-                                    &action,
-                                    at_unix,
-                                    now_unix(),
-                                    &signature,
-                                ),
-                                None => Err(NetworkControlError::InvalidState),
-                            }
-                        } else {
-                            current.apply_and_save(
-                                &network_control_path,
-                                &node.identity,
-                                &action,
-                                at_unix,
-                                now_unix(),
-                                &signature,
-                            )
-                        };
-                        match result {
-                            Ok(sequence) => (
-                                "200 OK",
-                                "application/json; charset=utf-8",
-                                serde_json::json!({
-                                    "status": "applied",
-                                    "actor_awe_id": current.last_actor_awe_id(),
-                                    "sequence": sequence,
-                                    "updated_at_unix": current.updated_at_unix()
-                                }).to_string(),
-                            ),
-                            Err(error) => {
-                                let status = network_control_error_status(&error);
-                                (status, "application/json; charset=utf-8", serde_json::json!({
-                                    "status": "error",
-                                    "error": error.to_string(),
-                                    "sequence": current.sequence()
-                                }).to_string())
+
+            // Lock order is User Registry -> User Login -> Network Control.
+            // Keep both authorization guards through the durable topology
+            // commit so logout, suspension, and role changes cannot race it.
+            let response = match user_registry.lock() {
+                Ok(registry_guard) => match user_login.lock() {
+                    Ok(mut login) => match validate_user_bearer_session(&registry_guard, &mut login, &token) {
+                        Err(_) => (
+                            "401 Unauthorized",
+                            "application/json; charset=utf-8",
+                            r#"{"status":"error","error":"invalid_or_expired_session"}"#.into(),
+                        ),
+                        Ok(account) => {
+                            let permitted = match actor_awe_id.as_deref() {
+                                Some(actor) => {
+                                    account.awe_id == actor
+                                        && matches!(account.role, UserRole::Founder | UserRole::Admin)
+                                }
+                                None => {
+                                    account.role == UserRole::Founder
+                                        && account.awe_id == registry_guard.founder_awe_id()
+                                }
+                            };
+                            if !permitted {
+                                (
+                                    "403 Forbidden",
+                                    "application/json; charset=utf-8",
+                                    r#"{"status":"error","error":"session_actor_not_authorized"}"#.into(),
+                                )
+                            } else {
+                                match network_control.lock() {
+                                    Ok(mut current) => {
+                                        let result = if let Some(actor) = actor_awe_id.as_deref() {
+                                            current.apply_and_save_authorized(
+                                                &network_control_path,
+                                                &node.identity,
+                                                &registry_guard,
+                                                actor,
+                                                &action,
+                                                at_unix,
+                                                now_unix(),
+                                                &signature,
+                                            )
+                                        } else {
+                                            current.apply_and_save(
+                                                &network_control_path,
+                                                &node.identity,
+                                                &action,
+                                                at_unix,
+                                                now_unix(),
+                                                &signature,
+                                            )
+                                        };
+                                        match result {
+                                            Ok(sequence) => (
+                                                "200 OK",
+                                                "application/json; charset=utf-8",
+                                                serde_json::json!({
+                                                    "status": "applied",
+                                                    "actor_awe_id": current.last_actor_awe_id(),
+                                                    "sequence": sequence,
+                                                    "updated_at_unix": current.updated_at_unix()
+                                                }).to_string(),
+                                            ),
+                                            Err(error) => {
+                                                let status = network_control_error_status(&error);
+                                                (status, "application/json; charset=utf-8", serde_json::json!({
+                                                    "status": "error",
+                                                    "error": error.to_string(),
+                                                    "sequence": current.sequence()
+                                                }).to_string())
+                                            }
+                                        }
+                                    }
+                                    Err(_) => (
+                                        "500 Internal Server Error",
+                                        "application/json; charset=utf-8",
+                                        r#"{"status":"error","error":"network_control_lock_failed"}"#.into(),
+                                    ),
+                                }
                             }
                         }
-                    }
+                    },
                     Err(_) => (
                         "500 Internal Server Error",
                         "application/json; charset=utf-8",
-                        r#"{"status":"error","error":"network_control_lock_failed"}"#.into(),
+                        r#"{"status":"error","error":"user_login_lock_failed"}"#.into(),
                     ),
+                },
+                Err(_) => (
+                    "500 Internal Server Error",
+                    "application/json; charset=utf-8",
+                    r#"{"status":"error","error":"user_registry_lock_failed"}"#.into(),
+                ),
+            };
+            response
+        },
+        "/api/auth/challenge" if method == "POST" => {
+            let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed: serde_json::Value = match serde_json::from_str(body) {
+                Ok(value) => value,
+                Err(error) => return write_json_error(&mut stream, "400 Bad Request", &format!("invalid_json: {error}")).await,
+            };
+            let awe_id = match parsed.get("awe_id").and_then(|value| value.as_str()) {
+                Some(value) if !value.trim().is_empty() => value,
+                _ => return write_json_error(&mut stream, "400 Bad Request", "awe_id must be a non-empty string").await,
+            };
+            let ttl_secs = match parsed.get("ttl_secs") {
+                None => 120,
+                Some(value) => match value.as_u64() {
+                    Some(value) => value,
+                    None => return write_json_error(&mut stream, "400 Bad Request", "ttl_secs must be a non-negative integer").await,
+                },
+            };
+            let locked_result = match user_registry.lock() {
+                Ok(registry) => match user_login.lock() {
+                    Ok(mut login) => Ok(login.request_challenge(&registry, awe_id, now_unix(), ttl_secs)),
+                    Err(_) => Err("user_login_lock_failed"),
+                },
+                Err(_) => Err("user_registry_lock_failed"),
+            };
+            let result = match locked_result {
+                Ok(result) => result,
+                Err(error) => {
+                    return write_json_error(&mut stream, "500 Internal Server Error", error).await;
                 }
             };
-            drop(registry_guard);
-            response
+            match result {
+                Ok(challenge) => {
+                    let message = user_login_message(&challenge);
+                    (
+                        "201 Created",
+                        "application/json; charset=utf-8",
+                        serde_json::json!({
+                            "status": "challenge_issued",
+                            "challenge_id": hex::encode(challenge.challenge_id),
+                            "awe_id": challenge.awe_id,
+                            "nonce": hex::encode(challenge.nonce),
+                            "issued_at_unix": challenge.issued_at_unix,
+                            "expires_at_unix": challenge.expires_at_unix,
+                            "account_sequence": challenge.account_sequence,
+                            "message": hex::encode(message)
+                        }).to_string()
+                    )
+                }
+                Err(error) => (
+                    user_login_error_status(&error),
+                    "application/json; charset=utf-8",
+                    serde_json::json!({"status":"error","error":error.to_string()}).to_string()
+                )
+            }
+        },
+        "/api/auth/login" if method == "POST" => {
+            let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed: serde_json::Value = match serde_json::from_str(body) {
+                Ok(value) => value,
+                Err(error) => return write_json_error(&mut stream, "400 Bad Request", &format!("invalid_json: {error}")).await,
+            };
+            let challenge_id = match parse_hex_array::<32>(
+                parsed.get("challenge_id").and_then(|value| value.as_str()).unwrap_or(""),
+                "challenge_id",
+            ) {
+                Ok(value) => value,
+                Err(error) => return write_json_error(&mut stream, "400 Bad Request", &error).await,
+            };
+            let signature = match parse_hex_array::<64>(
+                parsed.get("signature").and_then(|value| value.as_str()).unwrap_or(""),
+                "signature",
+            ) {
+                Ok(value) => value,
+                Err(error) => return write_json_error(&mut stream, "400 Bad Request", &error).await,
+            };
+            let session_ttl_secs = match parsed.get("session_ttl_secs") {
+                None => 3600,
+                Some(value) => match value.as_u64() {
+                    Some(value) => value,
+                    None => return write_json_error(&mut stream, "400 Bad Request", "session_ttl_secs must be a non-negative integer").await,
+                },
+            };
+            let locked_result = match user_registry.lock() {
+                Ok(registry) => match user_login.lock() {
+                    Ok(mut login) => Ok(login.complete_login(
+                        &registry,
+                        &challenge_id,
+                        &signature,
+                        now_unix(),
+                        session_ttl_secs,
+                    )),
+                    Err(_) => Err("user_login_lock_failed"),
+                },
+                Err(_) => Err("user_registry_lock_failed"),
+            };
+            let result = match locked_result {
+                Ok(result) => result,
+                Err(error) => {
+                    return write_json_error(&mut stream, "500 Internal Server Error", error).await;
+                }
+            };
+            match result {
+                Ok(session) => (
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    serde_json::json!({
+                        "status": "authenticated",
+                        "awe_id": session.awe_id.clone(),
+                        "token": hex::encode(session.token),
+                        "expires_at_unix": session.expires_at_unix,
+                        "token_type": "Bearer"
+                    }).to_string()
+                ),
+                Err(error) => (
+                    user_login_error_status(&error),
+                    "application/json; charset=utf-8",
+                    serde_json::json!({"status":"error","error":error.to_string()}).to_string()
+                )
+            }
+        },
+        "/api/auth/session" if method == "GET" => {
+            let token = match parse_bearer_token(&request) {
+                Ok(value) => value,
+                Err(error) => return write_json_error(&mut stream, "401 Unauthorized", &error).await,
+            };
+            let locked_result = match user_registry.lock() {
+                Ok(registry) => match user_login.lock() {
+                    Ok(mut login) => Ok(login.validate_session(&registry, &token, now_unix())),
+                    Err(_) => Err("user_login_lock_failed"),
+                },
+                Err(_) => Err("user_registry_lock_failed"),
+            };
+            let result = match locked_result {
+                Ok(result) => result,
+                Err(error) => {
+                    return write_json_error(&mut stream, "500 Internal Server Error", error).await;
+                }
+            };
+            match result {
+                Ok(account) => (
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    serde_json::json!({
+                        "status": "ok",
+                        "user": user_account_json(&account)
+                    }).to_string()
+                ),
+                Err(error) => (
+                    user_login_error_status(&error),
+                    "application/json; charset=utf-8",
+                    serde_json::json!({"status":"error","error":error.to_string()}).to_string()
+                )
+            }
+        },
+        "/api/auth/logout" if method == "POST" => {
+            let token = match parse_bearer_token(&request) {
+                Ok(value) => value,
+                Err(error) => return write_json_error(&mut stream, "401 Unauthorized", &error).await,
+            };
+            match user_login.lock() {
+                Ok(mut login) => (
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    serde_json::json!({
+                        "status": "logged_out",
+                        "revoked": login.revoke_session(&token)
+                    }).to_string()
+                ),
+                Err(_) => (
+                    "500 Internal Server Error",
+                    "application/json; charset=utf-8",
+                    serde_json::json!({"status":"error","error":"user_login_lock_failed"}).to_string()
+                )
+            }
         },
         "/api/users" if method == "GET" => {
             match user_registry.lock() {
@@ -1474,6 +2754,14 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
             }
         },
         "/api/users/register" if method == "POST" => {
+            if !local_founder {
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "user_registry_is_founder_authoritative",
+                )
+                .await;
+            }
             let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed = match serde_json::from_str::<serde_json::Value>(body) {
                 Ok(value) => value,
@@ -1519,6 +2807,14 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
             }
         },
         "/api/admin/users/role" if method == "POST" => {
+            if !local_founder {
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "user_registry_is_founder_authoritative",
+                )
+                .await;
+            }
             let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed: serde_json::Value = match serde_json::from_str(body) {
                 Ok(value) => value,
@@ -1539,34 +2835,71 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
                 Ok(value) => value,
                 Err(error) => return write_json_error(&mut stream, "400 Bad Request", &error).await,
             };
-            match user_registry.lock() {
-                Ok(mut current) => {
-                    let mut candidate = current.clone();
-                    match candidate.set_role(target, role, at_unix, &signature) {
-                        Ok(account) => {
-                            if candidate.sequence() != current.sequence() {
-                                if let Err(error) = user_registry::save(&user_registry_path, &candidate, &node.identity) {
-                                    ("500 Internal Server Error", "application/json; charset=utf-8",
-                                        serde_json::json!({"status":"error","error":error.to_string()}).to_string())
-                                } else {
-                                    *current = candidate;
-                                    ("200 OK", "application/json; charset=utf-8",
-                                        serde_json::json!({"status":"updated","user":user_account_json(&account),"sequence":current.sequence()}).to_string())
+            let token = match parse_bearer_token(&request) {
+                Ok(value) => value,
+                Err(error) => return write_json_error(&mut stream, "401 Unauthorized", &error).await,
+            };
+            let response = match user_registry.lock() {
+                Ok(mut current) => match user_login.lock() {
+                    Ok(mut login) => match validate_user_bearer_session(&current, &mut login, &token) {
+                        Err(_) => (
+                            "401 Unauthorized",
+                            "application/json; charset=utf-8",
+                            r#"{"status":"error","error":"invalid_or_expired_session"}"#.into(),
+                        ),
+                        Ok(actor)
+                            if actor.role != UserRole::Founder
+                                || actor.awe_id != current.founder_awe_id() =>
+                        {
+                            (
+                                "403 Forbidden",
+                                "application/json; charset=utf-8",
+                                r#"{"status":"error","error":"founder_session_required"}"#.into(),
+                            )
+                        }
+                        Ok(_actor) => {
+                            let mut candidate = current.clone();
+                            match candidate.set_role(target, role, at_unix, &signature) {
+                                Ok(account) => {
+                                    if candidate.sequence() != current.sequence() {
+                                        if let Err(error) = user_registry::save(&user_registry_path, &candidate, &node.identity) {
+                                            ("500 Internal Server Error", "application/json; charset=utf-8",
+                                                serde_json::json!({"status":"error","error":error.to_string()}).to_string())
+                                        } else {
+                                            *current = candidate;
+                                            ("200 OK", "application/json; charset=utf-8",
+                                                serde_json::json!({"status":"updated","user":user_account_json(&account),"sequence":current.sequence()}).to_string())
+                                        }
+                                    } else {
+                                        ("200 OK", "application/json; charset=utf-8",
+                                            serde_json::json!({"status":"unchanged","user":user_account_json(&account),"sequence":current.sequence()}).to_string())
+                                    }
                                 }
-                            } else {
-                                ("200 OK", "application/json; charset=utf-8",
-                                    serde_json::json!({"status":"unchanged","user":user_account_json(&account),"sequence":current.sequence()}).to_string())
+                                Err(error) => (user_registry_error_status(&error), "application/json; charset=utf-8",
+                                    serde_json::json!({"status":"error","error":error.to_string()}).to_string())
                             }
                         }
-                        Err(error) => (user_registry_error_status(&error), "application/json; charset=utf-8",
-                            serde_json::json!({"status":"error","error":error.to_string()}).to_string())
-                    }
-                }
+                    },
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        r#"{"status":"error","error":"user_login_lock_failed"}"#.into(),
+                    ),
+                },
                 Err(_) => ("500 Internal Server Error", "application/json; charset=utf-8",
-                    serde_json::json!({"status":"error","error":"user_registry_lock_failed"}).to_string())
-            }
+                    r#"{"status":"error","error":"user_registry_lock_failed"}"#.into())
+            };
+            response
         },
         "/api/admin/users/status" if method == "POST" => {
+            if !local_founder {
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "user_registry_is_founder_authoritative",
+                )
+                .await;
+            }
             let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed: serde_json::Value = match serde_json::from_str(body) {
                 Ok(value) => value,
@@ -1593,46 +2926,157 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
                 Ok(value) => value,
                 Err(error) => return write_json_error(&mut stream, "400 Bad Request", &error).await,
             };
-            match user_registry.lock() {
-                Ok(mut current) => {
-                    let mut candidate = current.clone();
-                    let mutation = if let Some(actor) = actor_awe_id {
-                        candidate.admin_set_status(actor, target, status, at_unix, now_unix(), &signature)
-                    } else {
-                        candidate.set_status(target, status, at_unix, &signature)
-                    };
-                    match mutation {
-                        Ok(account) => {
-                            if candidate.sequence() != current.sequence() {
-                                if let Err(error) = user_registry::save(&user_registry_path, &candidate, &node.identity) {
-                                    ("500 Internal Server Error", "application/json; charset=utf-8",
-                                        serde_json::json!({"status":"error","error":error.to_string()}).to_string())
-                                } else {
-                                    *current = candidate;
-                                    ("200 OK", "application/json; charset=utf-8",
-                                        serde_json::json!({
-                                            "status":"updated",
-                                            "user":user_account_json(&account),
-                                            "actor_awe_id":actor_awe_id.unwrap_or(current.founder_awe_id()),
-                                            "sequence":current.sequence()
-                                        }).to_string())
+            let token = match parse_bearer_token(&request) {
+                Ok(value) => value,
+                Err(error) => return write_json_error(&mut stream, "401 Unauthorized", &error).await,
+            };
+            let response = match user_registry.lock() {
+                Ok(mut current) => match user_login.lock() {
+                    Ok(mut login) => match validate_user_bearer_session(&current, &mut login, &token) {
+                        Err(_) => (
+                            "401 Unauthorized",
+                            "application/json; charset=utf-8",
+                            r#"{"status":"error","error":"invalid_or_expired_session"}"#.into(),
+                        ),
+                        Ok(actor) => {
+                            let permitted = match actor_awe_id {
+                                Some(expected_actor) => {
+                                    actor.awe_id == expected_actor
+                                        && matches!(actor.role, UserRole::Founder | UserRole::Admin)
                                 }
+                                None => {
+                                    actor.role == UserRole::Founder
+                                        && actor.awe_id == current.founder_awe_id()
+                                }
+                            };
+                            if !permitted {
+                                (
+                                    "403 Forbidden",
+                                    "application/json; charset=utf-8",
+                                    r#"{"status":"error","error":"session_actor_not_authorized"}"#.into(),
+                                )
                             } else {
-                                ("200 OK", "application/json; charset=utf-8",
-                                    serde_json::json!({
-                                        "status":"unchanged",
-                                        "user":user_account_json(&account),
-                                        "actor_awe_id":actor_awe_id.unwrap_or(current.founder_awe_id()),
-                                        "sequence":current.sequence()
-                                    }).to_string())
+                                let mut candidate = current.clone();
+                                let mutation = if let Some(actor_id) = actor_awe_id {
+                                    candidate.admin_set_status(actor_id, target, status, at_unix, now_unix(), &signature)
+                                } else {
+                                    candidate.set_status(target, status, at_unix, &signature)
+                                };
+                                match mutation {
+                                    Ok(account) => {
+                                        if candidate.sequence() != current.sequence() {
+                                            if let Err(error) = user_registry::save(&user_registry_path, &candidate, &node.identity) {
+                                                ("500 Internal Server Error", "application/json; charset=utf-8",
+                                                    serde_json::json!({"status":"error","error":error.to_string()}).to_string())
+                                            } else {
+                                                *current = candidate;
+                                                ("200 OK", "application/json; charset=utf-8",
+                                                    serde_json::json!({
+                                                        "status":"updated",
+                                                        "user":user_account_json(&account),
+                                                        "actor_awe_id":actor_awe_id.unwrap_or(current.founder_awe_id()),
+                                                        "sequence":current.sequence()
+                                                    }).to_string())
+                                            }
+                                        } else {
+                                            ("200 OK", "application/json; charset=utf-8",
+                                                serde_json::json!({
+                                                    "status":"unchanged",
+                                                    "user":user_account_json(&account),
+                                                    "actor_awe_id":actor_awe_id.unwrap_or(current.founder_awe_id()),
+                                                    "sequence":current.sequence()
+                                                }).to_string())
+                                        }
+                                    }
+                                    Err(error) => (user_registry_error_status(&error), "application/json; charset=utf-8",
+                                        serde_json::json!({"status":"error","error":error.to_string()}).to_string())
+                                }
                             }
                         }
-                        Err(error) => (user_registry_error_status(&error), "application/json; charset=utf-8",
-                            serde_json::json!({"status":"error","error":error.to_string()}).to_string())
-                    }
-                }
+                    },
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        r#"{"status":"error","error":"user_login_lock_failed"}"#.into(),
+                    ),
+                },
                 Err(_) => ("500 Internal Server Error", "application/json; charset=utf-8",
-                    serde_json::json!({"status":"error","error":"user_registry_lock_failed"}).to_string())
+                    r#"{"status":"error","error":"user_registry_lock_failed"}"#.into())
+            };
+            response
+        },
+        "/api/admin/users" if method == "GET" => {
+            let token = match parse_bearer_token(&request) {
+                Ok(value) => value,
+                Err(error) => {
+                    return write_json_error(&mut stream, "401 Unauthorized", &error).await;
+                }
+            };
+            let (after, limit) = match parse_admin_user_page(&request) {
+                Ok(value) => value,
+                Err(error) => {
+                    return write_json_error(&mut stream, "400 Bad Request", error).await;
+                }
+            };
+
+            // Keep the registry and login locks in the same order used by
+            // privileged mutations. Expired or revoked sessions are removed
+            // while validating, and only active Founder/Admin accounts can
+            // enumerate the private account directory.
+            match user_registry.lock() {
+                Ok(registry) => match user_login.lock() {
+                    Ok(mut login) => {
+                        match validate_user_bearer_session(&registry, &mut login, &token) {
+                            Ok(actor)
+                                if matches!(actor.role, UserRole::Founder | UserRole::Admin) =>
+                            {
+                                let page = registry.accounts_after(
+                                    after.as_deref(),
+                                    limit.saturating_add(1),
+                                );
+                                let has_more = page.len() > limit;
+                                let users = page.into_iter().take(limit).collect::<Vec<_>>();
+                                let next_cursor = if has_more {
+                                    users.last().map(|account| account.awe_id.clone())
+                                } else {
+                                    None
+                                };
+                                (
+                                    "200 OK",
+                                    "application/json; charset=utf-8",
+                                    serde_json::json!({
+                                        "status": "ok",
+                                        "users": users.iter().map(user_account_json).collect::<Vec<_>>(),
+                                        "total": registry.len(),
+                                        "limit": limit,
+                                        "next_cursor": next_cursor,
+                                        "sequence": registry.sequence()
+                                    }).to_string(),
+                                )
+                            }
+                            Ok(_) => (
+                                "403 Forbidden",
+                                "application/json; charset=utf-8",
+                                r#"{"status":"error","error":"admin_session_required"}"#.into(),
+                            ),
+                            Err(_) => (
+                                "401 Unauthorized",
+                                "application/json; charset=utf-8",
+                                r#"{"status":"error","error":"invalid_or_expired_session"}"#.into(),
+                            ),
+                        }
+                    }
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        r#"{"status":"error","error":"user_login_lock_failed"}"#.into(),
+                    ),
+                },
+                Err(_) => (
+                    "500 Internal Server Error",
+                    "application/json; charset=utf-8",
+                    r#"{"status":"error","error":"user_registry_lock_failed"}"#.into(),
+                ),
             }
         },
         _ if path.starts_with("/api/users/") && method == "GET" => {
@@ -1652,15 +3096,39 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
                     serde_json::json!({"status":"error","error":"invalid_awe_id"}).to_string())
             }
         },
-        "/api/sites" if method == "GET" => site_api_list(&host, &node.identity),
+        "/api/sites" if method == "GET" => site_api_with_session(
+            &request,
+            &user_registry,
+            &user_login,
+            |account| site_api_list(&host, &node.identity, account),
+        ),
         "/api/sites/publish" if method == "POST" => {
-            let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
-            site_api_publish(body, &host, &node.identity)
+            let body = request.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            site_api_with_session(
+                &request,
+                &user_registry,
+                &user_login,
+                |account| site_api_publish(&body, &host, &node.identity, account),
+            )
         },
-        _ if path.starts_with("/api/sites/") && method == "GET" && path != "/api/sites/publish" =>
-            site_api_get(path.strip_prefix("/api/sites/").unwrap_or(""), &host, &node.identity),
-        _ if path.starts_with("/api/sites/") && method == "DELETE" && path != "/api/sites/publish" =>
-            site_api_unpublish(path.strip_prefix("/api/sites/").unwrap_or(""), &host, &node.identity),
+        _ if path.starts_with("/api/sites/") && method == "GET" && path != "/api/sites/publish" => {
+            let domain = path.strip_prefix("/api/sites/").unwrap_or("").to_string();
+            site_api_with_session(
+                &request,
+                &user_registry,
+                &user_login,
+                |account| site_api_get(&domain, &host, &node.identity, account),
+            )
+        },
+        _ if path.starts_with("/api/sites/") && method == "DELETE" && path != "/api/sites/publish" => {
+            let domain = path.strip_prefix("/api/sites/").unwrap_or("").to_string();
+            site_api_with_session(
+                &request,
+                &user_registry,
+                &user_login,
+                |account| site_api_unpublish(&domain, &host, &node.identity, account),
+            )
+        },
         "/api/node" => ("200 OK", "application/json; charset=utf-8", serde_json::json!({
             "id": format_uid(node.identity.public.awe_id.as_bytes()),
             "descriptor": node.node_descriptor(),
@@ -1685,7 +3153,8 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
                 "product": "AWEp2P", "status": "online",
                 "node_id": format_uid(node.identity.public.awe_id.as_bytes()),
                 "node_address": node.listen_addr.to_string(),
-                "transport": "AWE encrypted TCP", "ui": "connected", "peers": peer_json, "discovered_peers": peer_json.len(), "active_connections": node.active_peer_count().await
+                "transport": "AWE encrypted TCP", "ui": "connected", "peers": peer_json, "discovered_peers": peer_json.len(), "active_connections": node.active_peer_count().await,
+                "peer_admission_enforced": node.peer_admission_enforced()
             }).to_string())
         },
         "/api/security/passkeys" if method == "GET" => {
@@ -3284,15 +4753,70 @@ async fn run_product() -> Result<()> {
     };
     let node_id = format_uid(identity.public.awe_id.as_bytes());
     let user_registry_path = data_dir.join("users.json");
-    let user_registry_state: UserRegistryState = Arc::new(Mutex::new(
-        user_registry::load_or_create(&user_registry_path, &identity, now_unix())
-            .map_err(anyhow::Error::msg)?,
-    ));
+    let user_registry_checkpoint_path = data_dir.join("users.checkpoint.json");
     let network_control_path = data_dir.join("network-control.json");
-    let network_control_state: NetworkControlState = Arc::new(Mutex::new(
-        network_control::load_or_create(&network_control_path, &identity, now_unix())
-            .map_err(anyhow::Error::msg)?,
-    ));
+    let network_control_checkpoint_path = data_dir.join("network-control.checkpoint.json");
+    let enforce_peer_admission = peer_admission_enforcement_enabled();
+    let (network_control, trusted_founder_public_key) = if enforce_peer_admission {
+        load_node_network_control(
+            &network_control_path,
+            &network_control_checkpoint_path,
+            &identity,
+        )?
+    } else {
+        let control = network_control::load_or_create(&network_control_path, &identity, now_unix())
+            .map_err(anyhow::Error::msg)?;
+        (control, identity.public.public_key)
+    };
+    let network_control_state: NetworkControlState = Arc::new(Mutex::new(network_control));
+
+    let (user_registry, user_registry_replica, user_registry_is_ready) = if enforce_peer_admission
+        && trusted_founder_public_key != identity.public.public_key
+    {
+        let snapshot_exists = match fs::symlink_metadata(&user_registry_path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if snapshot_exists {
+            let allow_bootstrap = user_registry_checkpoint_bootstrap_enabled();
+            if allow_bootstrap {
+                eprintln!(
+                    "WARNING: AWE_USER_REGISTRY_ALLOW_CHECKPOINT_BOOTSTRAP is enabled; unset it after this verified startup"
+                );
+            }
+            let replica = UserRegistryReplica::load(
+                &user_registry_path,
+                &user_registry_checkpoint_path,
+                &trusted_founder_public_key,
+                &identity,
+                allow_bootstrap,
+            )
+            .map_err(anyhow::Error::msg)?;
+            (replica.registry().clone(), Some(replica), true)
+        } else {
+            // Registry-dependent APIs stay unavailable until the pinned,
+            // admitted Founder sends and the follower durably applies stream 205.
+            eprintln!(
+                "AWENET follower waiting for its first Founder User Registry snapshot on stream 205; registry APIs return HTTP 503"
+            );
+            (UserRegistry::new(&identity, now_unix()), None, false)
+        }
+    } else {
+        (
+            user_registry::load_or_create(&user_registry_path, &identity, now_unix())
+                .map_err(anyhow::Error::msg)?,
+            None,
+            true,
+        )
+    };
+    let user_registry_state: UserRegistryState = Arc::new(Mutex::new(user_registry));
+    let user_registry_replica_state: UserRegistryReplicaState =
+        Arc::new(Mutex::new(user_registry_replica));
+    let user_registry_ready_state: UserRegistryReadyState =
+        Arc::new(AtomicBool::new(user_registry_is_ready));
+    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));
+    let user_login_state: UserLoginState = Arc::new(Mutex::new(UserLogin::default()));
     let founder_guard_path = data_dir.join("founder-passkeys.json");
     let founder_guard = Arc::new(Mutex::new(
         passkey_store::load_or_install(&founder_guard_path, &identity, now_unix())
@@ -3303,6 +4827,21 @@ async fn run_product() -> Result<()> {
         .parse()
         .context("invalid AWE_LISTEN_ADDR")?;
     let node = Node::new(identity, listen);
+    if enforce_peer_admission {
+        install_network_peer_admission(&node, network_control_state.clone())?;
+        // A local Founder applies its own signed mutations directly to this
+        // control plane. The checkpointed refresh loop is only for followers
+        // whose trust root is a different Node identity.
+        if trusted_founder_public_key != node.identity.public.public_key {
+            spawn_network_control_refresh_loop(
+                network_control_path.clone(),
+                network_control_checkpoint_path.clone(),
+                trusted_founder_public_key,
+                node.identity.clone(),
+                network_control_state.clone(),
+            );
+        }
+    }
     let storage_root = data_dir.join("storage");
     let host_root = data_dir.join("host");
     fs::create_dir_all(&storage_root)?;
@@ -3351,6 +4890,35 @@ async fn run_product() -> Result<()> {
     let policy_path = data_dir.join("policy.json");
     let initial_policy = policy::load_or_create(&policy_path).map_err(anyhow::Error::msg)?;
     let policy_state: PolicyState = Arc::new(Mutex::new(initial_policy));
+    if enforce_peer_admission
+        && !current_policy(&policy_state).allows_stream(USER_REGISTRY_SYNC_STREAM)
+    {
+        eprintln!(
+            "AWENET User Registry P2P synchronization is disabled by the local policy; explicitly allow stream {USER_REGISTRY_SYNC_STREAM} to enable it"
+        );
+    }
+    let network_control_sync_acks: NetworkControlSyncAcks = Arc::new(Mutex::new(
+        network_control_sync::SnapshotAckTracker::default(),
+    ));
+    let user_registry_sync_acks: UserRegistrySyncAcks = Arc::new(Mutex::new(
+        network_control_sync::SnapshotAckTracker::default(),
+    ));
+    if enforce_peer_admission && trusted_founder_public_key == node.identity.public.public_key {
+        spawn_network_control_sync_loop(
+            node.clone(),
+            network_control_path.clone(),
+            network_control_state.clone(),
+            policy_state.clone(),
+            network_control_sync_acks.clone(),
+        );
+        spawn_user_registry_sync_loop(
+            node.clone(),
+            user_registry_path.clone(),
+            network_control_state.clone(),
+            policy_state.clone(),
+            user_registry_sync_acks.clone(),
+        );
+    }
     let federation_state: FederationState = if federation_path.exists() {
         fs::read(&federation_path)
             .ok()
@@ -3383,7 +4951,7 @@ async fn run_product() -> Result<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-            let current = policy_refresh.lock().map(|p| p.clone()).unwrap_or_default();
+            let current = current_policy(&policy_refresh);
             if let Ok(next) = policy::load_if_changed(&policy_refresh_path, &current) {
                 if let Ok(mut p) = policy_refresh.lock() {
                     *p = next;
@@ -3416,7 +4984,7 @@ async fn run_product() -> Result<()> {
     let repair_data_dir = data_dir.clone();
     tokio::spawn(async move {
         loop {
-            let policy = repair_policy.lock().map(|p| p.clone()).unwrap_or_default();
+            let policy = current_policy(&repair_policy);
             autonomous_repair_cycle(
                 &repair_node,
                 &repair_storage,
@@ -3634,13 +5202,35 @@ async fn run_product() -> Result<()> {
     let dispatcher_verifier_net_path = verifier_net_path.clone();
     let dispatcher_verifier_side = verifier_side_state.clone();
     let dispatcher_marketplace_catalog = remote_catalog_state.clone();
+    let dispatcher_network_control = network_control_state.clone();
+    let dispatcher_network_control_path = network_control_path.clone();
+    let dispatcher_network_control_checkpoint_path = network_control_checkpoint_path.clone();
+    let dispatcher_user_registry = user_registry_state.clone();
+    let dispatcher_user_registry_replica = user_registry_replica_state.clone();
+    let dispatcher_user_registry_ready = user_registry_ready_state.clone();
+    let dispatcher_user_registry_path = user_registry_path.clone();
+    let dispatcher_user_registry_checkpoint_path = user_registry_checkpoint_path.clone();
+    let dispatcher_user_registry_sync_acks = user_registry_sync_acks.clone();
+    let dispatcher_trusted_founder_public_key = trusted_founder_public_key;
+    let dispatcher_enforce_peer_admission = enforce_peer_admission;
+    let dispatcher_network_control_sync_acks = network_control_sync_acks.clone();
     tokio::spawn(async move {
+        let mut network_control_sync_assembler = SnapshotAssembler::default();
+        let mut user_registry_sync_assembler = user_registry_sync::new_assembler()
+            .expect("the fixed User Registry sync size limit is valid");
         loop {
+            if network_control_sync_assembler.expire_if_stale(std::time::Instant::now()) {
+                eprintln!(
+                    "AWENET discarded an incomplete Founder network snapshot assembly after 60 seconds of inactivity"
+                );
+            }
+            if user_registry_sync_assembler.expire_if_stale(std::time::Instant::now()) {
+                eprintln!(
+                    "AWENET discarded an incomplete Founder User Registry assembly after 60 seconds of inactivity"
+                );
+            }
             for (sender, stream, payload) in dispatcher_node.take_inbox() {
-                let runtime_policy = dispatcher_policy
-                    .lock()
-                    .map(|p| p.clone())
-                    .unwrap_or_default();
+                let runtime_policy = current_policy(&dispatcher_policy);
                 if !runtime_policy.allows_stream(stream) {
                     continue;
                 }
@@ -3652,6 +5242,286 @@ async fn run_product() -> Result<()> {
                     if let Ok(mut side) = dispatcher_verifier_side.lock() {
                         side.record_traffic(&sender, payload.len() as u64, now);
                     }
+                }
+                if stream == USER_REGISTRY_SYNC_STREAM {
+                    if !dispatcher_enforce_peer_admission
+                        || !runtime_policy.allows_message(payload.len())
+                    {
+                        continue;
+                    }
+                    match user_registry_sync::decode(&payload) {
+                        Ok(UserRegistrySyncMessage::SnapshotChunk(chunk)) => {
+                            // Only a follower with a distinct, pinned Founder accepts
+                            // User Registry snapshots. A local Founder never follows peers.
+                            if dispatcher_trusted_founder_public_key
+                                == dispatcher_node.identity.public.public_key
+                            {
+                                continue;
+                            }
+                            let expected_founder_id =
+                                *AweId::from_public_key(&dispatcher_trusted_founder_public_key)
+                                    .as_bytes();
+                            match user_registry_sync_assembler.push_chunk(
+                                &sender,
+                                &expected_founder_id,
+                                &chunk,
+                                std::time::Instant::now(),
+                            ) {
+                                Ok(Some(completed)) => {
+                                    let sequence = completed.sequence;
+                                    let snapshot_digest = completed.snapshot_digest;
+                                    let path = dispatcher_user_registry_path.clone();
+                                    let checkpoint_path =
+                                        dispatcher_user_registry_checkpoint_path.clone();
+                                    let trusted_key = dispatcher_trusted_founder_public_key;
+                                    let local_identity = dispatcher_node.identity.clone();
+                                    let replica = dispatcher_user_registry_replica.clone();
+                                    let registry = dispatcher_user_registry.clone();
+                                    let ready = dispatcher_user_registry_ready.clone();
+                                    let bytes = completed.bytes;
+                                    let applied = tokio::task::spawn_blocking(move || {
+                                        apply_user_registry_snapshot_bytes(
+                                            UserRegistrySnapshotApplyContext {
+                                                snapshot_path: &path,
+                                                checkpoint_path: &checkpoint_path,
+                                                trusted_founder_public_key: &trusted_key,
+                                                local_node_identity: local_identity.as_ref(),
+                                                replica: &replica,
+                                                registry: &registry,
+                                                ready: &ready,
+                                            },
+                                            sequence,
+                                            snapshot_digest,
+                                            &bytes,
+                                        )
+                                    })
+                                    .await;
+
+                                    let status = match applied {
+                                        Ok(Ok(changed)) => {
+                                            let status = if changed {
+                                                SnapshotAckStatus::Applied
+                                            } else {
+                                                SnapshotAckStatus::AlreadyCurrent
+                                            };
+                                            eprintln!(
+                                                "AWENET follower applied Founder User Registry sequence {sequence} (changed={changed})"
+                                            );
+                                            status
+                                        }
+                                        Ok(Err(error)) => {
+                                            eprintln!(
+                                                "AWENET received Founder User Registry sequence {sequence} but did not apply it: {error}"
+                                            );
+                                            SnapshotAckStatus::Rejected
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "AWENET Founder User Registry apply worker failed: {error}"
+                                            );
+                                            SnapshotAckStatus::Rejected
+                                        }
+                                    };
+                                    send_user_registry_sync_ack(
+                                        &dispatcher_node,
+                                        &sender,
+                                        sequence,
+                                        snapshot_digest,
+                                        status,
+                                    )
+                                    .await;
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    eprintln!(
+                                        "AWENET User Registry snapshot chunk rejected: {error}"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(UserRegistrySyncMessage::SnapshotAck(acknowledgement)) => {
+                            // Application acknowledgements are meaningful only on
+                            // the Founder, and only from currently admitted Nodes.
+                            if dispatcher_trusted_founder_public_key
+                                != dispatcher_node.identity.public.public_key
+                            {
+                                continue;
+                            }
+                            let peers = dispatcher_node.peers().await;
+                            let Some(peer) = peers.into_iter().find(|peer| peer.awe_id == sender)
+                            else {
+                                continue;
+                            };
+                            let admitted = dispatcher_network_control
+                                .lock()
+                                .map(|control| {
+                                    control.is_node_admitted(&hex::encode(sender), &peer.public_key)
+                                })
+                                .unwrap_or(false);
+                            if !admitted {
+                                continue;
+                            }
+                            let accepted = dispatcher_user_registry_sync_acks
+                                .lock()
+                                .map(|mut tracker| tracker.accept_ack(sender, &acknowledgement))
+                                .unwrap_or(false);
+                            if !accepted {
+                                eprintln!(
+                                    "AWENET ignored unmatched or stale User Registry acknowledgement from {} for sequence {}",
+                                    hex::encode(sender),
+                                    acknowledgement.sequence
+                                );
+                                continue;
+                            }
+                            eprintln!(
+                                "AWENET received User Registry acknowledgement from {} for sequence {} ({:?})",
+                                hex::encode(sender),
+                                acknowledgement.sequence,
+                                acknowledgement.status
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("AWENET User Registry sync message rejected: {error}");
+                        }
+                    }
+                    continue;
+                }
+                if stream == NETWORK_CONTROL_SYNC_STREAM {
+                    if !dispatcher_enforce_peer_admission
+                        || !runtime_policy.allows_message(payload.len())
+                    {
+                        continue;
+                    }
+                    match network_control_sync::decode(&payload) {
+                        Ok(NetworkControlSyncMessage::SnapshotChunk(chunk)) => {
+                            // Only a follower with a distinct, pinned Founder accepts
+                            // control snapshots. A local Founder never follows peers.
+                            if dispatcher_trusted_founder_public_key
+                                == dispatcher_node.identity.public.public_key
+                            {
+                                continue;
+                            }
+                            let expected_founder_id =
+                                *AweId::from_public_key(&dispatcher_trusted_founder_public_key)
+                                    .as_bytes();
+                            match network_control_sync_assembler.push_chunk(
+                                &sender,
+                                &expected_founder_id,
+                                &chunk,
+                                std::time::Instant::now(),
+                            ) {
+                                Ok(Some(completed)) => {
+                                    let sequence = completed.sequence;
+                                    let snapshot_digest = completed.snapshot_digest;
+                                    let path = dispatcher_network_control_path.clone();
+                                    let checkpoint_path =
+                                        dispatcher_network_control_checkpoint_path.clone();
+                                    let trusted_key = dispatcher_trusted_founder_public_key;
+                                    let local_identity = dispatcher_node.identity.clone();
+                                    let active_control = dispatcher_network_control.clone();
+                                    let bytes = completed.bytes;
+                                    let applied = tokio::task::spawn_blocking(move || {
+                                        apply_network_control_snapshot_bytes(
+                                            NetworkControlSnapshotApplyContext {
+                                                path: &path,
+                                                checkpoint_path: &checkpoint_path,
+                                                trusted_founder_public_key: &trusted_key,
+                                                local_node_identity: local_identity.as_ref(),
+                                                control: &active_control,
+                                            },
+                                            sequence,
+                                            snapshot_digest,
+                                            &bytes,
+                                        )
+                                    })
+                                    .await;
+
+                                    let status = match applied {
+                                        Ok(Ok(changed)) => {
+                                            let status = if changed {
+                                                SnapshotAckStatus::Applied
+                                            } else {
+                                                SnapshotAckStatus::AlreadyCurrent
+                                            };
+                                            eprintln!(
+                                                "AWENET follower applied Founder snapshot sequence {sequence} (changed={changed})"
+                                            );
+                                            status
+                                        }
+                                        Ok(Err(error)) => {
+                                            eprintln!(
+                                                "AWENET received Founder snapshot sequence {sequence} but did not apply it: {error}"
+                                            );
+                                            SnapshotAckStatus::Rejected
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "AWENET Founder snapshot apply worker failed: {error}"
+                                            );
+                                            SnapshotAckStatus::Rejected
+                                        }
+                                    };
+                                    send_network_control_sync_ack(
+                                        &dispatcher_node,
+                                        &sender,
+                                        sequence,
+                                        snapshot_digest,
+                                        status,
+                                    )
+                                    .await;
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    eprintln!("AWENET snapshot chunk rejected: {error}");
+                                }
+                            }
+                        }
+                        Ok(NetworkControlSyncMessage::SnapshotAck(acknowledgement)) => {
+                            // Application acknowledgements are meaningful only on
+                            // the Founder, and only from currently admitted Nodes.
+                            if dispatcher_trusted_founder_public_key
+                                != dispatcher_node.identity.public.public_key
+                            {
+                                continue;
+                            }
+                            let peers = dispatcher_node.peers().await;
+                            let Some(peer) = peers.into_iter().find(|peer| peer.awe_id == sender)
+                            else {
+                                continue;
+                            };
+                            let admitted = dispatcher_network_control
+                                .lock()
+                                .map(|control| {
+                                    control.is_node_admitted(&hex::encode(sender), &peer.public_key)
+                                })
+                                .unwrap_or(false);
+                            if !admitted {
+                                continue;
+                            }
+                            let accepted = dispatcher_network_control_sync_acks
+                                .lock()
+                                .map(|mut tracker| tracker.accept_ack(sender, &acknowledgement))
+                                .unwrap_or(false);
+                            if !accepted {
+                                eprintln!(
+                                    "AWENET ignored unmatched or stale network snapshot acknowledgement from {} for sequence {}",
+                                    hex::encode(sender),
+                                    acknowledgement.sequence
+                                );
+                                continue;
+                            }
+                            eprintln!(
+                                "AWENET received network snapshot acknowledgement from {} for sequence {} ({:?})",
+                                hex::encode(sender),
+                                acknowledgement.sequence,
+                                acknowledgement.status
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("AWENET network-control sync message rejected: {error}");
+                        }
+                    }
+                    continue;
                 }
                 if stream == VERIFIER_TRANSPORT_STREAM {
                     match verifier_transport::decode(&payload) {
@@ -4213,7 +6083,9 @@ async fn run_product() -> Result<()> {
             let api_contribution_path = contribution_path.clone();
             let api_founder_guard = founder_guard.clone();
             let api_user_registry = user_registry_state.clone();
+            let api_user_registry_ready = user_registry_ready_state.clone();
             let api_user_registry_path = user_registry_path.clone();
+            let api_user_login = user_login_state.clone();
             let api_network_control = network_control_state.clone();
             let api_network_control_path = network_control_path.clone();
             let api_economy = economy_state.clone();
@@ -4243,7 +6115,9 @@ async fn run_product() -> Result<()> {
                         contribution_path: api_contribution_path,
                         founder_guard: api_founder_guard,
                         user_registry: api_user_registry,
+                        user_registry_ready: api_user_registry_ready,
                         user_registry_path: api_user_registry_path,
+                        user_login: api_user_login,
                         network_control: api_network_control,
                         network_control_path: api_network_control_path,
                         economy: api_economy,
@@ -4282,6 +6156,32 @@ async fn run_node(
 ) -> Result<()> {
     let identity = load_identity(&path, &password, &username)?;
     let node = Node::new(identity, listen);
+    if peer_admission_enforcement_enabled() {
+        let control_path = path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("network-control.json");
+        let checkpoint_path = path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("network-control.checkpoint.json");
+        let (control, trusted_founder_public_key) =
+            load_node_network_control(&control_path, &checkpoint_path, node.identity.as_ref())?;
+        let control_state = Arc::new(Mutex::new(control));
+        install_network_peer_admission(&node, Arc::clone(&control_state))?;
+        // A local Founder is the source of truth and does not enroll a
+        // follower rollback checkpoint. Only a separately pinned Founder
+        // trust root needs periodic snapshot refresh.
+        if trusted_founder_public_key != node.identity.public.public_key {
+            spawn_network_control_refresh_loop(
+                control_path,
+                checkpoint_path,
+                trusted_founder_public_key,
+                node.identity.clone(),
+                control_state,
+            );
+        }
+    }
     if !bootstrap.is_empty() {
         node.bootstrap(&bootstrap)
             .await
@@ -4392,6 +6292,33 @@ async fn main() -> Result<()> {
                 .collect::<Result<Vec<SocketAddr>>>()?;
             run_node(path, password, username, listen, bootstrap).await
         }
+        Some("admission-proof") => {
+            let secret_path = args.next().map(PathBuf::from).unwrap_or_else(|| usage());
+            let founder_awe_id = args.next().unwrap_or_else(|| usage());
+            let centre_id = args.next().unwrap_or_else(|| usage());
+            let next_sequence = args
+                .next()
+                .unwrap_or_else(|| usage())
+                .parse()
+                .context("invalid next sequence")?;
+            let at_unix = args
+                .next()
+                .unwrap_or_else(|| usage())
+                .parse()
+                .context("invalid admission timestamp")?;
+            if args.next().is_some() {
+                usage();
+            }
+            let proof = build_node_admission_proof(
+                &secret_path,
+                &founder_awe_id,
+                &centre_id,
+                next_sequence,
+                at_unix,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&proof)?);
+            Ok(())
+        }
         Some("id") => print_id(
             args.next().map(PathBuf::from).unwrap_or_else(|| usage()),
             args.next().unwrap_or_else(|| usage()),
@@ -4436,11 +6363,176 @@ mod policy_lock_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::build_node_admission_proof;
     use super::{
         http_response, is_loopback_host, local_peer_allowed, local_request_allowed, parse_json_u16,
-        parse_json_u32, site_path_matches, site_request_file_path, split_storage_quotas,
+        parse_json_u32, parse_network_founder_public_key, refresh_network_control_once,
+        site_path_matches, site_request_file_path, split_storage_quotas, NetworkControlState,
     };
+    use awep2p_core::identity::{AweSecret, Identity, Username};
+    use awep2p_core::network_control::{self, NetworkAction, NetworkControlPlane};
     use serde_json::json;
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
+
+    #[test]
+    fn admission_proof_cli_output_is_verifiable_by_the_joining_node_key() {
+        let node_identity = Identity::generate(Username::new("admission-cli-node").unwrap());
+        let founder_identity = Identity::generate(Username::new("admission-cli-founder").unwrap());
+        let secret_path = std::env::temp_dir().join(format!(
+            "awenet-admission-proof-{}.awesecret",
+            std::process::id()
+        ));
+        fs::write(
+            &secret_path,
+            AweSecret::generate(&node_identity).to_bytes().unwrap(),
+        )
+        .unwrap();
+
+        let founder_awe_id = founder_identity.public.awe_id.to_hex();
+        let proof =
+            build_node_admission_proof(&secret_path, &founder_awe_id, "dc-cli", 7, 1_795_520_000)
+                .unwrap();
+        let _ = fs::remove_file(&secret_path);
+
+        assert_eq!(proof["node_awe_id"], node_identity.public.awe_id.to_hex());
+        assert_eq!(
+            proof["public_key"],
+            hex::encode(node_identity.public.public_key)
+        );
+        let action: NetworkAction = serde_json::from_value(proof["action"].clone()).unwrap();
+        let NetworkAction::AdmitNode {
+            centre_id,
+            public_key,
+            proof_signature,
+        } = action
+        else {
+            panic!("CLI must produce an AdmitNode action");
+        };
+        assert_eq!(centre_id, "dc-cli");
+        let message = network_control::node_admission_message(
+            &founder_awe_id,
+            &centre_id,
+            &public_key,
+            7,
+            1_795_520_000,
+        )
+        .unwrap();
+        assert!(Identity::verify(&public_key, &message, &proof_signature));
+    }
+
+    #[test]
+    fn admission_proof_cli_rejects_zero_sequence() {
+        let founder = Identity::generate(Username::new("admission-cli-founder-zero").unwrap());
+        let missing_path = std::env::temp_dir().join(format!(
+            "awenet-admission-proof-missing-{}.awesecret",
+            std::process::id()
+        ));
+        let error = build_node_admission_proof(
+            &missing_path,
+            &founder.public.awe_id.to_hex(),
+            "dc-zero",
+            0,
+            1_795_520_000,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("next_sequence must be greater than zero"));
+    }
+
+    #[test]
+    fn network_founder_public_key_parser_requires_exactly_32_bytes() {
+        let expected = [0x42; 32];
+        assert_eq!(
+            parse_network_founder_public_key(&hex::encode(expected)).unwrap(),
+            expected
+        );
+        assert!(parse_network_founder_public_key("not-hex").is_err());
+        assert!(parse_network_founder_public_key(&hex::encode([0u8; 31])).is_err());
+        assert!(parse_network_founder_public_key(&hex::encode([0u8; 33])).is_err());
+    }
+
+    #[test]
+    fn follower_snapshot_refresh_applies_verified_updates_and_keeps_last_good_state() {
+        let founder = Identity::generate(Username::new("snapshot-refresh-runtime").unwrap());
+        let path = std::env::temp_dir().join(format!(
+            "awenet-network-refresh-{}.json",
+            std::process::id()
+        ));
+        let checkpoint_path = path.with_file_name(format!(
+            "awenet-network-refresh-checkpoint-{}.json",
+            std::process::id()
+        ));
+        let initial = NetworkControlPlane::new(&founder, 100);
+        network_control::save(&path, &initial, &founder).unwrap();
+        let restored = network_control::load_verified_with_checkpoint(
+            &path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &founder,
+            true,
+        )
+        .unwrap();
+        let state: NetworkControlState = Arc::new(Mutex::new(restored.clone()));
+
+        let mut updated = restored;
+        let action = NetworkAction::CreateCentre {
+            centre_id: "dc-runtime-refresh".into(),
+        };
+        let message = updated.signing_message(&action, 101).unwrap();
+        updated
+            .apply_signed(&founder, &action, 101, 101, &founder.sign(&message))
+            .unwrap();
+        network_control::save(&path, &updated, &founder).unwrap();
+
+        assert!(refresh_network_control_once(
+            &path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &founder,
+            &state,
+        )
+        .unwrap());
+        assert_eq!(state.lock().unwrap().sequence(), 1);
+        assert!(!refresh_network_control_once(
+            &path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &founder,
+            &state,
+        )
+        .unwrap());
+
+        // A stale but correctly signed snapshot must not roll the follower back.
+        network_control::save(&path, &NetworkControlPlane::new(&founder, 100), &founder).unwrap();
+        assert!(refresh_network_control_once(
+            &path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &founder,
+            &state,
+        )
+        .is_err());
+        assert_eq!(state.lock().unwrap().sequence(), 1);
+
+        // A partial or corrupt file is ignored; the last verified state stays active.
+        fs::write(&path, b"{invalid").unwrap();
+        assert!(refresh_network_control_once(
+            &path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &founder,
+            &state,
+        )
+        .is_err());
+        assert_eq!(state.lock().unwrap().sequence(), 1);
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(checkpoint_path);
+    }
 
     #[test]
     fn ui_listener_rejects_remote_peers_even_if_they_spoof_a_loopback_host() {
@@ -4599,7 +6691,7 @@ mod tests {
 
 #[cfg(test)]
 mod site_cleanup_pending_tests {
-    use super::{site_api_list, AweHost, HostPolicy, HostState, Identity, Username};
+    use super::{site_api_list, AweHost, HostPolicy, HostState, Identity, UserRegistry, Username};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -4621,7 +6713,12 @@ mod site_cleanup_pending_tests {
         let reopened = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
         assert!(reopened.cleanup_pending());
         let state: HostState = Arc::new(Mutex::new(reopened));
-        let (status, _, body) = site_api_list(&state, &owner);
+        let registry = UserRegistry::new(&owner, 1);
+        let account = registry
+            .get(&owner.public.awe_id.to_hex())
+            .expect("founder account")
+            .clone();
+        let (status, _, body) = site_api_list(&state, &owner, &account);
         assert_eq!(status, "500 Internal Server Error");
         let response: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(response["cleanup_pending"], true);
