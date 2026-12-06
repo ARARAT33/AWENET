@@ -3035,6 +3035,11 @@ mod tests {
             Err(NetworkControlError::InvalidCheckpoint)
         ));
 
+        // The preceding timestamp-regression case intentionally left an
+        // invalid snapshot on disk. Restore the current valid Founder
+        // snapshot before testing recovery from the independent marker.
+        save(&snapshot_path, &updated, &founder).unwrap();
+
         fs::remove_file(&checkpoint_path).unwrap();
         let recovered_from_marker = load_verified_with_checkpoint(
             &snapshot_path,
