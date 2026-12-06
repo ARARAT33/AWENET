@@ -217,7 +217,10 @@ fn load_node_network_control_for_app(
                     Ok(control) => Ok((control, trusted_key, true)),
                     Err(
                         NetworkControlError::CheckpointMissing
-                        | NetworkControlError::CheckpointBootstrapConsumed,
+                        | NetworkControlError::CheckpointBootstrapConsumed
+                        | NetworkControlError::StaleSnapshot
+                        | NetworkControlError::SnapshotEquivocation
+                        | NetworkControlError::TimestampWentBackwards,
                     ) => {
                         network_control::validate_checkpoint_anchors(
                             checkpoint_path,
@@ -226,7 +229,7 @@ fn load_node_network_control_for_app(
                         )
                         .map_err(anyhow::Error::msg)?;
                         eprintln!(
-                            "AWENET follower waiting for its first durable Founder Network Control snapshot on stream 204; topology and registry-dependent APIs return HTTP 503"
+                            "AWENET follower waiting for a current durable Founder Network Control snapshot on stream 204; topology and registry-dependent APIs return HTTP 503"
                         );
                         Ok((
                             NetworkControlPlane::bootstrap_pending(&trusted_key, now_unix()),
