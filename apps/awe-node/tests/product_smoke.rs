@@ -3152,8 +3152,8 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
         );
         assert!(
             pending_users.starts_with("HTTP/1.1 503 Service Unavailable")
-                && pending_users.contains("user_registry_bootstrap_pending"),
-            "follower user APIs must fail closed before first Founder snapshot: {pending_users}"
+                && pending_users.contains("network_control_bootstrap_pending"),
+            "follower user APIs must remain unavailable until the pinned Founder Network Control snapshot is applied: {pending_users}"
         );
         let pending_topology = request_raw(
             &follower_ui,
