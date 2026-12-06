@@ -247,11 +247,18 @@ impl VerifiedNetworkControlSnapshot {
 
 impl NetworkControlPlane {
     pub fn new(founder: &Identity, at_unix: u64) -> Self {
-        let founder_awe_id = founder.public.awe_id.to_hex();
+        Self::bootstrap_pending(&founder.public.public_key, at_unix)
+    }
+
+    /// Creates a non-persistable, empty admission state from an out-of-band
+    /// pinned Founder key. It is used only while a follower awaits its first
+    /// Founder-signed Network Control snapshot.
+    pub fn bootstrap_pending(trusted_founder_public_key: &[u8; 32], at_unix: u64) -> Self {
+        let founder_awe_id = AweId::from_public_key(trusted_founder_public_key).to_hex();
         Self {
             version: NETWORK_CONTROL_VERSION,
             founder_awe_id: founder_awe_id.clone(),
-            founder_public_key: founder.public.public_key,
+            founder_public_key: *trusted_founder_public_key,
             sequence: 0,
             updated_at_unix: at_unix,
             last_actor_awe_id: Some(founder_awe_id),
@@ -411,6 +418,107 @@ impl NetworkControlPlane {
             local_node_identity,
             Some((snapshot_path, snapshot_bytes)),
         )
+    }
+
+    /// Applies the first P2P snapshot to a follower that has only a pinned
+    /// Founder key. Existing Node-signed anchors remain authoritative: a
+    /// marker-only or checkpoint-only installation can recover, while stale
+    /// and same-sequence conflicting Founder snapshots are rejected.
+    pub fn bootstrap_from_snapshot_bytes(
+        &mut self,
+        snapshot_path: &Path,
+        snapshot_bytes: &[u8],
+        checkpoint_path: &Path,
+        trusted_founder_public_key: &[u8; 32],
+        local_node_identity: &Identity,
+    ) -> Result<bool, NetworkControlError> {
+        let candidate = load_verified_snapshot_bytes(snapshot_bytes, trusted_founder_public_key)?;
+        let candidate_control = candidate.control;
+        let digest = candidate.digest;
+        candidate_control.validate()?;
+        if candidate_control.founder_public_key != *trusted_founder_public_key
+            || candidate_control.founder_awe_id
+                != AweId::from_public_key(trusted_founder_public_key).to_hex()
+        {
+            return Err(NetworkControlError::WrongFounder);
+        }
+
+        let marker_path = checkpoint_path.with_extension("bootstrap.json");
+        if snapshot_path == checkpoint_path
+            || snapshot_path == marker_path.as_path()
+            || checkpoint_path == marker_path.as_path()
+        {
+            return Err(NetworkControlError::InvalidCheckpoint);
+        }
+
+        let marker = load_bootstrap_marker(
+            &marker_path,
+            trusted_founder_public_key,
+            local_node_identity,
+        )?;
+        let checkpoint = load_checkpoint(
+            checkpoint_path,
+            trusted_founder_public_key,
+            local_node_identity,
+        )?;
+        let high_water = if let Some(checkpoint) = checkpoint.as_ref() {
+            Some(checkpoint_high_water(checkpoint, marker.as_ref())?)
+        } else {
+            marker.as_ref().map(|value| {
+                (value.sequence, value.updated_at_unix, value.snapshot_digest)
+            })
+        };
+
+        if let Some((high_sequence, high_updated_at, high_digest)) = high_water {
+            if candidate_control.sequence < high_sequence {
+                return Err(NetworkControlError::StaleSnapshot);
+            }
+            if candidate_control.sequence == high_sequence
+                && (digest != high_digest || candidate_control.updated_at_unix != high_updated_at)
+            {
+                return Err(NetworkControlError::SnapshotEquivocation);
+            }
+            if candidate_control.updated_at_unix < high_updated_at {
+                return Err(NetworkControlError::TimestampWentBackwards);
+            }
+        }
+
+        let marker_matches = marker.as_ref().is_some_and(|value| {
+            value.version == NETWORK_CONTROL_BOOTSTRAP_MARKER_VERSION
+                && value.sequence == candidate_control.sequence
+                && value.updated_at_unix == candidate_control.updated_at_unix
+                && value.snapshot_digest == digest
+        });
+        let checkpoint_matches = checkpoint.as_ref().is_some_and(|value| {
+            value.sequence == candidate_control.sequence
+                && value.updated_at_unix == candidate_control.updated_at_unix
+                && value.snapshot_digest == digest
+        });
+
+        // The local marker is the first durable high-water value. If a crash
+        // follows, the same or a newer Founder snapshot can safely resume.
+        if !marker_matches {
+            save_bootstrap_marker(
+                &marker_path,
+                &candidate_control,
+                &digest,
+                local_node_identity,
+            )?;
+        }
+        crate::storage::save_manifest(snapshot_path, snapshot_bytes)
+            .map_err(|error| NetworkControlError::Io(error.to_string()))?;
+        if !checkpoint_matches {
+            save_checkpoint(
+                checkpoint_path,
+                &candidate_control,
+                &digest,
+                local_node_identity,
+            )?;
+        }
+
+        let changed = candidate_control != *self;
+        *self = candidate_control;
+        Ok(changed)
     }
 
     fn replace_with_verified_snapshot_and_checkpoint_inner(
@@ -1426,9 +1534,8 @@ pub fn load_verified_snapshot(
 
 /// Loads a Founder snapshot while enforcing a Node-local, signed monotonic checkpoint.
 ///
-/// Every follower must explicitly opt into its first checkpoint bootstrap,
-/// including sequence-zero installations. Once the checkpoint exists, a
-/// missing checkpoint always fails closed.
+/// A valid Node-signed bootstrap marker can recover a missing checkpoint only
+/// when the Founder snapshot proves the same high-water sequence and digest.
 pub fn load_verified_with_checkpoint(
     path: &Path,
     checkpoint_path: &Path,
@@ -1451,22 +1558,17 @@ pub fn load_verified_with_checkpoint(
     )?;
 
     // The checkpoint and marker are independent, Node-signed copies of the
-    // accepted high-water value. Updating the marker first means a crash
-    // between the two atomic writes leaves one newer trustworthy anchor.
+    // accepted high-water value. Either valid anchor can recover the other
+    // after an interrupted atomic write.
     let (high_sequence, high_updated_at, high_digest) =
         if let Some(checkpoint) = checkpoint.as_ref() {
             checkpoint_high_water(checkpoint, marker.as_ref())?
+        } else if let Some(marker) = marker.as_ref() {
+            (marker.sequence, marker.updated_at_unix, marker.snapshot_digest)
         } else {
-            // A consumed marker without its checkpoint is not permission to
-            // silently recreate state.
-            if marker.is_some() {
-                return Err(NetworkControlError::CheckpointBootstrapConsumed);
-            }
             if !allow_checkpoint_bootstrap {
                 return Err(NetworkControlError::CheckpointMissing);
             }
-            // Persist the high-water marker first. If checkpoint creation is
-            // interrupted, the next startup refuses an implicit re-bootstrap.
             save_bootstrap_marker(
                 &marker_path,
                 &control,
@@ -1527,6 +1629,31 @@ pub fn load_verified_with_checkpoint(
     }
 
     Ok(control)
+}
+
+/// Validates any existing Node-signed follower anchors without requiring the
+/// Founder snapshot file to be present. A missing anchor is recoverable from
+/// the other valid anchor; corrupt or differently-owned anchors fail closed.
+pub fn validate_checkpoint_anchors(
+    checkpoint_path: &Path,
+    trusted_founder_public_key: &[u8; 32],
+    local_node_identity: &Identity,
+) -> Result<(), NetworkControlError> {
+    let marker_path = checkpoint_path.with_extension("bootstrap.json");
+    let marker = load_bootstrap_marker(
+        &marker_path,
+        trusted_founder_public_key,
+        local_node_identity,
+    )?;
+    let checkpoint = load_checkpoint(
+        checkpoint_path,
+        trusted_founder_public_key,
+        local_node_identity,
+    )?;
+    if let Some(checkpoint) = checkpoint.as_ref() {
+        let _ = checkpoint_high_water(checkpoint, marker.as_ref())?;
+    }
+    Ok(())
 }
 
 /// Creates the first snapshot only when the path is absent. Existing corrupt
@@ -2890,16 +3017,16 @@ mod tests {
         ));
 
         fs::remove_file(&checkpoint_path).unwrap();
-        assert!(matches!(
-            load_verified_with_checkpoint(
-                &snapshot_path,
-                &checkpoint_path,
-                &founder.public.public_key,
-                &follower,
-                true,
-            ),
-            Err(NetworkControlError::CheckpointBootstrapConsumed)
-        ));
+        let recovered_from_marker = load_verified_with_checkpoint(
+            &snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            false,
+        )
+        .unwrap();
+        assert_eq!(recovered_from_marker.sequence(), 1);
+        assert!(checkpoint_path.exists());
 
         fs::write(&checkpoint_path, b"{corrupt").unwrap();
         assert!(load_verified_with_checkpoint(
@@ -2912,6 +3039,148 @@ mod tests {
         .is_err());
 
         let _ = fs::remove_file(snapshot_path);
+        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(marker_path);
+    }
+
+    #[test]
+    fn first_p2p_snapshot_bootstrap_creates_durable_anchors_and_reloads() {
+        let founder = identity("p2p-network-bootstrap-founder");
+        let follower = identity("p2p-network-bootstrap-follower");
+        let founder_snapshot_path = temporary_path("p2p-network-founder-snapshot");
+        let follower_snapshot_path = temporary_path("p2p-network-follower-snapshot");
+        let checkpoint_path = temporary_path("p2p-network-follower-checkpoint");
+        let marker_path = checkpoint_path.with_extension("bootstrap.json");
+
+        let mut founder_control = NetworkControlPlane::new(&founder, 100);
+        apply(
+            &mut founder_control,
+            &founder,
+            NetworkAction::CreateCentre {
+                centre_id: "dc-p2p-bootstrap".into(),
+            },
+            101,
+        )
+        .unwrap();
+        save(&founder_snapshot_path, &founder_control, &founder).unwrap();
+        let snapshot_bytes = fs::read(&founder_snapshot_path).unwrap();
+
+        let mut pending =
+            NetworkControlPlane::bootstrap_pending(&founder.public.public_key, 99);
+        assert!(pending.is_trusted_founder(
+            founder.public.awe_id.as_bytes(),
+            &founder.public.public_key
+        ));
+        assert!(!pending.is_node_admitted(
+            &follower.public.awe_id.to_hex(),
+            &follower.public.public_key
+        ));
+        assert!(pending
+            .bootstrap_from_snapshot_bytes(
+                &follower_snapshot_path,
+                &snapshot_bytes,
+                &checkpoint_path,
+                &founder.public.public_key,
+                &follower,
+            )
+            .unwrap());
+        assert_eq!(pending.sequence(), 1);
+        assert!(follower_snapshot_path.exists());
+        assert!(checkpoint_path.exists());
+        assert!(marker_path.exists());
+
+        let restored = load_verified_with_checkpoint(
+            &follower_snapshot_path,
+            &checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            false,
+        )
+        .unwrap();
+        assert_eq!(restored, pending);
+
+        let _ = fs::remove_file(founder_snapshot_path);
+        let _ = fs::remove_file(follower_snapshot_path);
+        let _ = fs::remove_file(checkpoint_path);
+        let _ = fs::remove_file(marker_path);
+    }
+
+    #[test]
+    fn first_p2p_snapshot_bootstrap_recovers_marker_only_and_rejects_rollback() {
+        let founder = identity("p2p-network-marker-founder");
+        let follower = identity("p2p-network-marker-follower");
+        let founder_snapshot_path = temporary_path("p2p-network-marker-founder-snapshot");
+        let follower_snapshot_path = temporary_path("p2p-network-marker-follower-snapshot");
+        let checkpoint_path = temporary_path("p2p-network-marker-checkpoint");
+        let marker_path = checkpoint_path.with_extension("bootstrap.json");
+
+        let initial = NetworkControlPlane::new(&founder, 100);
+        let mut newer = initial.clone();
+        apply(
+            &mut newer,
+            &founder,
+            NetworkAction::CreateCentre {
+                centre_id: "dc-p2p-marker-newer".into(),
+            },
+            101,
+        )
+        .unwrap();
+        save(&founder_snapshot_path, &newer, &founder).unwrap();
+        let newer_bytes = fs::read(&founder_snapshot_path).unwrap();
+        let newer_verified =
+            load_verified_snapshot_bytes(&newer_bytes, &founder.public.public_key).unwrap();
+        save_bootstrap_marker(
+            &marker_path,
+            newer_verified.control(),
+            &newer_verified.digest(),
+            &follower,
+        )
+        .unwrap();
+
+        let mut pending =
+            NetworkControlPlane::bootstrap_pending(&founder.public.public_key, 99);
+        assert!(pending
+            .bootstrap_from_snapshot_bytes(
+                &follower_snapshot_path,
+                &newer_bytes,
+                &checkpoint_path,
+                &founder.public.public_key,
+                &follower,
+            )
+            .unwrap());
+        assert!(checkpoint_path.exists());
+        assert_eq!(
+            load_verified_with_checkpoint(
+                &follower_snapshot_path,
+                &checkpoint_path,
+                &founder.public.public_key,
+                &follower,
+                false,
+            )
+            .unwrap()
+            .sequence(),
+            1
+        );
+
+        let older_bytes = {
+            save(&founder_snapshot_path, &initial, &founder).unwrap();
+            fs::read(&founder_snapshot_path).unwrap()
+        };
+        let mut another_pending =
+            NetworkControlPlane::bootstrap_pending(&founder.public.public_key, 99);
+        assert!(matches!(
+            another_pending.bootstrap_from_snapshot_bytes(
+                &temporary_path("p2p-network-marker-stale-snapshot"),
+                &older_bytes,
+                &checkpoint_path,
+                &founder.public.public_key,
+                &follower,
+            ),
+            Err(NetworkControlError::StaleSnapshot)
+        ));
+
+        let _ = fs::remove_file(founder_snapshot_path);
+        let _ = fs::remove_file(follower_snapshot_path);
         let _ = fs::remove_file(checkpoint_path);
         let _ = fs::remove_file(marker_path);
     }
