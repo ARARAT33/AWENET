@@ -2907,7 +2907,7 @@ fn product_runtime_follower_uses_pinned_founder_snapshot_and_hot_reloads() {
         let pending_topology = request_raw(
             &replay_ui_addr,
             &format!(
-                "GET /api/network/control HTTP/1.1\\r\\nHost: {replay_ui_addr}\\r\\nConnection: close\\r\\n\\r\\n"
+                "GET /api/network/control HTTP/1.1\r\nHost: {replay_ui_addr}\r\nConnection: close\r\n\r\n"
             ),
         );
         assert!(
@@ -2918,7 +2918,7 @@ fn product_runtime_follower_uses_pinned_founder_snapshot_and_hot_reloads() {
         let pending_users = request_raw(
             &replay_ui_addr,
             &format!(
-                "GET /api/users HTTP/1.1\\r\\nHost: {replay_ui_addr}\\r\\nConnection: close\\r\\n\\r\\n"
+                "GET /api/users HTTP/1.1\r\nHost: {replay_ui_addr}\r\nConnection: close\r\n\r\n"
             ),
         );
         assert!(
