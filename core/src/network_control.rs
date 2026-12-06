@@ -464,9 +464,9 @@ impl NetworkControlPlane {
         let high_water = if let Some(checkpoint) = checkpoint.as_ref() {
             Some(checkpoint_high_water(checkpoint, marker.as_ref())?)
         } else {
-            marker.as_ref().map(|value| {
-                (value.sequence, value.updated_at_unix, value.snapshot_digest)
-            })
+            marker
+                .as_ref()
+                .map(|value| (value.sequence, value.updated_at_unix, value.snapshot_digest))
         };
 
         if let Some((high_sequence, high_updated_at, high_digest)) = high_water {
@@ -1564,7 +1564,11 @@ pub fn load_verified_with_checkpoint(
         if let Some(checkpoint) = checkpoint.as_ref() {
             checkpoint_high_water(checkpoint, marker.as_ref())?
         } else if let Some(marker) = marker.as_ref() {
-            (marker.sequence, marker.updated_at_unix, marker.snapshot_digest)
+            (
+                marker.sequence,
+                marker.updated_at_unix,
+                marker.snapshot_digest,
+            )
         } else {
             if !allow_checkpoint_bootstrap {
                 return Err(NetworkControlError::CheckpointMissing);
@@ -3065,12 +3069,9 @@ mod tests {
         save(&founder_snapshot_path, &founder_control, &founder).unwrap();
         let snapshot_bytes = fs::read(&founder_snapshot_path).unwrap();
 
-        let mut pending =
-            NetworkControlPlane::bootstrap_pending(&founder.public.public_key, 99);
-        assert!(pending.is_trusted_founder(
-            founder.public.awe_id.as_bytes(),
-            &founder.public.public_key
-        ));
+        let mut pending = NetworkControlPlane::bootstrap_pending(&founder.public.public_key, 99);
+        assert!(pending
+            .is_trusted_founder(founder.public.awe_id.as_bytes(), &founder.public.public_key));
         assert!(!pending.is_node_admitted(
             &follower.public.awe_id.to_hex(),
             &follower.public.public_key
@@ -3137,8 +3138,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut pending =
-            NetworkControlPlane::bootstrap_pending(&founder.public.public_key, 99);
+        let mut pending = NetworkControlPlane::bootstrap_pending(&founder.public.public_key, 99);
         assert!(pending
             .bootstrap_from_snapshot_bytes(
                 &follower_snapshot_path,
