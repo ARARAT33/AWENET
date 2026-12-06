@@ -99,6 +99,7 @@ type UserRegistryReplicaState = Arc<Mutex<Option<UserRegistryReplica>>>;
 type UserRegistryReadyState = Arc<AtomicBool>;
 type UserLoginState = Arc<Mutex<UserLogin>>;
 type NetworkControlState = Arc<Mutex<NetworkControlPlane>>;
+type NetworkControlReadyState = Arc<AtomicBool>;
 type NetworkControlSyncAcks = Arc<Mutex<network_control_sync::SnapshotAckTracker>>;
 type UserRegistrySyncAcks = Arc<Mutex<network_control_sync::SnapshotAckTracker>>;
 type HostState = Arc<Mutex<AweHost>>;
@@ -153,9 +154,6 @@ fn load_node_network_control(
         Ok(value) => {
             let trusted_key = parse_network_founder_public_key(&value)?;
             if trusted_key == local_identity.public.public_key {
-                // An explicitly pinned copy of this Node's own key is still
-                // local-Founder mode, not follower mode. Verify/create the
-                // Founder store without enrolling a follower checkpoint.
                 let control = network_control::load_or_create(path, local_identity, now_unix())
                     .map_err(anyhow::Error::msg)?;
                 return Ok((control, trusted_key));
@@ -181,6 +179,87 @@ fn load_node_network_control(
             let control = network_control::load_or_create(path, local_identity, now_unix())
                 .map_err(anyhow::Error::msg)?;
             Ok((control, trusted_key))
+        }
+        Err(env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("AWE_NETWORK_FOUNDER_PUBLIC_KEY must be valid UTF-8")
+        }
+    }
+}
+
+fn load_node_network_control_for_app(
+    path: &std::path::Path,
+    checkpoint_path: &std::path::Path,
+    local_identity: &Identity,
+) -> Result<(NetworkControlPlane, [u8; 32], bool)> {
+    match env::var("AWE_NETWORK_FOUNDER_PUBLIC_KEY") {
+        Ok(value) => {
+            let trusted_key = parse_network_founder_public_key(&value)?;
+            if trusted_key == local_identity.public.public_key {
+                let control = network_control::load_or_create(path, local_identity, now_unix())
+                    .map_err(anyhow::Error::msg)?;
+                return Ok((control, trusted_key, true));
+            }
+
+            let allow_checkpoint_bootstrap = network_checkpoint_bootstrap_enabled();
+            if allow_checkpoint_bootstrap {
+                eprintln!(
+                    "WARNING: AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP is enabled; unset it after this verified startup"
+                );
+            }
+            match fs::symlink_metadata(path) {
+                Ok(_) => match network_control::load_verified_with_checkpoint(
+                    path,
+                    checkpoint_path,
+                    &trusted_key,
+                    local_identity,
+                    allow_checkpoint_bootstrap,
+                ) {
+                    Ok(control) => Ok((control, trusted_key, true)),
+                    Err(
+                        NetworkControlError::CheckpointMissing
+                        | NetworkControlError::CheckpointBootstrapConsumed,
+                    ) => {
+                        network_control::validate_checkpoint_anchors(
+                            checkpoint_path,
+                            &trusted_key,
+                            local_identity,
+                        )
+                        .map_err(anyhow::Error::msg)?;
+                        eprintln!(
+                            "AWENET follower waiting for its first durable Founder Network Control snapshot on stream 204; topology and registry-dependent APIs return HTTP 503"
+                        );
+                        Ok((
+                            NetworkControlPlane::bootstrap_pending(&trusted_key, now_unix()),
+                            trusted_key,
+                            false,
+                        ))
+                    }
+                    Err(error) => Err(anyhow::Error::msg(error)),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    network_control::validate_checkpoint_anchors(
+                        checkpoint_path,
+                        &trusted_key,
+                        local_identity,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    eprintln!(
+                        "AWENET follower has no local Network Control snapshot; waiting for the pinned Founder on stream 204"
+                    );
+                    Ok((
+                        NetworkControlPlane::bootstrap_pending(&trusted_key, now_unix()),
+                        trusted_key,
+                        false,
+                    ))
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        Err(env::VarError::NotPresent) => {
+            let trusted_key = local_identity.public.public_key;
+            let control = network_control::load_or_create(path, local_identity, now_unix())
+                .map_err(anyhow::Error::msg)?;
+            Ok((control, trusted_key, true))
         }
         Err(env::VarError::NotUnicode(_)) => {
             anyhow::bail!("AWE_NETWORK_FOUNDER_PUBLIC_KEY must be valid UTF-8")
@@ -219,6 +298,7 @@ struct NetworkControlSnapshotApplyContext<'a> {
     trusted_founder_public_key: &'a [u8; 32],
     local_node_identity: &'a Identity,
     control: &'a NetworkControlState,
+    ready: &'a NetworkControlReadyState,
 }
 
 fn apply_network_control_snapshot_bytes(
@@ -239,6 +319,23 @@ fn apply_network_control_snapshot_bytes(
         .control
         .lock()
         .map_err(|_| anyhow::anyhow!("network control state lock is poisoned"))?;
+    if !context.ready.load(Ordering::Acquire) {
+        let applied = active
+            .bootstrap_from_snapshot_bytes(
+                context.path,
+                bytes,
+                context.checkpoint_path,
+                context.trusted_founder_public_key,
+                context.local_node_identity,
+            )
+            .map_err(anyhow::Error::msg)?;
+        context.ready.store(true, Ordering::Release);
+        eprintln!(
+            "AWENET follower completed first Founder Network Control bootstrap at sequence {}",
+            active.sequence()
+        );
+        return Ok(applied);
+    }
     active
         .replace_with_verified_snapshot_and_checkpoint_from_bytes(
             context.path,
@@ -892,6 +989,7 @@ struct UiState {
     user_registry_path: PathBuf,
     user_login: UserLoginState,
     network_control: NetworkControlState,
+    network_control_ready: NetworkControlReadyState,
     network_control_path: PathBuf,
     economy: economy_api::EconomyState,
     economy_path: PathBuf,
@@ -2080,6 +2178,10 @@ fn site_file_response(host: &HostState, id: &str, requested: &str) -> Vec<u8> {
     }
 }
 
+fn network_control_required_route(path: &str) -> bool {
+    path == "/api/network/control" || path == "/api/network/topology"
+}
+
 fn user_registry_required_route(method: &str, path: &str) -> bool {
     path.starts_with("/api/auth/")
         || path == "/api/users"
@@ -2113,6 +2215,7 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
         user_registry_path,
         user_login,
         network_control,
+        network_control_ready,
         network_control_path,
         economy,
         economy_path,
@@ -2143,6 +2246,16 @@ async fn serve_ui(mut stream: tokio::net::TcpStream, state: UiState) -> Result<(
     let method = parts.next().unwrap_or("GET");
     let target = parts.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/");
+    if !network_control_ready.load(Ordering::Acquire)
+        && (network_control_required_route(path) || user_registry_required_route(method, path))
+    {
+        return write_json_error(
+            &mut stream,
+            "503 Service Unavailable",
+            "network_control_bootstrap_pending",
+        )
+        .await;
+    }
     if !user_registry_ready.load(Ordering::Acquire) && user_registry_required_route(method, path) {
         return write_json_error(
             &mut stream,
@@ -4757,18 +4870,22 @@ async fn run_product() -> Result<()> {
     let network_control_path = data_dir.join("network-control.json");
     let network_control_checkpoint_path = data_dir.join("network-control.checkpoint.json");
     let enforce_peer_admission = peer_admission_enforcement_enabled();
-    let (network_control, trusted_founder_public_key) = if enforce_peer_admission {
-        load_node_network_control(
-            &network_control_path,
-            &network_control_checkpoint_path,
-            &identity,
-        )?
-    } else {
-        let control = network_control::load_or_create(&network_control_path, &identity, now_unix())
-            .map_err(anyhow::Error::msg)?;
-        (control, identity.public.public_key)
-    };
+    let (network_control, trusted_founder_public_key, network_control_is_ready) =
+        if enforce_peer_admission {
+            load_node_network_control_for_app(
+                &network_control_path,
+                &network_control_checkpoint_path,
+                &identity,
+            )?
+        } else {
+            let control =
+                network_control::load_or_create(&network_control_path, &identity, now_unix())
+                    .map_err(anyhow::Error::msg)?;
+            (control, identity.public.public_key, true)
+        };
     let network_control_state: NetworkControlState = Arc::new(Mutex::new(network_control));
+    let network_control_ready_state: NetworkControlReadyState =
+        Arc::new(AtomicBool::new(network_control_is_ready));
 
     let (user_registry, user_registry_replica, user_registry_is_ready) = if enforce_peer_admission
         && trusted_founder_public_key != identity.public.public_key
@@ -5202,6 +5319,7 @@ async fn run_product() -> Result<()> {
     let dispatcher_verifier_side = verifier_side_state.clone();
     let dispatcher_marketplace_catalog = remote_catalog_state.clone();
     let dispatcher_network_control = network_control_state.clone();
+    let dispatcher_network_control_ready = network_control_ready_state.clone();
     let dispatcher_network_control_path = network_control_path.clone();
     let dispatcher_network_control_checkpoint_path = network_control_checkpoint_path.clone();
     let dispatcher_user_registry = user_registry_state.clone();
@@ -5418,6 +5536,7 @@ async fn run_product() -> Result<()> {
                                     let trusted_key = dispatcher_trusted_founder_public_key;
                                     let local_identity = dispatcher_node.identity.clone();
                                     let active_control = dispatcher_network_control.clone();
+                                    let ready = dispatcher_network_control_ready.clone();
                                     let bytes = completed.bytes;
                                     let applied = tokio::task::spawn_blocking(move || {
                                         apply_network_control_snapshot_bytes(
@@ -5427,6 +5546,7 @@ async fn run_product() -> Result<()> {
                                                 trusted_founder_public_key: &trusted_key,
                                                 local_node_identity: local_identity.as_ref(),
                                                 control: &active_control,
+                                                ready: &ready,
                                             },
                                             sequence,
                                             snapshot_digest,
@@ -6086,6 +6206,7 @@ async fn run_product() -> Result<()> {
             let api_user_registry_path = user_registry_path.clone();
             let api_user_login = user_login_state.clone();
             let api_network_control = network_control_state.clone();
+            let api_network_control_ready = network_control_ready_state.clone();
             let api_network_control_path = network_control_path.clone();
             let api_economy = economy_state.clone();
             let api_economy_path = economy_path.clone();
@@ -6118,6 +6239,7 @@ async fn run_product() -> Result<()> {
                         user_registry_path: api_user_registry_path,
                         user_login: api_user_login,
                         network_control: api_network_control,
+                        network_control_ready: api_network_control_ready,
                         network_control_path: api_network_control_path,
                         economy: api_economy,
                         economy_path: api_economy_path,
