@@ -3089,11 +3089,6 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
     let founder_snapshot_path = founder_data.join("network-control.json");
     network_control::save(&founder_snapshot_path, &control, &founder)
         .expect("save initial Founder-signed topology");
-    fs::copy(
-        &founder_snapshot_path,
-        follower_data.join("network-control.json"),
-    )
-    .expect("provision initial pinned Founder snapshot");
     let founder_user_registry_path = founder_data.join("users.json");
     let initial_user_registry = UserRegistry::new(&founder, initial_time);
     user_registry::save(
@@ -3137,7 +3132,6 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
                 "AWE_NETWORK_FOUNDER_PUBLIC_KEY",
                 founder_public_key.as_str(),
             ),
-            ("AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP", "1"),
         ],
     );
 
@@ -3147,6 +3141,10 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
         assert!(
             !follower_data.join("users.json").exists(),
             "follower fixture must start without a pre-seeded User Registry"
+        );
+        assert!(
+            !follower_data.join("network-control.json").exists(),
+            "follower fixture must start without a pre-seeded Network Control snapshot"
         );
         let pending_users = request_raw(
             &follower_ui,
@@ -3162,8 +3160,9 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             &format!("GET /api/network/control HTTP/1.1\r\nHost: {follower_ui}\r\nConnection: close\r\n\r\n"),
         );
         assert!(
-            pending_topology.starts_with("HTTP/1.1 200 OK"),
-            "read-only topology status must remain available during User Registry bootstrap: {pending_topology}"
+            pending_topology.starts_with("HTTP/1.1 503 Service Unavailable")
+                && pending_topology.contains("network_control_bootstrap_pending"),
+            "topology APIs must fail closed until the pinned Founder Network Control snapshot is applied: {pending_topology}"
         );
         let pending_login = post_raw(
             &follower_ui,
@@ -3208,6 +3207,68 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             }
             thread::sleep(Duration::from_millis(100));
         }
+
+        let network_bootstrap_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let response = request_raw(
+                &follower_ui,
+                &format!(
+                    "GET /api/network/control HTTP/1.1\r\nHost: {follower_ui}\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            if response.starts_with("HTTP/1.1 200 OK") {
+                let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
+                let topology: serde_json::Value =
+                    serde_json::from_str(body).expect("bootstrapped follower Network Control JSON");
+                assert_eq!(topology["founder_awe_id"], founder.public.awe_id.to_hex());
+                assert!(
+                    topology["sequence"].as_u64().is_some_and(|sequence| sequence >= 2),
+                    "Founder snapshot must include the initial Data Centre and follower admission: {topology}"
+                );
+                assert!(
+                    topology["topology"]["centres"].get("dc-sync-primary").is_some(),
+                    "Founder-signed topology must contain the admitted Data Centre: {topology}"
+                );
+                break;
+            }
+            assert!(
+                response.starts_with("HTTP/1.1 503 Service Unavailable")
+                    && response.contains("network_control_bootstrap_pending"),
+                "unexpected response while waiting for first Founder Network Control snapshot: {response}"
+            );
+            if Instant::now() >= network_bootstrap_deadline {
+                panic!(
+                    "follower did not bootstrap Network Control over P2P\nFounder log:\n{}\nFollower log:\n{}",
+                    node_log_tail(&founder_log, 4000),
+                    node_log_tail(&follower_log, 4000)
+                );
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+
+        let follower_control_path = follower_data.join("network-control.json");
+        let follower_control_checkpoint_path =
+            follower_data.join("network-control.checkpoint.json");
+        let follower_control_marker_path =
+            follower_control_checkpoint_path.with_extension("bootstrap.json");
+        assert!(
+            follower_control_path.is_file()
+                && follower_control_checkpoint_path.is_file()
+                && follower_control_marker_path.is_file(),
+            "first P2P Network Control bootstrap must persist the snapshot and both local anti-rollback anchors"
+        );
+        let follower_control = network_control::load_verified_with_checkpoint(
+            &follower_control_path,
+            &follower_control_checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            false,
+        )
+        .expect("verify persisted follower Network Control snapshot and anchors");
+        assert!(follower_control.is_node_admitted(
+            &follower.public.awe_id.to_hex(),
+            &follower.public.public_key
+        ));
 
         let registry_bootstrap_deadline = Instant::now() + Duration::from_secs(30);
         loop {
