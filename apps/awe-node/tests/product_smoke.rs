@@ -2894,33 +2894,54 @@ fn product_runtime_follower_uses_pinned_founder_snapshot_and_hot_reloads() {
         );
         child = replay_child;
 
-        let replay_deadline = Instant::now() + Duration::from_secs(10);
-        let mut replay_status = None;
-        while Instant::now() < replay_deadline {
-            if let Some(status) = child.try_wait().expect("poll replay follower process") {
-                replay_status = Some(status);
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        let replay_status =
-            replay_status.expect("restarted follower must fail closed on a stale snapshot");
+        let replay_ui_addr = format!("127.0.0.1:{replay_ui_port}");
+        wait_for_health(&replay_ui_addr);
         assert!(
-            !replay_status.success(),
-            "restarted follower unexpectedly accepted a stale Founder snapshot"
+            child.try_wait().expect("poll replay follower process").is_none(),
+            "follower should remain alive in fail-closed bootstrap-pending mode"
         );
 
-        let log_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < log_deadline
-            && !node_log_tail(&replay_log, 4000)
-                .contains("network control snapshot is older than the active snapshot")
-        {
-            thread::sleep(Duration::from_millis(25));
-        }
+        let pending_topology = request_raw(
+            &replay_ui_addr,
+            &format!(
+                "GET /api/network/control HTTP/1.1\\r\\nHost: {replay_ui_addr}\\r\\nConnection: close\\r\\n\\r\\n"
+            ),
+        );
+        assert!(
+            pending_topology.starts_with("HTTP/1.1 503 Service Unavailable")
+                && pending_topology.contains("network_control_bootstrap_pending"),
+            "a stale local snapshot must never be served as active topology: {pending_topology}"
+        );
+        let pending_users = request_raw(
+            &replay_ui_addr,
+            &format!(
+                "GET /api/users HTTP/1.1\\r\\nHost: {replay_ui_addr}\\r\\nConnection: close\\r\\n\\r\\n"
+            ),
+        );
+        assert!(
+            pending_users.starts_with("HTTP/1.1 503 Service Unavailable")
+                && pending_users.contains("network_control_bootstrap_pending"),
+            "registry APIs must remain unavailable while the stale topology is being repaired: {pending_users}"
+        );
+
+        let checkpoint_payload: serde_json::Value = serde_json::from_slice(
+            &fs::read(&checkpoint_path).expect("read preserved follower checkpoint"),
+        )
+        .expect("checkpoint envelope JSON");
+        let checkpoint_payload: serde_json::Value = serde_json::from_str(
+            checkpoint_payload["payload"].as_str().expect("checkpoint payload string"),
+        )
+        .expect("checkpoint payload JSON");
+        assert_eq!(
+            checkpoint_payload["sequence"].as_u64(),
+            Some(1),
+            "stale snapshot recovery must preserve the existing high-water checkpoint"
+        );
+
         assert!(
             node_log_tail(&replay_log, 4000)
-                .contains("network control snapshot is older than the active snapshot"),
-            "follower must report the rollback rejection; output: {}",
+                .contains("waiting for a current durable Founder Network Control snapshot"),
+            "follower must report that it is waiting for a current Founder snapshot; output: {}",
             node_log_tail(&replay_log, 4000)
         );
     }));
