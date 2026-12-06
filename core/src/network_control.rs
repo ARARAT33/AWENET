@@ -463,10 +463,13 @@ impl NetworkControlPlane {
         )?;
         let high_water = if let Some(checkpoint) = checkpoint.as_ref() {
             Some(checkpoint_high_water(checkpoint, marker.as_ref())?)
+        } else if let Some(marker) = marker.as_ref() {
+            if marker.version != NETWORK_CONTROL_BOOTSTRAP_MARKER_VERSION {
+                return Err(NetworkControlError::CheckpointBootstrapConsumed);
+            }
+            Some((marker.sequence, marker.updated_at_unix, marker.snapshot_digest))
         } else {
-            marker
-                .as_ref()
-                .map(|value| (value.sequence, value.updated_at_unix, value.snapshot_digest))
+            None
         };
 
         if let Some((high_sequence, high_updated_at, high_digest)) = high_water {
@@ -1564,6 +1567,9 @@ pub fn load_verified_with_checkpoint(
         if let Some(checkpoint) = checkpoint.as_ref() {
             checkpoint_high_water(checkpoint, marker.as_ref())?
         } else if let Some(marker) = marker.as_ref() {
+            if marker.version != NETWORK_CONTROL_BOOTSTRAP_MARKER_VERSION {
+                return Err(NetworkControlError::CheckpointBootstrapConsumed);
+            }
             (
                 marker.sequence,
                 marker.updated_at_unix,
@@ -1656,6 +1662,11 @@ pub fn validate_checkpoint_anchors(
     )?;
     if let Some(checkpoint) = checkpoint.as_ref() {
         let _ = checkpoint_high_water(checkpoint, marker.as_ref())?;
+    } else if marker
+        .as_ref()
+        .is_some_and(|value| value.version != NETWORK_CONTROL_BOOTSTRAP_MARKER_VERSION)
+    {
+        return Err(NetworkControlError::CheckpointBootstrapConsumed);
     }
     Ok(())
 }
