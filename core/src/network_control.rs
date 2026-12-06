@@ -467,7 +467,11 @@ impl NetworkControlPlane {
             if marker.version != NETWORK_CONTROL_BOOTSTRAP_MARKER_VERSION {
                 return Err(NetworkControlError::CheckpointBootstrapConsumed);
             }
-            Some((marker.sequence, marker.updated_at_unix, marker.snapshot_digest))
+            Some((
+                marker.sequence,
+                marker.updated_at_unix,
+                marker.snapshot_digest,
+            ))
         } else {
             None
         };
