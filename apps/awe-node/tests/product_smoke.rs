@@ -3226,7 +3226,9 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
                     "Founder snapshot must include the initial Data Centre and follower admission: {topology}"
                 );
                 assert!(
-                    topology["topology"]["centres"].get("dc-sync-primary").is_some(),
+                    topology["topology"]["centres"]
+                        .get("dc-sync-primary")
+                        .is_some(),
                     "Founder-signed topology must contain the admitted Data Centre: {topology}"
                 );
                 break;
