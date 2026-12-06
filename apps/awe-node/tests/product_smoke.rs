@@ -2897,7 +2897,10 @@ fn product_runtime_follower_uses_pinned_founder_snapshot_and_hot_reloads() {
         let replay_ui_addr = format!("127.0.0.1:{replay_ui_port}");
         wait_for_health(&replay_ui_addr);
         assert!(
-            child.try_wait().expect("poll replay follower process").is_none(),
+            child
+                .try_wait()
+                .expect("poll replay follower process")
+                .is_none(),
             "follower should remain alive in fail-closed bootstrap-pending mode"
         );
 
@@ -2929,7 +2932,9 @@ fn product_runtime_follower_uses_pinned_founder_snapshot_and_hot_reloads() {
         )
         .expect("checkpoint envelope JSON");
         let checkpoint_payload: serde_json::Value = serde_json::from_str(
-            checkpoint_payload["payload"].as_str().expect("checkpoint payload string"),
+            checkpoint_payload["payload"]
+                .as_str()
+                .expect("checkpoint payload string"),
         )
         .expect("checkpoint payload JSON");
         assert_eq!(
