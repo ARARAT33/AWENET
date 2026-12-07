@@ -773,7 +773,8 @@ fn spawn_network_control_sync_loop(
             let read_path = snapshot_path.clone();
             let founder_public_key = node.identity.public.public_key;
             let loaded = tokio::task::spawn_blocking(move || -> Result<_> {
-                let bytes = fs::read(read_path)?;
+                let bytes = network_control::read_snapshot_bytes(&read_path)
+                    .map_err(anyhow::Error::msg)?;
                 let snapshot =
                     network_control::load_verified_snapshot_bytes(&bytes, &founder_public_key)
                         .map_err(anyhow::Error::msg)?;
