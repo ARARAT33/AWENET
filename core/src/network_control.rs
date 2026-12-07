@@ -1449,10 +1449,10 @@ pub fn load(path: &Path, founder: &Identity) -> Result<NetworkControlPlane, Netw
     Ok(control)
 }
 
-fn load_verified_snapshot_data(
-    path: &Path,
-    trusted_founder_public_key: &[u8; 32],
-) -> Result<(NetworkControlPlane, [u8; 32]), NetworkControlError> {
+/// Reads a Founder-signed Network Control snapshot with the same bound used
+/// by verification and persistence. Metadata is checked first, and the actual
+/// read is capped at limit + 1 so concurrent file growth is detected.
+pub fn read_snapshot_bytes(path: &Path) -> Result<Vec<u8>, NetworkControlError> {
     let file = File::open(path).map_err(|error| NetworkControlError::Io(error.to_string()))?;
     let size = file
         .metadata()
@@ -1465,6 +1465,17 @@ fn load_verified_snapshot_data(
     file.take(MAX_NETWORK_CONTROL_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| NetworkControlError::Io(error.to_string()))?;
+    if bytes.len() as u64 > MAX_NETWORK_CONTROL_FILE_BYTES {
+        return Err(NetworkControlError::StoreTooLarge);
+    }
+    Ok(bytes)
+}
+
+fn load_verified_snapshot_data(
+    path: &Path,
+    trusted_founder_public_key: &[u8; 32],
+) -> Result<(NetworkControlPlane, [u8; 32]), NetworkControlError> {
+    let bytes = read_snapshot_bytes(path)?;
     load_verified_snapshot_data_from_bytes(&bytes, trusted_founder_public_key)
 }
 
@@ -3643,5 +3654,19 @@ mod tests {
         let _ = fs::remove_file(snapshot_path);
         let _ = fs::remove_file(checkpoint_path);
         let _ = fs::remove_file(marker_path);
+    }    
+    #[test]
+    fn public_snapshot_reader_rejects_files_over_the_network_control_limit() {
+        let path = temporary_path("public-bounded-read");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_NETWORK_CONTROL_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        assert_eq!(
+            read_snapshot_bytes(&path).unwrap_err(),
+            NetworkControlError::StoreTooLarge
+        );
+        fs::remove_file(path).unwrap();
     }
+
 }
