@@ -3677,8 +3677,7 @@ mod tests {
 
         save(&path, &control, &founder).unwrap();
         let bytes = read_snapshot_bytes(&path).unwrap();
-        let verified =
-            load_verified_snapshot_bytes(&bytes, &founder.public.public_key).unwrap();
+        let verified = load_verified_snapshot_bytes(&bytes, &founder.public.public_key).unwrap();
 
         assert_eq!(verified.control(), &control);
         assert_eq!(verified.sequence(), control.sequence());
