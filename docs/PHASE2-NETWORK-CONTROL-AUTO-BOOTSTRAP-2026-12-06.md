@@ -49,6 +49,14 @@ anchor survives. They do not prevent an attacker or full-disk rollback from rest
 snapshot and both local anchors together. Production deployments still need protected backups
 or an external monotonic trust anchor.
 
+## Bounded Founder snapshot reads
+
+The Founder sender uses `network_control::read_snapshot_bytes()` rather than an unbounded
+filesystem read. It checks file metadata, caps the actual read at the persisted 64 MiB limit
+plus one byte, and rejects concurrent file growth before signature verification or chunking.
+This is separate from the stricter 16 MiB Network Control transport limit: a valid local
+snapshot that exceeds the transport limit remains non-transferable and is not partially sent.
+
 ## Runtime verification
 
 The two-Node product smoke test now starts the follower without either
