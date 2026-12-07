@@ -3654,7 +3654,7 @@ mod tests {
         let _ = fs::remove_file(snapshot_path);
         let _ = fs::remove_file(checkpoint_path);
         let _ = fs::remove_file(marker_path);
-    }    
+    }
     #[test]
     fn public_snapshot_reader_rejects_files_over_the_network_control_limit() {
         let path = temporary_path("public-bounded-read");
@@ -3668,5 +3668,4 @@ mod tests {
         );
         fs::remove_file(path).unwrap();
     }
-
 }
