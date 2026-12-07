@@ -3668,4 +3668,20 @@ mod tests {
         );
         fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn public_snapshot_reader_returns_a_verified_snapshot_for_valid_store() {
+        let founder = identity("bounded-reader");
+        let control = NetworkControlPlane::new(&founder, 100);
+        let path = temporary_path("public-bounded-valid");
+
+        save(&path, &control, &founder).unwrap();
+        let bytes = read_snapshot_bytes(&path).unwrap();
+        let verified =
+            load_verified_snapshot_bytes(&bytes, &founder.public.public_key).unwrap();
+
+        assert_eq!(verified.control(), &control);
+        assert_eq!(verified.sequence(), control.sequence());
+        fs::remove_file(path).unwrap();
+    }
 }
