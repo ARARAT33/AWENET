@@ -3574,11 +3574,8 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
         // Re-activation advances the account sequence again and must not revive
         // the old bearer token.
         let follower_session_token = login_user(&follower_ui, &replicated_user);
-        let follower_session_before = get_bearer_raw(
-            &follower_ui,
-            "/api/auth/session",
-            &follower_session_token,
-        );
+        let follower_session_before =
+            get_bearer_raw(&follower_ui, "/api/auth/session", &follower_session_token);
         assert!(
             follower_session_before.starts_with("HTTP/1.1 200 OK"),
             "the newly replicated user must be able to establish a follower session: {follower_session_before}"
@@ -3626,13 +3623,11 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             let follower_registry: serde_json::Value =
                 serde_json::from_str(&get(&follower_ui, "/api/users"))
                     .expect("follower registry after Founder suspension");
-            let replicated_account = follower_registry["users"]
-                .as_array()
-                .and_then(|users| {
-                    users.iter().find(|user| {
-                        user["awe_id"].as_str() == Some(replicated_user_id.as_str())
-                    })
-                });
+            let replicated_account = follower_registry["users"].as_array().and_then(|users| {
+                users
+                    .iter()
+                    .find(|user| user["awe_id"].as_str() == Some(replicated_user_id.as_str()))
+            });
             if follower_registry["sequence"].as_u64() == Some(suspended_sequence)
                 && replicated_account
                     .is_some_and(|account| account["status"].as_str() == Some("suspended"))
@@ -3649,11 +3644,8 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             thread::sleep(Duration::from_millis(150));
         }
 
-        let suspended_follower_session = get_bearer_raw(
-            &follower_ui,
-            "/api/auth/session",
-            &follower_session_token,
-        );
+        let suspended_follower_session =
+            get_bearer_raw(&follower_ui, "/api/auth/session", &follower_session_token);
         assert!(
             suspended_follower_session.starts_with("HTTP/1.1 401 Unauthorized"),
             "a replicated suspension must immediately invalidate the follower's existing session: {suspended_follower_session}"
@@ -3701,13 +3693,11 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             let follower_registry: serde_json::Value =
                 serde_json::from_str(&get(&follower_ui, "/api/users"))
                     .expect("follower registry after Founder reactivation");
-            let replicated_account = follower_registry["users"]
-                .as_array()
-                .and_then(|users| {
-                    users.iter().find(|user| {
-                        user["awe_id"].as_str() == Some(replicated_user_id.as_str())
-                    })
-                });
+            let replicated_account = follower_registry["users"].as_array().and_then(|users| {
+                users
+                    .iter()
+                    .find(|user| user["awe_id"].as_str() == Some(replicated_user_id.as_str()))
+            });
             if follower_registry["sequence"].as_u64() == Some(reactivated_sequence)
                 && replicated_account
                     .is_some_and(|account| account["status"].as_str() == Some("active"))
@@ -3724,11 +3714,8 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             thread::sleep(Duration::from_millis(150));
         }
 
-        let stale_follower_session = get_bearer_raw(
-            &follower_ui,
-            "/api/auth/session",
-            &follower_session_token,
-        );
+        let stale_follower_session =
+            get_bearer_raw(&follower_ui, "/api/auth/session", &follower_session_token);
         assert!(
             stale_follower_session.starts_with("HTTP/1.1 401 Unauthorized"),
             "reactivation must not revive a session issued before the account sequence changed: {stale_follower_session}"
