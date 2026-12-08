@@ -73,3 +73,15 @@ The Founder-to-follower product smoke fixture now deliberately starts without `u
 ## Validation scope
 
 The core integration test exercises two actual TCP Nodes using authenticated P2P, multi-chunk transfer, Founder-sender binding, follower replica apply and application ACK. The product smoke test additionally exercises the real Node processes, HTTP registration/read-only behavior, persisted snapshot verification and Founder ACK. Three-physical-device acceptance, automatic first Network Control bootstrap, Site Manifest replication and end-to-end session invalidation after a replicated status change remain required before release.
+
+## Cross-Node session invalidation acceptance (2026-12-08)
+
+The product smoke test now extends the Founder-to-follower flow to exercise the account/session lifecycle across the replicated registry:
+
+1. After the follower applies a newly registered AWEID, that user completes AWEID login on the follower and the follower validates the issued bearer session.
+2. The Founder suspends the account through its authenticated, Founder-signed Admin API.
+3. The test waits until the follower applies the exact suspended registry sequence, then verifies the pre-existing follower session returns HTTP 401.
+4. The Founder reactivates the account and the follower applies the next signed sequence.
+5. The pre-suspension token must remain invalid after reactivation; a new login must succeed.
+
+This checks that the account-local sequence is enforced against the live replicated registry on a different Node, and that reactivation cannot revive an old bearer token. The test was added in commit `c7f0cc350e87b4eea9d31cdcaf646127e8cc4cd4`; the existing PR formatter produced the rustfmt-only follow-up `81e982b5adabb72800a138253dc5ab482ab45b91`. The scenario is implemented but is **not yet validated**: the first exact-head CI run stopped at formatting before build/tests, and the formatter-generated head's workflows currently require action. Do not count this acceptance case as passed until Linux and Windows workspace tests and the product smoke test complete successfully.
