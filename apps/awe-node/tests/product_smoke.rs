@@ -3714,6 +3714,70 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             thread::sleep(Duration::from_millis(150));
         }
 
+        let suspended_snapshot_bytes =
+            fs::read(&follower_snapshot_path).expect("read suspended follower User Registry");
+        let suspended_snapshot = user_registry::load_verified_bytes(
+            &suspended_snapshot_bytes,
+            &founder.public.public_key,
+        )
+        .expect("verify durable suspended follower User Registry");
+        assert_eq!(suspended_snapshot.sequence(), suspended_sequence);
+        assert_eq!(
+            suspended_snapshot
+                .get(&replicated_user_id)
+                .map(|account| account.status),
+            Some(UserStatus::Suspended),
+            "the follower must durably persist the suspended account before its API state is trusted"
+        );
+
+        let suspended_ack_deadline = Instant::now() + Duration::from_secs(10);
+        let expected_suspended_ack = format!(
+            "received User Registry acknowledgement from {} for sequence {suspended_sequence}",
+            follower.public.awe_id.to_hex()
+        );
+        while Instant::now() < suspended_ack_deadline
+            && !node_log_tail(&founder_log, 6000).contains(&expected_suspended_ack)
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            node_log_tail(&founder_log, 6000).contains(&expected_suspended_ack),
+            "Founder did not observe the follower's application ACK for suspended registry sequence {suspended_sequence}:\\n{}",
+            node_log_tail(&founder_log, 6000)
+        );
+
+        let reactivated_snapshot_bytes =
+            fs::read(&follower_snapshot_path).expect("read reactivated follower User Registry");
+        let reactivated_snapshot = user_registry::load_verified_bytes(
+            &reactivated_snapshot_bytes,
+            &founder.public.public_key,
+        )
+        .expect("verify durable reactivated follower User Registry");
+        assert_eq!(reactivated_snapshot.sequence(), reactivated_sequence);
+        assert_eq!(
+            reactivated_snapshot
+                .get(&replicated_user_id)
+                .map(|account| account.status),
+            Some(UserStatus::Active),
+            "the follower must durably persist the reactivated account"
+        );
+
+        let reactivated_ack_deadline = Instant::now() + Duration::from_secs(10);
+        let expected_reactivated_ack = format!(
+            "received User Registry acknowledgement from {} for sequence {reactivated_sequence}",
+            follower.public.awe_id.to_hex()
+        );
+        while Instant::now() < reactivated_ack_deadline
+            && !node_log_tail(&founder_log, 6000).contains(&expected_reactivated_ack)
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            node_log_tail(&founder_log, 6000).contains(&expected_reactivated_ack),
+            "Founder did not observe the follower's application ACK for reactivated registry sequence {reactivated_sequence}:\\n{}",
+            node_log_tail(&founder_log, 6000)
+        );
+
         let stale_follower_session =
             get_bearer_raw(&follower_ui, "/api/auth/session", &follower_session_token);
         assert!(
