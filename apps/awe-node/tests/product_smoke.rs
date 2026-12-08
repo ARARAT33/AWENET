@@ -3569,6 +3569,181 @@ fn product_runtime_founder_pushes_network_control_over_encrypted_transport() {
             node_log_tail(&founder_log, 6000)
         );
 
+        // A session created on the follower must be revoked by a Founder-signed
+        // account status change after the new registry snapshot arrives over P2P.
+        // Re-activation advances the account sequence again and must not revive
+        // the old bearer token.
+        let follower_session_token = login_user(&follower_ui, &replicated_user);
+        let follower_session_before = get_bearer_raw(
+            &follower_ui,
+            "/api/auth/session",
+            &follower_session_token,
+        );
+        assert!(
+            follower_session_before.starts_with("HTTP/1.1 200 OK"),
+            "the newly replicated user must be able to establish a follower session: {follower_session_before}"
+        );
+
+        let founder_registry = user_registry::load(&founder_user_registry_path, &founder)
+            .expect("load current Founder registry before remote session revocation");
+        let replicated_account = founder_registry
+            .get(&replicated_user_id)
+            .expect("replicated account in Founder registry");
+        let suspended_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs()
+            .max(replicated_account.updated_at_unix.saturating_add(1));
+        let suspended_message = founder_registry
+            .status_change_message(&replicated_user_id, UserStatus::Suspended, suspended_at)
+            .expect("build Founder-signed remote suspension");
+        let suspended_signature = founder.sign(&suspended_message);
+        let suspended_response = post_bearer(
+            &founder_ui,
+            "/api/admin/users/status",
+            &serde_json::json!({
+                "awe_id": replicated_user_id,
+                "status": "suspended",
+                "at_unix": suspended_at,
+                "signature": hex::encode(suspended_signature)
+            })
+            .to_string(),
+            &founder_token,
+        );
+        let suspended: serde_json::Value =
+            serde_json::from_str(&suspended_response).expect("Founder suspension response JSON");
+        assert_eq!(
+            suspended["status"].as_str(),
+            Some("updated"),
+            "Founder could not suspend the replicated user: {suspended}"
+        );
+        let suspended_sequence = suspended["sequence"]
+            .as_u64()
+            .expect("Founder suspension registry sequence");
+
+        let suspended_sync_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let follower_registry: serde_json::Value =
+                serde_json::from_str(&get(&follower_ui, "/api/users"))
+                    .expect("follower registry after Founder suspension");
+            let replicated_account = follower_registry["users"]
+                .as_array()
+                .and_then(|users| {
+                    users.iter().find(|user| {
+                        user["awe_id"].as_str() == Some(replicated_user_id.as_str())
+                    })
+                });
+            if follower_registry["sequence"].as_u64() == Some(suspended_sequence)
+                && replicated_account
+                    .is_some_and(|account| account["status"].as_str() == Some("suspended"))
+            {
+                break;
+            }
+            if Instant::now() >= suspended_sync_deadline {
+                panic!(
+                    "follower did not apply the Founder-signed suspension at sequence {suspended_sequence}: {follower_registry}\nFounder log:\n{}\nFollower log:\n{}",
+                    node_log_tail(&founder_log, 5000),
+                    node_log_tail(&follower_log, 5000)
+                );
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+
+        let suspended_follower_session = get_bearer_raw(
+            &follower_ui,
+            "/api/auth/session",
+            &follower_session_token,
+        );
+        assert!(
+            suspended_follower_session.starts_with("HTTP/1.1 401 Unauthorized"),
+            "a replicated suspension must immediately invalidate the follower's existing session: {suspended_follower_session}"
+        );
+
+        let founder_registry = user_registry::load(&founder_user_registry_path, &founder)
+            .expect("reload Founder registry before reactivation");
+        let replicated_account = founder_registry
+            .get(&replicated_user_id)
+            .expect("suspended account in Founder registry");
+        let reactivated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs()
+            .max(replicated_account.updated_at_unix.saturating_add(1));
+        let reactivated_message = founder_registry
+            .status_change_message(&replicated_user_id, UserStatus::Active, reactivated_at)
+            .expect("build Founder-signed remote reactivation");
+        let reactivated_signature = founder.sign(&reactivated_message);
+        let reactivated_response = post_bearer(
+            &founder_ui,
+            "/api/admin/users/status",
+            &serde_json::json!({
+                "awe_id": replicated_user_id,
+                "status": "active",
+                "at_unix": reactivated_at,
+                "signature": hex::encode(reactivated_signature)
+            })
+            .to_string(),
+            &founder_token,
+        );
+        let reactivated: serde_json::Value = serde_json::from_str(&reactivated_response)
+            .expect("Founder reactivation response JSON");
+        assert_eq!(
+            reactivated["status"].as_str(),
+            Some("updated"),
+            "Founder could not reactivate the replicated user: {reactivated}"
+        );
+        let reactivated_sequence = reactivated["sequence"]
+            .as_u64()
+            .expect("Founder reactivation registry sequence");
+
+        let reactivated_sync_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let follower_registry: serde_json::Value =
+                serde_json::from_str(&get(&follower_ui, "/api/users"))
+                    .expect("follower registry after Founder reactivation");
+            let replicated_account = follower_registry["users"]
+                .as_array()
+                .and_then(|users| {
+                    users.iter().find(|user| {
+                        user["awe_id"].as_str() == Some(replicated_user_id.as_str())
+                    })
+                });
+            if follower_registry["sequence"].as_u64() == Some(reactivated_sequence)
+                && replicated_account
+                    .is_some_and(|account| account["status"].as_str() == Some("active"))
+            {
+                break;
+            }
+            if Instant::now() >= reactivated_sync_deadline {
+                panic!(
+                    "follower did not apply the Founder-signed reactivation at sequence {reactivated_sequence}: {follower_registry}\nFounder log:\n{}\nFollower log:\n{}",
+                    node_log_tail(&founder_log, 5000),
+                    node_log_tail(&follower_log, 5000)
+                );
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+
+        let stale_follower_session = get_bearer_raw(
+            &follower_ui,
+            "/api/auth/session",
+            &follower_session_token,
+        );
+        assert!(
+            stale_follower_session.starts_with("HTTP/1.1 401 Unauthorized"),
+            "reactivation must not revive a session issued before the account sequence changed: {stale_follower_session}"
+        );
+        let renewed_follower_session_token = login_user(&follower_ui, &replicated_user);
+        let renewed_follower_session = get_bearer_raw(
+            &follower_ui,
+            "/api/auth/session",
+            &renewed_follower_session_token,
+        );
+        assert!(
+            renewed_follower_session.starts_with("HTTP/1.1 200 OK"),
+            "a reactivated account must be able to establish a fresh follower session: {renewed_follower_session}"
+        );
+
         assert_eq!(control.founder_awe_id(), founder.public.awe_id.to_hex());
     }));
 
