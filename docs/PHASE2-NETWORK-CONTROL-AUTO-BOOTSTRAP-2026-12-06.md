@@ -112,3 +112,17 @@ application ACK. This test is separate from the product HTTP smoke test.
 This increment covers Network Control only. The lower-level command does not expose the
 product HTTP API or User Registry routes, so stream 205 and User Registry session APIs
 remain product-runtime functionality.
+
+
+## 2026-12-09 follow-up — Clippy and dependency security
+
+The headless dispatcher dependencies were grouped into a private
+`HeadlessNetworkControlSync` context struct rather than suppressing
+`clippy::too_many_arguments`. The test-only unused import reported by Clippy was removed.
+The first run had passed Ubuntu unit/integration tests and the product smoke test, but Clippy
+failed on those two issues; the context refactor is awaiting a fresh full validation.
+
+The Phase 2 integration branch also now pins `serde_json 1.0.157` in both the workspace
+manifest and lockfile. This carries the already workspace-tested dependency patch from PR #163
+into the integrated Phase 2 branch and removes the three `serde_json 1.0.151` advisories from
+this branch's dependency set. The Curve25519 finding remains unresolved and is not suppressed.
