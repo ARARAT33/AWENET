@@ -6660,7 +6660,7 @@ mod tests {
         local_request_allowed, parse_json_u16, parse_json_u32, parse_network_founder_public_key,
         refresh_network_control_once, site_path_matches, site_request_file_path,
         spawn_headless_network_control_dispatcher, split_storage_quotas, NetworkControlReadyState,
-        NetworkControlState, NetworkControlSyncAcks, PolicyState,
+        NetworkControlState, NetworkControlSyncAcks, PolicyState, NETWORK_CONTROL_SYNC_STREAM,
     };
     use awep2p_core::identity::{AweSecret, Identity, Username};
     use awep2p_core::network::Node;
