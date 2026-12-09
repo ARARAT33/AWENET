@@ -487,7 +487,7 @@ async fn send_network_control_sync_ack(
     }
 }
 
-fn spawn_headless_network_control_dispatcher(
+struct HeadlessNetworkControlSync {
     node: Node,
     snapshot_path: PathBuf,
     checkpoint_path: PathBuf,
@@ -496,7 +496,19 @@ fn spawn_headless_network_control_dispatcher(
     ready: NetworkControlReadyState,
     policy: PolicyState,
     acknowledgements: NetworkControlSyncAcks,
-) {
+}
+
+fn spawn_headless_network_control_dispatcher(sync: HeadlessNetworkControlSync) {
+    let HeadlessNetworkControlSync {
+        node,
+        snapshot_path,
+        checkpoint_path,
+        trusted_founder_public_key,
+        control,
+        ready,
+        policy,
+        acknowledgements,
+    } = sync;
     tokio::spawn(async move {
         let mut assembler = SnapshotAssembler::default();
         loop {
@@ -6438,16 +6450,16 @@ async fn run_node(
         let acknowledgements: NetworkControlSyncAcks = Arc::new(Mutex::new(
             network_control_sync::SnapshotAckTracker::default(),
         ));
-        spawn_headless_network_control_dispatcher(
-            node.clone(),
-            control_path.clone(),
-            checkpoint_path.clone(),
+        spawn_headless_network_control_dispatcher(HeadlessNetworkControlSync {
+            node: node.clone(),
+            snapshot_path: control_path.clone(),
+            checkpoint_path: checkpoint_path.clone(),
             trusted_founder_public_key,
-            control_state.clone(),
-            ready_state,
-            policy_state.clone(),
-            acknowledgements.clone(),
-        );
+            control: control_state.clone(),
+            ready: ready_state,
+            policy: policy_state.clone(),
+            acknowledgements: acknowledgements.clone(),
+        });
 
         if trusted_founder_public_key == node.identity.public.public_key {
             spawn_network_control_sync_loop(
@@ -6659,7 +6671,7 @@ mod tests {
         http_response, install_network_peer_admission, is_loopback_host, local_peer_allowed,
         local_request_allowed, parse_json_u16, parse_json_u32, parse_network_founder_public_key,
         refresh_network_control_once, site_path_matches, site_request_file_path,
-        spawn_headless_network_control_dispatcher, split_storage_quotas, NetworkControlReadyState,
+        spawn_headless_network_control_dispatcher, split_storage_quotas, HeadlessNetworkControlSync,
         NetworkControlState, NetworkControlSyncAcks, PolicyState, NETWORK_CONTROL_SYNC_STREAM,
     };
     use awep2p_core::identity::{AweSecret, Identity, Username};
@@ -7120,26 +7132,26 @@ mod tests {
 
         let follower_snapshot_path = follower_dir.join("network-control.json");
         let follower_checkpoint_path = follower_dir.join("network-control.checkpoint.json");
-        spawn_headless_network_control_dispatcher(
-            founder_node.clone(),
-            founder_snapshot_path.clone(),
-            founder_checkpoint_path,
-            founder_public_key,
-            founder_state,
-            founder_ready,
-            policy.clone(),
-            acknowledgements.clone(),
-        );
-        spawn_headless_network_control_dispatcher(
-            follower_node.clone(),
-            follower_snapshot_path.clone(),
-            follower_checkpoint_path.clone(),
-            founder_public_key,
-            follower_state.clone(),
-            follower_ready.clone(),
+        spawn_headless_network_control_dispatcher(HeadlessNetworkControlSync {
+            node: founder_node.clone(),
+            snapshot_path: founder_snapshot_path.clone(),
+            checkpoint_path: founder_checkpoint_path,
+            trusted_founder_public_key: founder_public_key,
+            control: founder_state,
+            ready: founder_ready,
+            policy: policy.clone(),
+            acknowledgements: acknowledgements.clone(),
+        });
+        spawn_headless_network_control_dispatcher(HeadlessNetworkControlSync {
+            node: follower_node.clone(),
+            snapshot_path: follower_snapshot_path.clone(),
+            checkpoint_path: follower_checkpoint_path.clone(),
+            trusted_founder_public_key: founder_public_key,
+            control: follower_state.clone(),
+            ready: follower_ready.clone(),
             policy,
-            acknowledgements.clone(),
-        );
+            acknowledgements: acknowledgements.clone(),
+        });
 
         let founder_listener_node = founder_node.clone();
         let founder_listener = tokio::spawn(async move {
