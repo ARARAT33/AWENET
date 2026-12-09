@@ -2552,5 +2552,4 @@ mod tests {
         assert_eq!(remaining[0].2, registry_payload);
         assert_eq!(*node.inbox_bytes.lock().unwrap(), 0);
     }
-
 }

@@ -487,7 +487,6 @@ async fn send_network_control_sync_ack(
     }
 }
 
-
 fn spawn_headless_network_control_dispatcher(
     node: Node,
     snapshot_path: PathBuf,
@@ -641,9 +640,7 @@ fn spawn_headless_network_control_dispatcher(
                         );
                     }
                     Err(error) => {
-                        eprintln!(
-                            "AWENET headless Network Control message rejected: {error}"
-                        );
+                        eprintln!("AWENET headless Network Control message rejected: {error}");
                     }
                 }
             }
@@ -6407,9 +6404,7 @@ async fn run_node(
     let identity = load_identity(&path, &password, &username)?;
     let node = Node::new(identity, listen);
     if peer_admission_enforcement_enabled() {
-        let data_dir = path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."));
+        let data_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
         let control_path = data_dir.join("network-control.json");
         let checkpoint_path = data_dir.join("network-control.checkpoint.json");
         let (control, trusted_founder_public_key, network_control_is_ready) =
@@ -6424,8 +6419,7 @@ async fn run_node(
         install_network_peer_admission(&node, Arc::clone(&control_state))?;
 
         let policy_path = data_dir.join("policy.json");
-        let initial_policy =
-            policy::load_or_create(&policy_path).map_err(anyhow::Error::msg)?;
+        let initial_policy = policy::load_or_create(&policy_path).map_err(anyhow::Error::msg)?;
         let policy_state: PolicyState = Arc::new(Mutex::new(initial_policy));
         let policy_refresh = policy_state.clone();
         let policy_refresh_path = policy_path.clone();
@@ -7002,8 +6996,7 @@ mod tests {
         }
 
         async fn wait_for_listener(address: SocketAddr) {
-            let deadline = tokio::time::Instant::now()
-                + std::time::Duration::from_secs(5);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
                     drop(stream);
@@ -7038,9 +7031,7 @@ mod tests {
         let create_centre = NetworkAction::CreateCentre {
             centre_id: centre_id.into(),
         };
-        let create_message = founder_control
-            .signing_message(&create_centre, at)
-            .unwrap();
+        let create_message = founder_control.signing_message(&create_centre, at).unwrap();
         founder_control
             .apply_signed(
                 &founder,
@@ -7105,8 +7096,7 @@ mod tests {
         let founder_node = Node::new(founder.clone(), founder_address);
         let follower_node = Node::new(follower.clone(), follower_address);
 
-        let founder_state: NetworkControlState =
-            Arc::new(Mutex::new(founder_control.clone()));
+        let founder_state: NetworkControlState = Arc::new(Mutex::new(founder_control.clone()));
         let follower_state: NetworkControlState = Arc::new(Mutex::new(
             NetworkControlPlane::bootstrap_pending(&founder.public.public_key, at),
         ));
@@ -7161,19 +7151,17 @@ mod tests {
         wait_for_listener(follower_address).await;
 
         let connected = founder_node.bootstrap(&[follower_address]).await.unwrap();
-        assert!(connected > 0, "Founder could not connect to the admitted follower");
+        assert!(
+            connected > 0,
+            "Founder could not connect to the admitted follower"
+        );
         let receipts = founder_node
-            .send_to_peer_confirmed_batch(
-                &follower_id,
-                NETWORK_CONTROL_SYNC_STREAM,
-                payloads,
-            )
+            .send_to_peer_confirmed_batch(&follower_id, NETWORK_CONTROL_SYNC_STREAM, payloads)
             .await
             .unwrap();
         assert_eq!(receipts.len(), messages.len());
 
-        let bootstrap_deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let bootstrap_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while !follower_ready.load(std::sync::atomic::Ordering::Acquire) {
             assert!(
                 tokio::time::Instant::now() < bootstrap_deadline,
@@ -7185,11 +7173,11 @@ mod tests {
         let acknowledgement_deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let acknowledgement_status = loop {
-            if let Some(status) = acknowledgements
-                .lock()
-                .unwrap()
-                .status_for(&follower_id, &verified.sequence(), &verified.digest())
-            {
+            if let Some(status) = acknowledgements.lock().unwrap().status_for(
+                &follower_id,
+                &verified.sequence(),
+                &verified.digest(),
+            ) {
                 break Some(status);
             }
             assert!(
@@ -7212,10 +7200,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(follower_control.sequence(), verified.sequence());
-        assert!(follower_control.is_node_admitted(
-            &follower_awe_id,
-            &follower.public.public_key
-        ));
+        assert!(follower_control.is_node_admitted(&follower_awe_id, &follower.public.public_key));
         assert_eq!(
             follower_state.lock().unwrap().sequence(),
             verified.sequence()
@@ -7225,7 +7210,6 @@ mod tests {
         follower_listener.abort();
         fs::remove_dir_all(root).unwrap();
     }
-
 }
 
 #[cfg(test)]
