@@ -1523,6 +1523,36 @@ impl Node {
         queue
     }
 
+    /// Removes only messages for one application stream while preserving other
+    /// streams in the bounded inbox. The queue lock is released before byte
+    /// accounting is updated, matching the receive path's lock order.
+    pub fn take_inbox_for_stream(&self, stream: u32) -> Vec<([u8; 32], Vec<u8>)> {
+        let (selected, selected_bytes) = {
+            let Ok(mut queue) = self.inbox.lock() else {
+                return Vec::new();
+            };
+            let mut selected = Vec::new();
+            let mut remaining = Vec::with_capacity(queue.len());
+            let mut selected_bytes = 0usize;
+            for (peer_id, queued_stream, payload) in queue.drain(..) {
+                if queued_stream == stream {
+                    selected_bytes = selected_bytes.saturating_add(payload.len());
+                    selected.push((peer_id, payload));
+                } else {
+                    remaining.push((peer_id, queued_stream, payload));
+                }
+            }
+            *queue = remaining;
+            (selected, selected_bytes)
+        };
+        if selected_bytes > 0 {
+            if let Ok(mut bytes) = self.inbox_bytes.lock() {
+                *bytes = bytes.saturating_sub(selected_bytes);
+            }
+        }
+        selected
+    }
+
     pub async fn active_peers(&self) -> Vec<[u8; 32]> {
         self.active.read().await.keys().copied().collect()
     }
@@ -2487,4 +2517,40 @@ mod tests {
         ));
         server_task.await.unwrap();
     }
+
+    #[test]
+    fn taking_one_stream_preserves_other_streams_and_releases_only_selected_bytes() {
+        let node = Node::new(
+            Identity::generate(Username::new("stream-selective-inbox").unwrap()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let control_sender = [1u8; 32];
+        let registry_sender = [2u8; 32];
+        let control_payload = b"control".to_vec();
+        let registry_payload = b"registry".to_vec();
+        {
+            let mut inbox = node.inbox.lock().unwrap();
+            inbox.push((control_sender, 204, control_payload.clone()));
+            inbox.push((registry_sender, 205, registry_payload.clone()));
+        }
+        *node.inbox_bytes.lock().unwrap() = control_payload.len() + registry_payload.len();
+
+        assert_eq!(
+            node.take_inbox_for_stream(204),
+            vec![(control_sender, control_payload.clone())]
+        );
+        assert_eq!(
+            *node.inbox_bytes.lock().unwrap(),
+            registry_payload.len(),
+            "selective draining must release only the bytes it removed"
+        );
+
+        let remaining = node.take_inbox();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, registry_sender);
+        assert_eq!(remaining[0].1, 205);
+        assert_eq!(remaining[0].2, registry_payload);
+        assert_eq!(*node.inbox_bytes.lock().unwrap(), 0);
+    }
+
 }
