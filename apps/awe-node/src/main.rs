@@ -145,47 +145,6 @@ fn parse_network_founder_public_key(value: &str) -> Result<[u8; 32]> {
     })
 }
 
-fn load_node_network_control(
-    path: &std::path::Path,
-    checkpoint_path: &std::path::Path,
-    local_identity: &Identity,
-) -> Result<(NetworkControlPlane, [u8; 32])> {
-    match env::var("AWE_NETWORK_FOUNDER_PUBLIC_KEY") {
-        Ok(value) => {
-            let trusted_key = parse_network_founder_public_key(&value)?;
-            if trusted_key == local_identity.public.public_key {
-                let control = network_control::load_or_create(path, local_identity, now_unix())
-                    .map_err(anyhow::Error::msg)?;
-                return Ok((control, trusted_key));
-            }
-            let allow_checkpoint_bootstrap = network_checkpoint_bootstrap_enabled();
-            if allow_checkpoint_bootstrap {
-                eprintln!(
-                    "WARNING: AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP is enabled; unset it after this verified startup"
-                );
-            }
-            let control = network_control::load_verified_with_checkpoint(
-                path,
-                checkpoint_path,
-                &trusted_key,
-                local_identity,
-                allow_checkpoint_bootstrap,
-            )
-            .map_err(anyhow::Error::msg)?;
-            Ok((control, trusted_key))
-        }
-        Err(env::VarError::NotPresent) => {
-            let trusted_key = local_identity.public.public_key;
-            let control = network_control::load_or_create(path, local_identity, now_unix())
-                .map_err(anyhow::Error::msg)?;
-            Ok((control, trusted_key))
-        }
-        Err(env::VarError::NotUnicode(_)) => {
-            anyhow::bail!("AWE_NETWORK_FOUNDER_PUBLIC_KEY must be valid UTF-8")
-        }
-    }
-}
-
 fn load_node_network_control_for_app(
     path: &std::path::Path,
     checkpoint_path: &std::path::Path,
@@ -526,6 +485,172 @@ async fn send_network_control_sync_ack(
             eprintln!("AWENET snapshot acknowledgement encoding failed: {error}");
         }
     }
+}
+
+
+fn spawn_headless_network_control_dispatcher(
+    node: Node,
+    snapshot_path: PathBuf,
+    checkpoint_path: PathBuf,
+    trusted_founder_public_key: [u8; 32],
+    control: NetworkControlState,
+    ready: NetworkControlReadyState,
+    policy: PolicyState,
+    acknowledgements: NetworkControlSyncAcks,
+) {
+    tokio::spawn(async move {
+        let mut assembler = SnapshotAssembler::default();
+        loop {
+            if assembler.expire_if_stale(std::time::Instant::now()) {
+                eprintln!(
+                    "AWENET headless Node discarded an incomplete Founder snapshot after 60 seconds of inactivity"
+                );
+            }
+
+            // Do not drain unrelated application streams. The headless
+            // Network Control runtime owns only stream 204.
+            for (sender, payload) in node.take_inbox_for_stream(NETWORK_CONTROL_SYNC_STREAM) {
+                let runtime_policy = current_policy(&policy);
+                if !runtime_policy.allows_stream(NETWORK_CONTROL_SYNC_STREAM)
+                    || !runtime_policy.allows_message(payload.len())
+                {
+                    continue;
+                }
+
+                match network_control_sync::decode(&payload) {
+                    Ok(NetworkControlSyncMessage::SnapshotChunk(chunk)) => {
+                        // A local Founder never follows another peer. A
+                        // follower accepts chunks only from its pinned key.
+                        if trusted_founder_public_key == node.identity.public.public_key {
+                            continue;
+                        }
+                        let expected_founder_id =
+                            *AweId::from_public_key(&trusted_founder_public_key).as_bytes();
+                        match assembler.push_chunk(
+                            &sender,
+                            &expected_founder_id,
+                            &chunk,
+                            std::time::Instant::now(),
+                        ) {
+                            Ok(Some(completed)) => {
+                                let sequence = completed.sequence;
+                                let snapshot_digest = completed.snapshot_digest;
+                                let path = snapshot_path.clone();
+                                let checkpoint_path = checkpoint_path.clone();
+                                let trusted_key = trusted_founder_public_key;
+                                let local_identity = node.identity.clone();
+                                let active_control = control.clone();
+                                let ready_state = ready.clone();
+                                let bytes = completed.bytes;
+                                let applied = tokio::task::spawn_blocking(move || {
+                                    apply_network_control_snapshot_bytes(
+                                        NetworkControlSnapshotApplyContext {
+                                            path: &path,
+                                            checkpoint_path: &checkpoint_path,
+                                            trusted_founder_public_key: &trusted_key,
+                                            local_node_identity: local_identity.as_ref(),
+                                            control: &active_control,
+                                            ready: &ready_state,
+                                        },
+                                        sequence,
+                                        snapshot_digest,
+                                        &bytes,
+                                    )
+                                })
+                                .await;
+
+                                let status = match applied {
+                                    Ok(Ok(changed)) => {
+                                        let status = if changed {
+                                            SnapshotAckStatus::Applied
+                                        } else {
+                                            SnapshotAckStatus::AlreadyCurrent
+                                        };
+                                        eprintln!(
+                                            "AWENET headless follower applied Founder snapshot sequence {sequence} (changed={changed})"
+                                        );
+                                        status
+                                    }
+                                    Ok(Err(error)) => {
+                                        eprintln!(
+                                            "AWENET headless follower rejected Founder snapshot sequence {sequence}: {error}"
+                                        );
+                                        SnapshotAckStatus::Rejected
+                                    }
+                                    Err(error) => {
+                                        eprintln!(
+                                            "AWENET headless snapshot apply worker failed: {error}"
+                                        );
+                                        SnapshotAckStatus::Rejected
+                                    }
+                                };
+                                send_network_control_sync_ack(
+                                    &node,
+                                    &sender,
+                                    sequence,
+                                    snapshot_digest,
+                                    status,
+                                )
+                                .await;
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                eprintln!(
+                                    "AWENET headless Network Control snapshot chunk rejected: {error}"
+                                );
+                            }
+                        }
+                    }
+                    Ok(NetworkControlSyncMessage::SnapshotAck(acknowledgement)) => {
+                        // Only the local Founder accepts application ACKs,
+                        // and only from a Node admitted by its current state.
+                        if trusted_founder_public_key != node.identity.public.public_key {
+                            continue;
+                        }
+                        let peers = node.peers().await;
+                        let Some(peer) = peers.into_iter().find(|peer| peer.awe_id == sender)
+                        else {
+                            continue;
+                        };
+                        let admitted = control
+                            .lock()
+                            .map(|state| {
+                                state.is_node_admitted(&hex::encode(sender), &peer.public_key)
+                            })
+                            .unwrap_or(false);
+                        if !admitted {
+                            continue;
+                        }
+                        let accepted = acknowledgements
+                            .lock()
+                            .map(|mut tracker| tracker.accept_ack(sender, &acknowledgement))
+                            .unwrap_or(false);
+                        if !accepted {
+                            eprintln!(
+                                "AWENET headless Founder ignored unmatched or stale snapshot ACK from {} for sequence {}",
+                                hex::encode(sender),
+                                acknowledgement.sequence
+                            );
+                            continue;
+                        }
+                        eprintln!(
+                            "AWENET headless Founder received snapshot ACK from {} for sequence {} ({:?})",
+                            hex::encode(sender),
+                            acknowledgement.sequence,
+                            acknowledgement.status
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "AWENET headless Network Control message rejected: {error}"
+                        );
+                    }
+                }
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
 }
 
 async fn send_user_registry_sync_ack(
@@ -6282,28 +6407,75 @@ async fn run_node(
     let identity = load_identity(&path, &password, &username)?;
     let node = Node::new(identity, listen);
     if peer_admission_enforcement_enabled() {
-        let control_path = path
+        let data_dir = path
             .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("network-control.json");
-        let checkpoint_path = path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("network-control.checkpoint.json");
-        let (control, trusted_founder_public_key) =
-            load_node_network_control(&control_path, &checkpoint_path, node.identity.as_ref())?;
-        let control_state = Arc::new(Mutex::new(control));
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let control_path = data_dir.join("network-control.json");
+        let checkpoint_path = data_dir.join("network-control.checkpoint.json");
+        let (control, trusted_founder_public_key, network_control_is_ready) =
+            load_node_network_control_for_app(
+                &control_path,
+                &checkpoint_path,
+                node.identity.as_ref(),
+            )?;
+        let control_state: NetworkControlState = Arc::new(Mutex::new(control));
+        let ready_state: NetworkControlReadyState =
+            Arc::new(AtomicBool::new(network_control_is_ready));
         install_network_peer_admission(&node, Arc::clone(&control_state))?;
-        // A local Founder is the source of truth and does not enroll a
-        // follower rollback checkpoint. Only a separately pinned Founder
-        // trust root needs periodic snapshot refresh.
-        if trusted_founder_public_key != node.identity.public.public_key {
+
+        let policy_path = data_dir.join("policy.json");
+        let initial_policy =
+            policy::load_or_create(&policy_path).map_err(anyhow::Error::msg)?;
+        let policy_state: PolicyState = Arc::new(Mutex::new(initial_policy));
+        let policy_refresh = policy_state.clone();
+        let policy_refresh_path = policy_path.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                let current = current_policy(&policy_refresh);
+                if let Ok(next) = policy::load_if_changed(&policy_refresh_path, &current) {
+                    if let Ok(mut active) = policy_refresh.lock() {
+                        *active = next;
+                    }
+                }
+            }
+        });
+
+        let acknowledgements: NetworkControlSyncAcks = Arc::new(Mutex::new(
+            network_control_sync::SnapshotAckTracker::default(),
+        ));
+        spawn_headless_network_control_dispatcher(
+            node.clone(),
+            control_path.clone(),
+            checkpoint_path.clone(),
+            trusted_founder_public_key,
+            control_state.clone(),
+            ready_state,
+            policy_state.clone(),
+            acknowledgements.clone(),
+        );
+
+        if trusted_founder_public_key == node.identity.public.public_key {
+            spawn_network_control_sync_loop(
+                node.clone(),
+                control_path,
+                control_state,
+                policy_state.clone(),
+                acknowledgements,
+            );
+        } else {
             spawn_network_control_refresh_loop(
                 control_path,
                 checkpoint_path,
                 trusted_founder_public_key,
                 node.identity.clone(),
                 control_state,
+            );
+        }
+
+        if !current_policy(&policy_state).allows_stream(NETWORK_CONTROL_SYNC_STREAM) {
+            eprintln!(
+                "AWENET headless Network Control synchronization is disabled by local policy; explicitly allow stream {NETWORK_CONTROL_SYNC_STREAM} to enable bootstrap and replication"
             );
         }
     }
@@ -6490,17 +6662,24 @@ mod policy_lock_tests {
 mod tests {
     use super::build_node_admission_proof;
     use super::{
-        http_response, is_loopback_host, local_peer_allowed, local_request_allowed, parse_json_u16,
-        parse_json_u32, parse_network_founder_public_key, refresh_network_control_once,
-        site_path_matches, site_request_file_path, split_storage_quotas, NetworkControlState,
+        http_response, install_network_peer_admission, is_loopback_host, local_peer_allowed,
+        local_request_allowed, parse_json_u16, parse_json_u32, parse_network_founder_public_key,
+        refresh_network_control_once, site_path_matches, site_request_file_path,
+        spawn_headless_network_control_dispatcher, split_storage_quotas, NetworkControlReadyState,
+        NetworkControlState, NetworkControlSyncAcks, PolicyState,
     };
     use awep2p_core::identity::{AweSecret, Identity, Username};
+    use awep2p_core::network::Node;
     use awep2p_core::network_control::{self, NetworkAction, NetworkControlPlane};
+    use awep2p_core::network_control_sync::{self, SnapshotAckStatus};
+    use awep2p_core::policy::NetworkPolicy;
     use serde_json::json;
     use std::{
         fs,
+        net::SocketAddr,
         sync::{Arc, Mutex},
     };
+    use tokio::net::TcpListener;
 
     #[test]
     fn admission_proof_cli_output_is_verifiable_by_the_joining_node_key() {
@@ -6812,6 +6991,241 @@ mod tests {
         .is_err());
         assert!(parse_json_u16(&json!({}), "online_hours").is_err());
     }
+
+    #[tokio::test]
+    async fn headless_run_mode_bootstraps_network_control_from_pinned_founder() {
+        async fn reserve_address() -> SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            address
+        }
+
+        async fn wait_for_listener(address: SocketAddr) {
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(5);
+            loop {
+                if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+                    drop(stream);
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "headless test Node listener did not start at {address}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "awenet-headless-network-bootstrap-{}-{}",
+            std::process::id(),
+            super::now_unix()
+        ));
+        let founder_dir = root.join("founder");
+        let follower_dir = root.join("follower");
+        fs::create_dir_all(&founder_dir).unwrap();
+        fs::create_dir_all(&follower_dir).unwrap();
+
+        let founder = Identity::generate(Username::new("headless-bootstrap-founder").unwrap());
+        let follower = Identity::generate(Username::new("headless-bootstrap-follower").unwrap());
+        let founder_awe_id = founder.public.awe_id.to_hex();
+        let follower_awe_id = follower.public.awe_id.to_hex();
+        let centre_id = "dc-headless-bootstrap";
+        let at = super::now_unix();
+
+        let mut founder_control = NetworkControlPlane::new(&founder, at);
+        let create_centre = NetworkAction::CreateCentre {
+            centre_id: centre_id.into(),
+        };
+        let create_message = founder_control
+            .signing_message(&create_centre, at)
+            .unwrap();
+        founder_control
+            .apply_signed(
+                &founder,
+                &create_centre,
+                at,
+                at,
+                &founder.sign(&create_message),
+            )
+            .unwrap();
+
+        let admitted_at = at.saturating_add(1);
+        let next_sequence = founder_control.sequence().saturating_add(1);
+        let proof_message = network_control::node_admission_message(
+            &founder_awe_id,
+            centre_id,
+            &follower.public.public_key,
+            next_sequence,
+            admitted_at,
+        )
+        .unwrap();
+        let admit_node = NetworkAction::AdmitNode {
+            centre_id: centre_id.into(),
+            public_key: follower.public.public_key,
+            proof_signature: follower.sign(&proof_message),
+        };
+        let admission_message = founder_control
+            .signing_message(&admit_node, admitted_at)
+            .unwrap();
+        founder_control
+            .apply_signed(
+                &founder,
+                &admit_node,
+                admitted_at,
+                admitted_at,
+                &founder.sign(&admission_message),
+            )
+            .unwrap();
+
+        let founder_snapshot_path = founder_dir.join("network-control.json");
+        let founder_checkpoint_path = founder_dir.join("network-control.checkpoint.json");
+        network_control::save(&founder_snapshot_path, &founder_control, &founder).unwrap();
+        let snapshot_bytes = network_control::read_snapshot_bytes(&founder_snapshot_path).unwrap();
+        let verified = network_control::load_verified_snapshot_bytes(
+            &snapshot_bytes,
+            &founder.public.public_key,
+        )
+        .unwrap();
+        let messages = network_control_sync::chunk_snapshot(
+            &snapshot_bytes,
+            verified.sequence(),
+            verified.digest(),
+        )
+        .unwrap();
+        let payloads = messages
+            .iter()
+            .map(network_control_sync::encode)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        let founder_address = reserve_address().await;
+        let follower_address = reserve_address().await;
+        let founder_node = Node::new(founder.clone(), founder_address);
+        let follower_node = Node::new(follower.clone(), follower_address);
+
+        let founder_state: NetworkControlState =
+            Arc::new(Mutex::new(founder_control.clone()));
+        let follower_state: NetworkControlState = Arc::new(Mutex::new(
+            NetworkControlPlane::bootstrap_pending(&founder.public.public_key, at),
+        ));
+        install_network_peer_admission(&founder_node, founder_state.clone()).unwrap();
+        install_network_peer_admission(&follower_node, follower_state.clone()).unwrap();
+
+        let founder_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let follower_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let policy: PolicyState = Arc::new(Mutex::new(NetworkPolicy::default()));
+        let acknowledgements: NetworkControlSyncAcks = Arc::new(Mutex::new(
+            network_control_sync::SnapshotAckTracker::default(),
+        ));
+        let follower_id = *follower.public.awe_id.as_bytes();
+        acknowledgements.lock().unwrap().begin_transfer(
+            follower_id,
+            verified.sequence(),
+            verified.digest(),
+        );
+
+        let follower_snapshot_path = follower_dir.join("network-control.json");
+        let follower_checkpoint_path = follower_dir.join("network-control.checkpoint.json");
+        spawn_headless_network_control_dispatcher(
+            founder_node.clone(),
+            founder_snapshot_path.clone(),
+            founder_checkpoint_path,
+            founder.public.public_key,
+            founder_state,
+            founder_ready,
+            policy.clone(),
+            acknowledgements.clone(),
+        );
+        spawn_headless_network_control_dispatcher(
+            follower_node.clone(),
+            follower_snapshot_path.clone(),
+            follower_checkpoint_path.clone(),
+            founder.public.public_key,
+            follower_state.clone(),
+            follower_ready.clone(),
+            policy,
+            acknowledgements.clone(),
+        );
+
+        let founder_listener_node = founder_node.clone();
+        let founder_listener = tokio::spawn(async move {
+            founder_listener_node.listen().await.unwrap();
+        });
+        let follower_listener_node = follower_node.clone();
+        let follower_listener = tokio::spawn(async move {
+            follower_listener_node.listen().await.unwrap();
+        });
+        wait_for_listener(founder_address).await;
+        wait_for_listener(follower_address).await;
+
+        let connected = founder_node.bootstrap(&[follower_address]).await.unwrap();
+        assert!(connected > 0, "Founder could not connect to the admitted follower");
+        let receipts = founder_node
+            .send_to_peer_confirmed_batch(
+                &follower_id,
+                NETWORK_CONTROL_SYNC_STREAM,
+                payloads,
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), messages.len());
+
+        let bootstrap_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !follower_ready.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(
+                tokio::time::Instant::now() < bootstrap_deadline,
+                "headless follower did not durably bootstrap Network Control"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let acknowledgement_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let acknowledgement_status = loop {
+            if let Some(status) = acknowledgements
+                .lock()
+                .unwrap()
+                .status_for(&follower_id, &verified.sequence(), &verified.digest())
+            {
+                break Some(status);
+            }
+            assert!(
+                tokio::time::Instant::now() < acknowledgement_deadline,
+                "Founder did not accept the follower's application ACK"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(matches!(
+            acknowledgement_status,
+            Some(SnapshotAckStatus::Applied)
+        ));
+
+        let follower_control = network_control::load_verified_with_checkpoint(
+            &follower_snapshot_path,
+            &follower_checkpoint_path,
+            &founder.public.public_key,
+            &follower,
+            false,
+        )
+        .unwrap();
+        assert_eq!(follower_control.sequence(), verified.sequence());
+        assert!(follower_control.is_node_admitted(
+            &follower_awe_id,
+            &follower.public.public_key
+        ));
+        assert_eq!(
+            follower_state.lock().unwrap().sequence(),
+            verified.sequence()
+        );
+
+        founder_listener.abort();
+        follower_listener.abort();
+        fs::remove_dir_all(root).unwrap();
+    }
+
 }
 
 #[cfg(test)]
