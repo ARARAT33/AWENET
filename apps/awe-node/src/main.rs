@@ -7091,14 +7091,17 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
 
+        let follower_id = *follower.public.awe_id.as_bytes();
+        let founder_public_key = founder.public.public_key;
+        let follower_public_key = follower.public.public_key;
         let founder_address = reserve_address().await;
         let follower_address = reserve_address().await;
-        let founder_node = Node::new(founder.clone(), founder_address);
-        let follower_node = Node::new(follower.clone(), follower_address);
+        let founder_node = Node::new(founder, founder_address);
+        let follower_node = Node::new(follower, follower_address);
 
         let founder_state: NetworkControlState = Arc::new(Mutex::new(founder_control.clone()));
         let follower_state: NetworkControlState = Arc::new(Mutex::new(
-            NetworkControlPlane::bootstrap_pending(&founder.public.public_key, at),
+            NetworkControlPlane::bootstrap_pending(&founder_public_key, at),
         ));
         install_network_peer_admission(&founder_node, founder_state.clone()).unwrap();
         install_network_peer_admission(&follower_node, follower_state.clone()).unwrap();
@@ -7109,7 +7112,6 @@ mod tests {
         let acknowledgements: NetworkControlSyncAcks = Arc::new(Mutex::new(
             network_control_sync::SnapshotAckTracker::default(),
         ));
-        let follower_id = *follower.public.awe_id.as_bytes();
         acknowledgements.lock().unwrap().begin_transfer(
             follower_id,
             verified.sequence(),
@@ -7122,7 +7124,7 @@ mod tests {
             founder_node.clone(),
             founder_snapshot_path.clone(),
             founder_checkpoint_path,
-            founder.public.public_key,
+            founder_public_key,
             founder_state,
             founder_ready,
             policy.clone(),
@@ -7132,7 +7134,7 @@ mod tests {
             follower_node.clone(),
             follower_snapshot_path.clone(),
             follower_checkpoint_path.clone(),
-            founder.public.public_key,
+            founder_public_key,
             follower_state.clone(),
             follower_ready.clone(),
             policy,
@@ -7175,7 +7177,7 @@ mod tests {
         let acknowledgement_status = loop {
             if let Some(status) = acknowledgements.lock().unwrap().status_for(
                 &follower_id,
-                &verified.sequence(),
+                verified.sequence(),
                 &verified.digest(),
             ) {
                 break Some(status);
@@ -7194,13 +7196,13 @@ mod tests {
         let follower_control = network_control::load_verified_with_checkpoint(
             &follower_snapshot_path,
             &follower_checkpoint_path,
-            &founder.public.public_key,
-            &follower,
+            &founder_public_key,
+            follower_node.identity.as_ref(),
             false,
         )
         .unwrap();
         assert_eq!(follower_control.sequence(), verified.sequence());
-        assert!(follower_control.is_node_admitted(&follower_awe_id, &follower.public.public_key));
+        assert!(follower_control.is_node_admitted(&follower_awe_id, &follower_public_key));
         assert_eq!(
             follower_state.lock().unwrap().sequence(),
             verified.sequence()
