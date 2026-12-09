@@ -82,3 +82,33 @@ The two-Node product smoke test now starts the follower without either
 The one-time `AWE_NETWORK_ALLOW_CHECKPOINT_BOOTSTRAP=1` flag remains only for explicitly
 bootstrapping an already-present, pinned Founder snapshot from disk. It is not required for the
 new authenticated P2P enrollment path.
+
+
+## 2026-12-09 — headless `awe-node run` bootstrap
+
+The lower-level `awe-node run` command now uses the same pinned-Founder bootstrap
+state machine as product mode when `AWE_REQUIRE_ADMITTED_PEERS=1`.
+
+- A follower may start without `network-control.json`; its provisional control plane
+  admits only the out-of-band pinned Founder and keeps rollback anchors authoritative.
+- The headless runtime consumes only stream 204 through a stream-selective inbox drain,
+  preserving unrelated application messages for other dispatchers.
+- It verifies the chunk sender, signed snapshot, sequence and digest, durably writes the
+  local Node-signed bootstrap marker, Founder snapshot and checkpoint, and only then
+  publishes the ready state.
+- It sends a confirmed application ACK after durable apply. A local Founder accepts ACKs
+  only from a currently admitted Node and only when the ACK matches an outstanding
+  sequence/digest transfer.
+- The headless Founder starts the existing bounded snapshot sender; a follower starts
+  the existing verified snapshot refresh loop. Both reload local network policy and
+  fail closed when stream 204 is disabled.
+
+The new runtime acceptance test starts two independent `Node` listeners, pins the
+Founder public key on the follower, admits the follower through a Founder-signed
+`AdmitNode` action, transfers a real signed snapshot over authenticated P2P, verifies
+the follower's durable snapshot/checkpoint, and waits for the Founder to accept the
+application ACK. This test is separate from the product HTTP smoke test.
+
+This increment covers Network Control only. The lower-level command does not expose the
+product HTTP API or User Registry routes, so stream 205 and User Registry session APIs
+remain product-runtime functionality.
