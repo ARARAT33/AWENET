@@ -391,34 +391,33 @@ impl AweHost {
                     ));
                 }
 
-                let owner_unchanged = if existing.owner_awe_id.is_empty()
-                    && existing.owner_public_key.is_none()
-                {
-                    if manifest.owner_awe_id.is_empty() && manifest.owner_public_key.is_none() {
-                        // Legacy node-owned manifests stay with their original publisher.
-                        manifest.owner_key == existing.owner_key
-                    } else {
-                        // Preserve the existing legacy upgrade path: the original
-                        // publisher may bind the site to its matching Founder AWEID.
-                        match <[u8; 32]>::try_from(existing.owner_key.as_slice()) {
-                            Ok(legacy_owner_key) => {
-                                manifest.owner_key == existing.owner_key
-                                    && manifest.owner_public_key == Some(legacy_owner_key)
-                                    && manifest.owner_awe_id
-                                        == crate::identity::AweId::from_public_key(
-                                            &legacy_owner_key,
-                                        )
-                                        .to_hex()
+                let owner_unchanged =
+                    if existing.owner_awe_id.is_empty() && existing.owner_public_key.is_none() {
+                        if manifest.owner_awe_id.is_empty() && manifest.owner_public_key.is_none() {
+                            // Legacy node-owned manifests stay with their original publisher.
+                            manifest.owner_key == existing.owner_key
+                        } else {
+                            // Preserve the existing legacy upgrade path: the original
+                            // publisher may bind the site to its matching Founder AWEID.
+                            match <[u8; 32]>::try_from(existing.owner_key.as_slice()) {
+                                Ok(legacy_owner_key) => {
+                                    manifest.owner_key == existing.owner_key
+                                        && manifest.owner_public_key == Some(legacy_owner_key)
+                                        && manifest.owner_awe_id
+                                            == crate::identity::AweId::from_public_key(
+                                                &legacy_owner_key,
+                                            )
+                                            .to_hex()
+                                }
+                                Err(_) => false,
                             }
-                            Err(_) => false,
                         }
-                    }
-                } else {
-                    // Publisher keys may change as an AWEID-owned site moves between
-                    // Nodes, but the authenticated account owner may not change here.
-                    manifest.owner_awe_id == existing.owner_awe_id
-                        && manifest.owner_public_key == existing.owner_public_key
-                };
+                    } else {
+                        // Publisher keys may change as an AWEID-owned site moves between
+                        // Nodes, but the authenticated account owner may not change here.
+                        manifest.owner_awe_id == existing.owner_awe_id
+                            && manifest.owner_public_key == existing.owner_public_key
+                    };
 
                 if !owner_unchanged {
                     return Err(io::Error::new(
@@ -1093,12 +1092,7 @@ mod tests {
             .publish_file("/index.html", b"different version two", "text/html")
             .unwrap();
         let equivocation = host
-            .publish_manifest(
-                "monotonic.awe",
-                2,
-                &publisher,
-                vec![equivocation_file],
-            )
+            .publish_manifest("monotonic.awe", 2, &publisher, vec![equivocation_file])
             .unwrap();
         let conflict = host.save_manifest(&equivocation).unwrap_err();
         assert_eq!(conflict.kind(), io::ErrorKind::AlreadyExists);
@@ -1181,8 +1175,7 @@ mod tests {
             std::process::id()
         ));
         let mut host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
-        let founder =
-            Identity::generate(crate::identity::Username::new("legacy-founder").unwrap());
+        let founder = Identity::generate(crate::identity::Username::new("legacy-founder").unwrap());
 
         let legacy_file = host
             .publish_file("/index.html", b"legacy version", "text/html")
