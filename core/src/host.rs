@@ -363,6 +363,9 @@ impl AweHost {
         self.cache.insert(cache_key, data.clone());
         Ok(data)
     }
+    /// Persist a verified site manifest without allowing a stored site to roll back
+    /// or silently change owners. Exact retries are idempotent. AWEID-owned sites
+    /// may be republished by another node only when the AWEID owner remains the same.
     pub fn save_manifest(&self, manifest: &SiteManifest) -> io::Result<()> {
         if !manifest.verify() {
             return Err(io::Error::new(
@@ -370,6 +373,64 @@ impl AweHost {
                 "site manifest signature or content hash is invalid",
             ));
         }
+        match self.load_manifest(&manifest.domain) {
+            Ok(existing) => {
+                if manifest.version < existing.version {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "site manifest version rollback rejected",
+                    ));
+                }
+                if manifest.version == existing.version {
+                    if manifest == &existing {
+                        return Ok(());
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "site manifest version equivocation rejected",
+                    ));
+                }
+
+                let owner_unchanged = if existing.owner_awe_id.is_empty()
+                    && existing.owner_public_key.is_none()
+                {
+                    if manifest.owner_awe_id.is_empty() && manifest.owner_public_key.is_none() {
+                        // Legacy node-owned manifests stay with their original publisher.
+                        manifest.owner_key == existing.owner_key
+                    } else {
+                        // Preserve the existing legacy upgrade path: the original
+                        // publisher may bind the site to its matching Founder AWEID.
+                        match <[u8; 32]>::try_from(existing.owner_key.as_slice()) {
+                            Ok(legacy_owner_key) => {
+                                manifest.owner_key == existing.owner_key
+                                    && manifest.owner_public_key == Some(legacy_owner_key)
+                                    && manifest.owner_awe_id
+                                        == crate::identity::AweId::from_public_key(
+                                            &legacy_owner_key,
+                                        )
+                                        .to_hex()
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                } else {
+                    // Publisher keys may change as an AWEID-owned site moves between
+                    // Nodes, but the authenticated account owner may not change here.
+                    manifest.owner_awe_id == existing.owner_awe_id
+                        && manifest.owner_public_key == existing.owner_public_key
+                };
+
+                if !owner_unchanged {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "site manifest owner change rejected",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+
         let path = self.manifest_path(&manifest.domain);
         let bytes = serde_json::to_vec_pretty(manifest).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "manifest serialization failed")
@@ -993,6 +1054,159 @@ mod tests {
             decoded.verify(),
             "legacy manifest signature must remain valid"
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_manifest_rejects_rollback_and_same_version_equivocation() {
+        let root = std::env::temp_dir().join(format!(
+            "awe-host-manifest-monotonic-{}",
+            std::process::id()
+        ));
+        let mut host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
+        let publisher =
+            Identity::generate(crate::identity::Username::new("manifest-owner").unwrap());
+
+        let first_file = host
+            .publish_file("/index.html", b"version one", "text/html")
+            .unwrap();
+        let first = host
+            .publish_manifest("monotonic.awe", 1, &publisher, vec![first_file])
+            .unwrap();
+        host.save_manifest(&first).unwrap();
+        // Retrying the exact durable write is safe and idempotent.
+        host.save_manifest(&first).unwrap();
+
+        let second_file = host
+            .publish_file("/index.html", b"version two", "text/html")
+            .unwrap();
+        let second = host
+            .publish_manifest("monotonic.awe", 2, &publisher, vec![second_file])
+            .unwrap();
+        host.save_manifest(&second).unwrap();
+
+        let rollback = host.save_manifest(&first).unwrap_err();
+        assert_eq!(rollback.kind(), io::ErrorKind::PermissionDenied);
+
+        let equivocation_file = host
+            .publish_file("/index.html", b"different version two", "text/html")
+            .unwrap();
+        let equivocation = host
+            .publish_manifest(
+                "monotonic.awe",
+                2,
+                &publisher,
+                vec![equivocation_file],
+            )
+            .unwrap();
+        let conflict = host.save_manifest(&equivocation).unwrap_err();
+        assert_eq!(conflict.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(host.load_manifest("monotonic.awe").unwrap(), second);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_manifest_keeps_aweid_owner_stable_across_publishers() {
+        let root = std::env::temp_dir().join(format!(
+            "awe-host-manifest-owner-stable-{}",
+            std::process::id()
+        ));
+        let mut host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
+        let publisher_one =
+            Identity::generate(crate::identity::Username::new("publisher-one").unwrap());
+        let publisher_two =
+            Identity::generate(crate::identity::Username::new("publisher-two").unwrap());
+        let site_owner =
+            Identity::generate(crate::identity::Username::new("site-account-owner").unwrap());
+        let other_owner =
+            Identity::generate(crate::identity::Username::new("other-site-owner").unwrap());
+
+        let first_file = host
+            .publish_file("/index.html", b"owner version one", "text/html")
+            .unwrap();
+        let first = host
+            .publish_manifest_for_user(
+                "owned-stable.awe",
+                1,
+                &publisher_one,
+                &site_owner.public.awe_id.to_hex(),
+                &site_owner.public.public_key,
+                vec![first_file],
+            )
+            .unwrap();
+        host.save_manifest(&first).unwrap();
+
+        let second_file = host
+            .publish_file("/index.html", b"owner version two", "text/html")
+            .unwrap();
+        let second = host
+            .publish_manifest_for_user(
+                "owned-stable.awe",
+                2,
+                &publisher_two,
+                &site_owner.public.awe_id.to_hex(),
+                &site_owner.public.public_key,
+                vec![second_file],
+            )
+            .unwrap();
+        // A site may move to a different publisher Node without changing its AWEID owner.
+        host.save_manifest(&second).unwrap();
+
+        let reassigned_file = host
+            .publish_file("/index.html", b"attempted owner reassignment", "text/html")
+            .unwrap();
+        let reassigned = host
+            .publish_manifest_for_user(
+                "owned-stable.awe",
+                3,
+                &publisher_two,
+                &other_owner.public.awe_id.to_hex(),
+                &other_owner.public.public_key,
+                vec![reassigned_file],
+            )
+            .unwrap();
+        let error = host.save_manifest(&reassigned).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(host.load_manifest("owned-stable.awe").unwrap(), second);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_manifest_allows_legacy_founder_owner_upgrade() {
+        let root = std::env::temp_dir().join(format!(
+            "awe-host-manifest-legacy-upgrade-{}",
+            std::process::id()
+        ));
+        let mut host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
+        let founder =
+            Identity::generate(crate::identity::Username::new("legacy-founder").unwrap());
+
+        let legacy_file = host
+            .publish_file("/index.html", b"legacy version", "text/html")
+            .unwrap();
+        let legacy = host
+            .publish_manifest("legacy-upgrade.awe", 1, &founder, vec![legacy_file])
+            .unwrap();
+        host.save_manifest(&legacy).unwrap();
+
+        let upgraded_file = host
+            .publish_file("/index.html", b"explicit AWEID owner", "text/html")
+            .unwrap();
+        let upgraded = host
+            .publish_manifest_for_user(
+                "legacy-upgrade.awe",
+                2,
+                &founder,
+                &founder.public.awe_id.to_hex(),
+                &founder.public.public_key,
+                vec![upgraded_file],
+            )
+            .unwrap();
+        host.save_manifest(&upgraded).unwrap();
+        assert_eq!(host.load_manifest("legacy-upgrade.awe").unwrap(), upgraded);
 
         let _ = fs::remove_dir_all(root);
     }
