@@ -38,10 +38,16 @@ jobs:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      # On pull_request events, checkout defaults to GitHub's synthetic
+      # refs/pull/<number>/merge commit, so CI validates the proposed result
+      # against the target branch rather than testing only the source branch.
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
           fetch-depth: 2
+      - name: Verify pull request merge commit checkout
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -113,9 +119,13 @@ jobs:
     name: Architecture integrity checks
     runs-on: ubuntu-24.04
     steps:
+      # Use the pull request merge ref so architecture checks cover
+      # the combined source + target tree.
       - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.head_ref || github.ref_name }}
+      - name: Verify pull request merge commit checkout
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Reject unfinished markers
         shell: bash
         run: |
