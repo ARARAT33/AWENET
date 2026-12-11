@@ -782,6 +782,7 @@ mod tests {
             "awe-host-oversized-manifest-{}",
             std::process::id()
         ));
+        let _ = fs::remove_dir_all(&root);
         let host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
         let path = host.manifest_path("oversized-site");
         let file = fs::File::create(&path).unwrap();
@@ -797,6 +798,7 @@ mod tests {
     fn garbage_collection_preserves_objects_when_manifest_exceeds_size_limit() {
         let root =
             std::env::temp_dir().join(format!("awe-host-oversized-gc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         let mut host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
         let owner = Identity::generate(crate::identity::Username::new("oversized-gc").unwrap());
         let live = host
@@ -849,6 +851,7 @@ mod tests {
     fn publish_manifest_rejects_excessive_file_count_and_metadata() {
         let root =
             std::env::temp_dir().join(format!("awe-host-manifest-limits-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         let mut host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
         let owner = Identity::generate(crate::identity::Username::new("manifest-limits").unwrap());
         let file = host
