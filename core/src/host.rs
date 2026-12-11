@@ -778,8 +778,10 @@ mod tests {
 
     #[test]
     fn load_manifest_rejects_oversized_manifest_files() {
-        let root = std::env::temp_dir()
-            .join(format!("awe-host-oversized-manifest-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "awe-host-oversized-manifest-{}",
+            std::process::id()
+        ));
         let host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
         let path = host.manifest_path("oversized-site");
         let file = fs::File::create(&path).unwrap();
@@ -793,15 +795,19 @@ mod tests {
 
     #[test]
     fn garbage_collection_preserves_objects_when_manifest_exceeds_size_limit() {
-        let root = std::env::temp_dir()
-            .join(format!("awe-host-oversized-gc-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("awe-host-oversized-gc-{}", std::process::id()));
         let mut host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
         let owner = Identity::generate(crate::identity::Username::new("oversized-gc").unwrap());
         let live = host
             .publish_file("/index.html", b"live site object", "text/html")
             .unwrap();
         let orphan = host
-            .publish_file("/orphan.bin", b"must remain until safe", "application/octet-stream")
+            .publish_file(
+                "/orphan.bin",
+                b"must remain until safe",
+                "application/octet-stream",
+            )
             .unwrap();
         let manifest = host
             .publish_manifest("bounded-gc-site", 1, &owner, vec![live.clone()])
@@ -815,7 +821,10 @@ mod tests {
 
         let mut reopened = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
         assert!(reopened.cleanup_pending());
-        assert_eq!(reopened.store.get(&live.object_id).unwrap(), b"live site object");
+        assert_eq!(
+            reopened.store.get(&live.object_id).unwrap(),
+            b"live site object"
+        );
         assert_eq!(
             reopened.store.get(&orphan.object_id).unwrap(),
             b"must remain until safe"
@@ -824,7 +833,10 @@ mod tests {
         fs::remove_file(&oversized_path).unwrap();
         assert_eq!(reopened.collect_garbage().unwrap(), 1);
         assert!(!reopened.cleanup_pending());
-        assert_eq!(reopened.store.get(&live.object_id).unwrap(), b"live site object");
+        assert_eq!(
+            reopened.store.get(&live.object_id).unwrap(),
+            b"live site object"
+        );
         assert_eq!(
             reopened.store.get(&orphan.object_id).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -835,8 +847,8 @@ mod tests {
 
     #[test]
     fn publish_manifest_rejects_excessive_file_count_and_metadata() {
-        let root = std::env::temp_dir()
-            .join(format!("awe-host-manifest-limits-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("awe-host-manifest-limits-{}", std::process::id()));
         let mut host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
         let owner = Identity::generate(crate::identity::Username::new("manifest-limits").unwrap());
         let file = host
