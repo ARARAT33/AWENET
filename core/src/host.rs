@@ -806,7 +806,8 @@ mod tests {
             std::env::temp_dir().join(format!("awe-host-symlink-manifest-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
-        let owner = Identity::generate(crate::identity::Username::new("symlink-site-owner").unwrap());
+        let owner =
+            Identity::generate(crate::identity::Username::new("symlink-site-owner").unwrap());
         let hosted = host
             .publish_file("/index.html", b"symlink target", "text/html")
             .unwrap();
