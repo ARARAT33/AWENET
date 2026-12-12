@@ -802,10 +802,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn load_manifest_rejects_symlink_manifest_files() {
-        let root = std::env::temp_dir().join(format!(
-            "awe-host-symlink-manifest-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("awe-host-symlink-manifest-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
         let target = root.join("target.json");
