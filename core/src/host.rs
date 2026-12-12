@@ -40,7 +40,7 @@ fn open_regular_manifest(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     #[cfg(windows)]
     {
@@ -796,6 +796,25 @@ mod tests {
 
         let error = host.load_manifest("example.awe").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_manifest_rejects_fifo_manifest_files_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = std::env::temp_dir().join(format!("awe-host-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
+        let path = host.manifest_path("fifo-site");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        // SAFETY: c_path is NUL-terminated and remains alive for the mkfifo call.
+        let result = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(result, 0);
+        assert!(host.load_manifest("fifo-site").is_err());
+
         let _ = fs::remove_dir_all(root);
     }
 
