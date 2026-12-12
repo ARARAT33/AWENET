@@ -817,6 +817,20 @@ mod tests {
     }
 
     #[test]
+    fn load_manifest_rejects_manifest_directories() {
+        let root =
+            std::env::temp_dir().join(format!("awe-host-manifest-directory-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
+        let path = host.manifest_path("directory-site");
+        fs::create_dir(&path).unwrap();
+
+        assert!(host.load_manifest("directory-site").is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn load_manifest_rejects_oversized_manifest_files() {
         let root = std::env::temp_dir().join(format!(
             "awe-host-oversized-manifest-{}",
