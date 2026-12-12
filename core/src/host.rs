@@ -806,8 +806,15 @@ mod tests {
             std::env::temp_dir().join(format!("awe-host-symlink-manifest-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
+        let owner = Identity::generate(crate::identity::Username::new("symlink-site-owner").unwrap());
+        let hosted = host
+            .publish_file("/index.html", b"symlink target", "text/html")
+            .unwrap();
+        let manifest = host
+            .publish_manifest("symlink-site", 1, &owner, vec![hosted])
+            .unwrap();
         let target = root.join("target.json");
-        fs::write(&target, b"{}").unwrap();
+        fs::write(&target, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
         let path = host.manifest_path("symlink-site");
         std::os::unix::fs::symlink(&target, &path).unwrap();
 
