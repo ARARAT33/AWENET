@@ -10,7 +10,7 @@ The host now applies these limits at creation, signing, verification and persist
 - Maximum content-type length: 256 bytes.
 - Path and content-type metadata may not contain control characters.
 
-`load_manifest_from_path` opens only regular files, checks the opened file's length, and reads through a 16 MiB + 1 byte cap. The extra byte detects a file that grows after the initial metadata check. Oversized files are rejected as invalid data.
+`load_manifest_from_path` opens the final path component without following symlinks (`O_NOFOLLOW` on Unix and `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), validates the opened handle as a regular file, and reads through a 16 MiB + 1 byte cap. This avoids a check-then-open symlink race. The extra byte detects a file that grows after the initial metadata check. Oversized files are rejected as invalid data.
 
 Directory enumeration uses the same bounded loader. Therefore startup garbage collection cannot mistake an unreadable/oversized manifest for an empty reference set: collection stays pending and preserves every object until the invalid manifest is repaired or removed. The existing atomic manifest writer remains responsible for publication durability.
 
