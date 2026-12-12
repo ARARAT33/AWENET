@@ -818,8 +818,10 @@ mod tests {
 
     #[test]
     fn load_manifest_rejects_manifest_directories() {
-        let root =
-            std::env::temp_dir().join(format!("awe-host-manifest-directory-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "awe-host-manifest-directory-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&root);
         let host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
         let path = host.manifest_path("directory-site");
