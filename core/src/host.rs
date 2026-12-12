@@ -29,16 +29,39 @@ fn hosted_file_metadata_is_bounded(file: &HostedFile) -> bool {
             .any(|character| character.is_control())
 }
 
-fn read_bounded_manifest(path: &Path) -> io::Result<Vec<u8>> {
-    let path_metadata = fs::symlink_metadata(path)?;
-    if !path_metadata.file_type().is_file() {
+fn open_regular_manifest(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+
+    // Reject a final-component symlink atomically with the open operation.
+    // A separate symlink_metadata() check followed by File::open() has a
+    // time-of-check/time-of-use race if an untrusted local writer can replace
+    // the directory entry between those calls.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = options.open(path)?;
+    let file_type = file.metadata()?.file_type();
+    if !file_type.is_file() || file_type.is_symlink() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "site manifest is not a regular file",
         ));
     }
+    Ok(file)
+}
 
-    let file = fs::File::open(path)?;
+fn read_bounded_manifest(path: &Path) -> io::Result<Vec<u8>> {
+    let file = open_regular_manifest(path)?;
     let file_len = file.metadata()?.len();
     if file_len > MAX_SITE_MANIFEST_BYTES {
         return Err(io::Error::new(
@@ -773,6 +796,25 @@ mod tests {
 
         let error = host.load_manifest("example.awe").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_manifest_rejects_symlink_manifest_files() {
+        let root = std::env::temp_dir().join(format!(
+            "awe-host-symlink-manifest-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let host = AweHost::open(&root, 10_000_000, HostPolicy::default()).unwrap();
+        let target = root.join("target.json");
+        fs::write(&target, b"{}").unwrap();
+        let path = host.manifest_path("symlink-site");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(host.load_manifest("symlink-site").is_err());
+
         let _ = fs::remove_dir_all(root);
     }
 
