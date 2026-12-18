@@ -173,6 +173,45 @@ mod tests {
     }
 
     #[test]
+    fn enforces_peer_and_ciphertext_envelope_constraints() {
+        let (directory, path) = test_database("constraints");
+        initialize(&path).expect("database should initialize");
+        let connection = Connection::open(&path).expect("database should open");
+
+        let peer_key = [3u8; 32];
+        connection.execute(
+            "INSERT INTO peers(peer_id, public_key, display_name, first_seen)
+             VALUES(?1, ?2, 'test peer', 1)",
+            rusqlite::params!["peer-test", peer_key.as_slice()],
+        ).expect("valid peer should be accepted");
+
+        // An envelope without a known peer must be rejected by the foreign key.
+        assert!(connection.execute(
+            "INSERT INTO message_envelopes(message_id, peer_id, direction, envelope, delivery_state, created_at)
+             VALUES('msg-orphan', 'missing-peer', 'incoming', X'01', 'queued', 2)",
+            [],
+        ).is_err());
+
+        // Plain empty payloads are not valid encrypted envelopes.
+        assert!(connection.execute(
+            "INSERT INTO message_envelopes(message_id, peer_id, direction, envelope, delivery_state, created_at)
+             VALUES('msg-empty', 'peer-test', 'incoming', X'', 'queued', 2)",
+            [],
+        ).is_err());
+
+        // Only ciphertext envelopes up to the documented 1 MiB bound fit this schema.
+        let oversized = vec![0u8; 1_048_577];
+        assert!(connection.execute(
+            "INSERT INTO message_envelopes(message_id, peer_id, direction, envelope, delivery_state, created_at)
+             VALUES('msg-large', 'peer-test', 'incoming', ?1, 'queued', 2)",
+            [oversized],
+        ).is_err());
+
+        drop(connection);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn refuses_to_downgrade_a_newer_schema() {
         let (directory, path) = test_database("newer-schema");
         std::fs::create_dir_all(&directory).expect("test directory should exist");
