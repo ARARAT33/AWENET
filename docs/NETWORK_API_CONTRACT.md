@@ -3,7 +3,7 @@
 # AWENET Native Core API Contract v1 / Native Core API պայմանագիր
 
 Status: incremental implementation; only commands marked implemented below are callable.
-Last reviewed: 2026-12-18
+Last reviewed: 2026-12-19
 Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 
 ## Implemented surface
@@ -16,7 +16,7 @@ Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 - Desktop startup initializes a versioned SQLite database under the Tauri application data directory. The schema includes peer metadata, encrypted-message-envelope slots and file-transfer metadata. Message storage accepts ciphertext envelopes only by contract; no message-send API is exposed yet.
 - The SQLite database enables foreign keys, WAL and secure-delete; on Unix the database file is restricted to mode 0600. Startup refuses to overwrite a schema version newer than the binary supports and verifies SQLite integrity before reporting storage ready. SQLite metadata is not SQLCipher-encrypted; private identity keys remain in the OS credential store.
 - Browser preview returns static unavailable/not-initialized statuses from `src/lib/tauri.ts`. Native identity and local database initialization are not available in browser preview.
-- Network, messaging, file transfer, wallet and remote storage operations are not implemented.
+- Initial network commands are implemented: network_start, network_status, peer_connect and peer_list. The transport uses libp2p TCP + Noise + Yamux, Identify and Ping. DHT, NAT traversal, relay, automatic reconnect, messaging, file transfer, wallet and remote storage remain unimplemented.
 
 ## Contract rules
 
@@ -29,6 +29,15 @@ Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 7. All potentially long operations are asynchronous and cancellable where practical. Enforce payload and resource limits.
 8. Identity secrets are held by the OS credential store, never returned to the frontend or written to repository files.
 9. The local SQLite database is metadata storage, not a claim of encrypted-at-rest message storage or remote replication.
+
+## Implemented P2P command surface
+
+- network_start(listen_address?): starts a TCP listener; default is /ip4/0.0.0.0/tcp/0.
+- network_status(): returns actual listener addresses, established peer IDs and last transport error.
+- peer_connect(address): initiates a dial only when the multiaddress includes /p2p/<expected-peer-id>. The response confirms dial initiation, not successful connection.
+- peer_list(): returns peers with established transport connections only.
+
+Noise authenticates the remote libp2p identity. This transport encryption is not an application-level messaging encryption protocol. Identify and Ping are enabled, but no DHT or automatic peer discovery is present.
 
 ## Planned command surface (not yet implemented)
 
