@@ -2,15 +2,18 @@
 
 # AWENET Native Core API Contract v1 / Native Core API պայմանագիր
 
-Status: design contract; commands listed as planned are NOT implemented unless explicitly marked current.
+Status: incremental implementation; only commands marked implemented below are callable.
 Last reviewed: 2026-12-18
 Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 
-## Current implemented surface
+## Implemented surface
 
 - `get_core_status()` returns `{ name, version, runtime, modules }`.
-- Browser preview returns a static unavailable/not-initialized status from `src/lib/tauri.ts`.
-- No live peer, identity, message, file-transfer, or wallet operation is currently exposed.
+- `identity_create()` creates an Ed25519 signing identity if absent and stores its 32-byte secret in the operating system credential store. It returns only the algorithm and public key. Calling it again returns the existing identity; it never silently replaces it.
+- `identity_public()` returns the existing Ed25519 public key and algorithm. It fails if no identity exists or the OS credential store is unavailable.
+- Identity module status is `ready | not initialized | unavailable`; it does not expose secret material.
+- Browser preview returns static unavailable/not-initialized statuses from `src/lib/tauri.ts`. Native identity commands are not available in browser preview.
+- Network, messaging, file transfer, wallet and remote storage operations are not implemented.
 
 ## Contract rules
 
@@ -21,14 +24,12 @@ Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 5. Secrets and plaintext message/file contents must never appear in status responses or logs.
 6. Browser preview must clearly report native capabilities as unavailable; it must not simulate them.
 7. All potentially long operations are asynchronous and cancellable where practical. Enforce payload and resource limits.
+8. Identity secrets are held by the OS credential store, never returned to the frontend or written to repository files.
 
 ## Planned command surface (not yet implemented)
 
 | Command | Input | Output / guarantee |
 |---|---|---|
-| `get_core_status` | none | Current module readiness and runtime |
-| `identity_create` | optional user label | Created local identity metadata; private key never returned |
-| `identity_public` | none | Public key, peer ID and key algorithm |
 | `network_start` | listen addresses, optional bootstrap peers | Actual listener startup result |
 | `network_status` | none | Listener addresses, connected peer count and health |
 | `peer_connect` | multiaddr | Result only after authenticated connection establishment |
@@ -56,12 +57,13 @@ Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 
 ## Agent 1 integration boundary
 
-Frontend may call only commands marked implemented in the current status document. Planned names above are a coordination contract, not a claim of availability. Coordinate breaking changes before modifying shared TypeScript types or UI files.
+Frontend may call only commands marked implemented in the current status document. The current frontend bridge has not yet been updated to expose native identity commands; coordinate with Agent 1 before changing shared TypeScript/UI files.
 
 ## Security and acceptance gates
 
 - Peer-connected requires cryptographic authentication, not merely a TCP socket.
 - Message-delivered requires a peer acknowledgement tied to the message ID.
 - File integrity requires a locally computed cryptographic hash checked after transfer.
-- Key generation/storage requires an established cryptographic crate and OS-protected secret storage; no private key in SQLite or frontend state.
+- Identity creation uses OS-backed credential storage and Ed25519. Availability depends on a functioning OS credential service; no plaintext-file fallback is permitted.
 - Every command must validate input sizes, paths, identifiers and permissions.
+- Identity code has a focused public-metadata unit test, but Rust compilation and runtime keyring tests have not yet been verified in CI.
