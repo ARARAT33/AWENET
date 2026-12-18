@@ -23,8 +23,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: source/package.json
       - name: Install dependencies
         working-directory: source
         run: npm install --no-audit --no-fund
