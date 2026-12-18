@@ -6,6 +6,7 @@
 - Require explicit per-app permissions and isolate untrusted application code.
 - Verify signatures and hashes for installers, updates, app packages and network receipts.
 - Protect local secrets with the operating-system credential store where possible.
+- Store the Ed25519 private seed only through the OS keyring adapter; keep the SQLite settings database free of private keys, tokens and message content.
 - Recovery must use user-controlled recovery material and trusted-device approval.
 - Apply rate limits, abuse controls and replay protection to network and wallet actions.
 - Treat peer-provided content and metadata as untrusted input.

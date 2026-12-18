@@ -17,18 +17,26 @@ jobs:
       # instead of using checkout versions that initialize SHA-1 repositories.
       - name: Download source
         run: |
-          curl -fL "https://codeload.github.com/ARARAT33/AWENET/tar.gz/refs/heads/main" -o source.tar.gz
+          curl -fL "https://codeload.github.com/${{ github.repository }}/tar.gz/${{ github.sha }}" -o source.tar.gz
           mkdir source
           tar -xzf source.tar.gz --strip-components=1 -C source
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install dependencies
         working-directory: source
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl wget file pkg-config dpkg-dev squashfs-tools patchelf libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev
       - name: Build web app
         working-directory: source
         run: npm run build
+      - name: Test Rust core
+        working-directory: source/src-tauri
+        run: cargo test --locked
       - uses: actions/upload-artifact@v4
         with:
           name: awenet-web-dist

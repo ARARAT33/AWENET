@@ -15,14 +15,14 @@ jobs:
       - name: Download source
         shell: pwsh
         run: |
-          Invoke-WebRequest "https://codeload.github.com/ARARAT33/AWENET/tar.gz/refs/tags/${{ github.ref_name }}" -OutFile source.tar.gz
+          Invoke-WebRequest "https://codeload.github.com/ARARAT33/AWENET/tar.gz/${{ github.sha }}" -OutFile source.tar.gz
           New-Item -ItemType Directory source | Out-Null
           tar -xzf source.tar.gz --strip-components=1 -C source
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
         working-directory: source
       - run: npm run tauri build
         working-directory: source
@@ -45,7 +45,7 @@ jobs:
     steps:
       - name: Download source
         run: |
-          curl -fL "https://codeload.github.com/ARARAT33/AWENET/tar.gz/refs/tags/${{ github.ref_name }}" -o source.tar.gz
+          curl -fL "https://codeload.github.com/ARARAT33/AWENET/tar.gz/${{ github.sha }}" -o source.tar.gz
           mkdir source
           tar -xzf source.tar.gz --strip-components=1 -C source
       - uses: actions/setup-node@v4
@@ -55,31 +55,41 @@ jobs:
       - name: Install Tauri Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev
-      - run: npm install --no-audit --no-fund
+          sudo apt-get install -y build-essential curl wget file pkg-config dpkg-dev squashfs-tools patchelf libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev
+      - run: npm ci --no-audit --no-fund
         working-directory: source
-      - run: npm run tauri build
+      - name: Test Rust core
+        working-directory: source/src-tauri
+        run: cargo test --locked
+      - name: Download AppImage runtime
+        run: curl -fL "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64" -o runtime-x86_64
+      - name: Build desktop app
         working-directory: source
+        env:
+          LDAI_RUNTIME_FILE: ${{ github.workspace }}/runtime-x86_64
+        run: npm run tauri build
       - uses: actions/upload-artifact@v4
         with:
           name: AWENET-Linux-installers
           path: |
             source/src-tauri/target/release/bundle/deb/*.deb
+            source/src-tauri/target/release/bundle/rpm/*.rpm
             source/src-tauri/target/release/bundle/appimage/*.AppImage
+            source/src-tauri/target/release/bundle/pacman/*.tar.gz
           if-no-files-found: error
   macos:
     runs-on: macos-latest
     steps:
       - name: Download source
         run: |
-          curl -fL "https://codeload.github.com/ARARAT33/AWENET/tar.gz/refs/tags/${{ github.ref_name }}" -o source.tar.gz
+          curl -fL "https://codeload.github.com/ARARAT33/AWENET/tar.gz/${{ github.sha }}" -o source.tar.gz
           mkdir source
           tar -xzf source.tar.gz --strip-components=1 -C source
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
         working-directory: source
       - run: npm run tauri build
         working-directory: source

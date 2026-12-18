@@ -14,7 +14,8 @@ One installable experience for Browser, Messenger, App Store, ONECOIN wallet, Fi
 - Tauri 2 desktop application shell.
 - Progressive Web App (PWA) manifest and service-worker build integration, allowing installation from a supported browser after the web build is hosted over HTTPS.
 - Cross-platform desktop build workflows for Windows, Linux, and macOS.
-- The native core currently reports module status only. Identity, P2P, messaging, storage, wallet, app marketplace and admin operations are not yet implemented.
+- The native core implements Ed25519 identity creation, signing/verification and OS credential-store storage, plus SQLite-backed local settings.
+- P2P, messaging, encrypted file storage, wallet, app marketplace and admin operations are not yet implemented. Identity unit tests use an in-memory secret store; OS keyring integration still requires on-device validation.
 
 A build workflow is not proof that an installer has been successfully produced. Check GitHub Actions and the release artifacts before installing. See [IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
 
@@ -36,12 +37,12 @@ Run the **AWENET desktop builds** workflow in GitHub Actions, or push a version 
 - Native core: Rust
 - UI: React + TypeScript + Vite
 - PWA: vite-plugin-pwa / Workbox
-- Local persistence target: SQLite
+- Local persistence: SQLite for settings; encrypted file storage remains a target
 - P2P integration target: rust-libp2p (Kademlia, QUIC/TCP, relay, AutoNAT)
 - Browser target: system WebView (WebView2 on Windows)
 - Calls target: WebRTC
 - Distributed content target: IPFS/Kubo adapter
-- Identity target: Ed25519 and X25519 through established libraries
+- Identity: Ed25519 through ed25519-dalek; X25519 remains a target
 - Wallet target: selected external blockchain integration; no custom blockchain
 - Sandboxed app execution target: WebAssembly / Wasmtime
 
@@ -60,6 +61,12 @@ Desktop development and builds:
 npm run tauri dev
 npm run build
 npm run tauri build
+```
+
+On Ubuntu/Debian, install the Tauri and AppImage build prerequisites first:
+
+```sh
+sudo apt-get install build-essential pkg-config dpkg-dev squashfs-tools patchelf libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev
 ```
 
 ## Security
