@@ -1,6 +1,8 @@
 # Implementation Status / Իրականացման վիճակ
 
-A source module or build workflow existing does not mean its end-to-end feature works.
+Last verified: 2026-12-18 against `main` commit `38f9cf90667152a8faaf625f53a41c9603494c8b5e70242c824b2373b0a93e54`.
+
+A source module or build workflow existing does not mean its end-to-end feature works. The native API coordination contract is documented in [NETWORK_API_CONTRACT.md](NETWORK_API_CONTRACT.md); its planned commands are not implemented until this table says otherwise.
 
 | Area | Current state | Required proof / Հաստատման պահանջ |
 |---|---|---|
