@@ -12,7 +12,10 @@ Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 - `identity_create()` creates an Ed25519 signing identity if absent and stores its 32-byte secret in the operating system credential store. It returns only the algorithm and public key. Calling it again returns the existing identity; it never silently replaces it.
 - `identity_public()` returns the existing Ed25519 public key and algorithm. It fails if no identity exists or the OS credential store is unavailable.
 - Identity module status is `ready | not initialized | unavailable`; it does not expose secret material.
-- Browser preview returns static unavailable/not-initialized statuses from `src/lib/tauri.ts`. Native identity commands are not available in browser preview.
+- Internal Ed25519 peer-challenge signing and verification helpers use a domain-separated transcript and enforce a 1–256 byte challenge. They are not yet connected to a network handshake and do not establish peer trust by themselves.
+- Desktop startup initializes a versioned SQLite database under the Tauri application data directory. The schema includes peer metadata, encrypted-message-envelope slots and file-transfer metadata. Message storage accepts ciphertext envelopes only by contract; no message-send API is exposed yet.
+- The SQLite database enables foreign keys, WAL and secure-delete; on Unix the database file is restricted to mode 0600. SQLite metadata is not SQLCipher-encrypted; private identity keys remain in the OS credential store.
+- Browser preview returns static unavailable/not-initialized statuses from `src/lib/tauri.ts`. Native identity and local database initialization are not available in browser preview.
 - Network, messaging, file transfer, wallet and remote storage operations are not implemented.
 
 ## Contract rules
@@ -25,6 +28,7 @@ Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 6. Browser preview must clearly report native capabilities as unavailable; it must not simulate them.
 7. All potentially long operations are asynchronous and cancellable where practical. Enforce payload and resource limits.
 8. Identity secrets are held by the OS credential store, never returned to the frontend or written to repository files.
+9. The local SQLite database is metadata storage, not a claim of encrypted-at-rest message storage or remote replication.
 
 ## Planned command surface (not yet implemented)
 
@@ -32,10 +36,10 @@ Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 |---|---|---|
 | `network_start` | listen addresses, optional bootstrap peers | Actual listener startup result |
 | `network_status` | none | Listener addresses, connected peer count and health |
-| `peer_connect` | multiaddr | Result only after authenticated connection establishment |
+| `peer_connect` | multiaddr and expected peer fingerprint | Result only after authenticated connection and explicit trust validation |
 | `peer_list` | none | Currently connected peers only |
-| `message_send` | peer ID, message ID, plaintext payload | Accepted/persisted/enqueued state; delivery is a separate state |
-| `message_list` | peer ID, cursor, bounded limit | Persisted messages for that peer |
+| `message_send` | peer ID, message ID, encrypted envelope | Accepted/persisted/enqueued state; delivery is a separate state |
+| `message_list` | peer ID, cursor, bounded limit | Persisted encrypted envelopes for that peer |
 | `file_offer` | peer ID, file metadata and local file handle | Transfer offer ID after local validation |
 | `file_accept` | offer ID, destination choice | Accepted transfer state |
 | `file_transfer_status` | transfer ID | Actual byte counts and terminal state |
@@ -57,13 +61,13 @@ Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 
 ## Agent 1 integration boundary
 
-Frontend may call only commands marked implemented in the current status document. The current frontend bridge has not yet been updated to expose native identity commands; coordinate with Agent 1 before changing shared TypeScript/UI files.
+Frontend may call only commands marked implemented in the current status document. The current frontend bridge has not yet been updated to expose native identity commands or storage state; coordinate with Agent 1 before changing shared TypeScript/UI files.
 
 ## Security and acceptance gates
 
-- Peer-connected requires cryptographic authentication, not merely a TCP socket.
+- Peer-connected requires authenticated transport plus verification against an expected/trusted peer key; self-signed identity proof alone is insufficient.
 - Message-delivered requires a peer acknowledgement tied to the message ID.
 - File integrity requires a locally computed cryptographic hash checked after transfer.
 - Identity creation uses OS-backed credential storage and Ed25519. Availability depends on a functioning OS credential service; no plaintext-file fallback is permitted.
 - Every command must validate input sizes, paths, identifiers and permissions.
-- Identity code has a focused public-metadata unit test, but Rust compilation and runtime keyring tests have not yet been verified in CI.
+- Unit tests cover public metadata, challenge bounds, challenge signature binding, and SQLite schema initialization. Rust compilation and platform runtime tests have not yet been verified in CI.
