@@ -14,7 +14,7 @@ Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 - Identity module status is `ready | not initialized | unavailable`; it does not expose secret material.
 - Internal Ed25519 peer-challenge signing and verification helpers use a domain-separated transcript and enforce a 1–256 byte challenge. They are not yet connected to a network handshake and do not establish peer trust by themselves.
 - Desktop startup initializes a versioned SQLite database under the Tauri application data directory. The schema includes peer metadata, encrypted-message-envelope slots and file-transfer metadata. Message storage accepts ciphertext envelopes only by contract; no message-send API is exposed yet.
-- The SQLite database enables foreign keys, WAL and secure-delete; on Unix the database file is restricted to mode 0600. SQLite metadata is not SQLCipher-encrypted; private identity keys remain in the OS credential store.
+- The SQLite database enables foreign keys, WAL and secure-delete; on Unix the database file is restricted to mode 0600. Startup refuses to overwrite a schema version newer than the binary supports and verifies SQLite integrity before reporting storage ready. SQLite metadata is not SQLCipher-encrypted; private identity keys remain in the OS credential store.
 - Browser preview returns static unavailable/not-initialized statuses from `src/lib/tauri.ts`. Native identity and local database initialization are not available in browser preview.
 - Network, messaging, file transfer, wallet and remote storage operations are not implemented.
 
