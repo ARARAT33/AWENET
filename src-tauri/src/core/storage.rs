@@ -177,6 +177,8 @@ mod tests {
         let (directory, path) = test_database("constraints");
         initialize(&path).expect("database should initialize");
         let connection = Connection::open(&path).expect("database should open");
+        connection.pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign key enforcement should be enabled");
 
         let peer_key = [3u8; 32];
         connection.execute(
