@@ -1,6 +1,6 @@
 # Implementation Status / Իրականացման վիճակ
 
-Last updated: 2026-12-18. Latest implementation commit: `c0546f9a2b67807e28ee430a9e686fc120706d86a223d58314e054f92708b98e`.
+Last updated: 2026-12-18. Latest commit: `f25708f36f64df46dd7170bde6ffd3b5e4dd12fab150ef9a5f6973261ea989ee`.
 
 A source module or build workflow existing does not mean its end-to-end feature works. The native API contract is documented in [NETWORK_API_CONTRACT.md](NETWORK_API_CONTRACT.md). Only explicitly implemented commands below may be called by the frontend.
 
@@ -9,7 +9,7 @@ A source module or build workflow existing does not mean its end-to-end feature 
 | React UI | Existing UI retained; Agent 1 owns frontend integration | UI regression, responsive and accessibility checks |
 | PWA | Manifest, app icon and Workbox service-worker integration added | Successful HTTPS deployment and install test on Android/iOS/desktop |
 | Tauri desktop | Desktop shell and native packaging enabled | Successful clean build and install/uninstall on each OS |
-| Build automation | GitHub Actions for web plus Windows/Linux/macOS desktop builds | Green Actions runs and downloadable artifacts |
+| Build automation | GitHub Actions for web plus Windows/Linux/macOS desktop builds; added `.github/workflows/native-rust.yml` for Rust check/tests on all three OS families | Green Actions runs and downloadable artifacts |
 | Rust Core | Status command plus native Ed25519 identity commands | Clean Rust build and command-level tests |
 | Identity | Implemented: Ed25519 keypair creation; private key stored using OS credential store; public metadata only exposed | Verify Windows Credential Manager, macOS Keychain, Linux Secret Service; persistence/restart and error-path tests |
 | P2P | Adapter placeholder; no live transport | Two physical devices, discovery, authenticated session, reconnect |
@@ -31,7 +31,7 @@ A source module or build workflow existing does not mean its end-to-end feature 
 - Secret storage: operating-system credential store through the `keyring` crate. No plaintext-file fallback.
 - Repeated create calls return the existing identity and do not replace it.
 - Frontend bridge is intentionally unchanged pending Agent 1 coordination.
-- Rust compilation, platform keyring behavior and runtime tests have NOT yet been verified in this session.
+- Rust compilation, platform keyring behavior and runtime tests have NOT yet been verified in this session. The new native Rust workflow is committed, but no run result is visible yet.
 
 ## Release gate
 
