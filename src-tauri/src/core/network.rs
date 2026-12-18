@@ -12,6 +12,7 @@ use super::identity;
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct NetworkStatus {
     pub running: bool,
+    pub local_peer_id: Option<String>,
     pub listen_addresses: Vec<String>,
     pub connected_peers: Vec<String>,
     pub last_error: Option<String>,
@@ -72,7 +73,12 @@ pub fn start(listen_address: Option<String>) -> Result<NetworkStatus, String> {
     swarm.listen_on(address)
         .map_err(|error| format!("could not start P2P listener: {error}"))?;
 
-    let status = Arc::new(Mutex::new(NetworkStatus { running: true, ..Default::default() }));
+    let local_peer_id = swarm.local_peer_id().to_string();
+    let status = Arc::new(Mutex::new(NetworkStatus {
+        running: true,
+        local_peer_id: Some(local_peer_id),
+        ..Default::default()
+    }));
     let (commands, mut receiver) = mpsc::unbounded_channel();
     let task_status = Arc::clone(&status);
     tauri::async_runtime::spawn(async move {
@@ -104,9 +110,11 @@ pub fn start(listen_address: Option<String>) -> Result<NetworkStatus, String> {
                             }
                         }
                     }
-                    SwarmEvent::ConnectionClosed { peer_id, .. } => {
-                        if let Ok(mut state) = task_status.lock() {
-                            state.connected_peers.retain(|p| p != &peer_id.to_string());
+                    SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => {
+                        if num_established == 0 {
+                            if let Ok(mut state) = task_status.lock() {
+                                state.connected_peers.retain(|p| p != &peer_id.to_string());
+                            }
                         }
                     }
                     SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
@@ -141,7 +149,7 @@ pub fn start(listen_address: Option<String>) -> Result<NetworkStatus, String> {
 pub async fn connect(address: String) -> Result<String, String> {
     let address: Multiaddr = address.parse()
         .map_err(|_| "peer address is not a valid multiaddress".to_string())?;
-    if !address.iter().any(|part| matches!(part, libp2p::multiaddr::Protocol::P2p(_))) {
+    if !matches!(address.iter().last(), Some(libp2p::multiaddr::Protocol::P2p(_))) {
         return Err("peer address must include /p2p/<expected-peer-id>".to_string());
     }
     let sender = {
