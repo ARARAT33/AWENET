@@ -1,60 +1,74 @@
 # AWENET
 
-AWENET is a unified desktop application built on existing technologies. The repository is the source of truth for the product.
+AWENET is a cross-device application project using existing technologies. The repository is the source of truth for implementation status.
 
 ## Product direction
 
-A single installable application with Browser, Messenger, App Store, ONECOIN wallet, Files, P2P networking, resource sharing, identity, and founder administration.
+One installable experience for Browser, Messenger, App Store, ONECOIN wallet, Files, P2P networking, resource sharing, identity, and founder administration.
 
-**Engineering rule:** reuse mature, maintained technologies. Do not invent a browser engine, cryptographic algorithms, transport protocols, programming language, or blockchain.
+**Engineering rule:** reuse mature technologies. Do not invent a browser engine, cryptographic algorithms, transport protocols, programming language, or blockchain.
 
-## Current implementation status
+## What works in this repository today
 
-This repository was initialized as a clean project scaffold. A module existing in the source tree does not mean its end-to-end feature is complete. See [IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for the explicit status of every subsystem.
+- React + TypeScript user interface with Armenian navigation.
+- Tauri 2 desktop application shell.
+- Progressive Web App (PWA) manifest and service-worker build integration, allowing installation from a supported browser after the web build is hosted over HTTPS.
+- Cross-platform desktop build workflows for Windows, Linux, and macOS.
+- The native core currently reports module status only. Identity, P2P, messaging, storage, wallet, app marketplace and admin operations are not yet implemented.
+
+A build workflow is not proof that an installer has been successfully produced. Check GitHub Actions and the release artifacts before installing. See [IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
+
+## Install on different devices
+
+### Web / Android / iPhone / tablet
+After the PWA build is deployed to an HTTPS website:
+- Android / desktop Chrome or Edge: open the site and choose **Install app**.
+- iPhone / iPad: open the site in Safari, choose **Share**, then **Add to Home Screen**.
+
+The service worker caches the app shell; it does not make network-dependent services work offline.
+
+### Windows / macOS / Linux
+Run the **AWENET desktop builds** workflow in GitHub Actions, or push a version tag such as `v0.1.0`. The workflow is configured to produce platform-native installers and attach release files for tags. The first successful run is still required before installers can be called verified.
 
 ## Technology baseline
 
 - Desktop shell: Tauri 2
 - Native core: Rust
 - UI: React + TypeScript + Vite
-- Local persistence: SQLite
+- PWA: vite-plugin-pwa / Workbox
+- Local persistence target: SQLite
 - P2P integration target: rust-libp2p (Kademlia, QUIC/TCP, relay, AutoNAT)
-- Browser: system WebView (WebView2 on Windows)
-- Calls: WebRTC
-- Distributed content: IPFS/Kubo adapter
-- Identity: Ed25519 and X25519 through established libraries
-- Wallet: external EVM-compatible network integration; no custom blockchain
-- Sandboxed app execution: WebAssembly / Wasmtime
+- Browser target: system WebView (WebView2 on Windows)
+- Calls target: WebRTC
+- Distributed content target: IPFS/Kubo adapter
+- Identity target: Ed25519 and X25519 through established libraries
+- Wallet target: selected external blockchain integration; no custom blockchain
+- Sandboxed app execution target: WebAssembly / Wasmtime
 
 ## Development
 
-Requirements: Rust stable, Node.js LTS, npm, and the platform prerequisites for Tauri 2.
+Requirements: Rust stable, Node.js LTS, npm, and platform prerequisites for Tauri 2.
 
 ```sh
 npm install
-npm run tauri dev
+npm run dev
 ```
 
-Build:
+Desktop development and builds:
 
 ```sh
+npm run tauri dev
 npm run build
 npm run tauri build
 ```
 
-## Project structure
-
-- `src/`: React application
-- `src-tauri/`: Tauri application and Rust core
-- `docs/`: architecture, security, roadmap, and acceptance criteria
-
 ## Security
 
-Never upload private keys, recovery phrases, wallet secrets, or unencrypted user content. All privileged operations must be permission-gated and auditable. Do not present demo balances or simulated resource rewards as real money.
+Never upload private keys, recovery phrases, wallet secrets, or unencrypted user content. Privileged operations must be permission-gated and auditable. Do not present demo balances or simulated resource rewards as real money.
 
 ## Languages
 
-User-facing interface and documentation should support Armenian and English. New architecture and security decisions must be documented in both languages where practical.
+The interface and documentation should support Armenian and English. New architecture and security decisions should be documented in both languages where practical.
 
 ## License
 
