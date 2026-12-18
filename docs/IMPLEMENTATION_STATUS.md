@@ -1,6 +1,6 @@
 # Implementation Status / Իրականացման վիճակ
 
-Last updated: 2026-12-18. Latest verified commit before this status update: `c916720cdb80b778535ed5346147dd55ad2c506b0fd9fffed8e888037d536760`.
+Last updated: 2026-12-18. Latest implementation commit: `7542dd36f5eb7e502a0edb4dac1a5e0c9225017307a2f132cf4bc51e45c4da5b` (SQLite migration safety and integrity verification).
 
 A source module or build workflow existing does not mean its end-to-end feature works. The native API contract is documented in [NETWORK_API_CONTRACT.md](NETWORK_API_CONTRACT.md). Only explicitly implemented commands below may be called by the frontend.
 
@@ -28,7 +28,8 @@ A source module or build workflow existing does not mean its end-to-end feature 
 - Tauri commands: `identity_create`, `identity_public`, `get_core_status`.
 - Identity algorithm: Ed25519. Secret material stays in the OS credential store.
 - Internal challenge-proof helpers use a domain-separated signature transcript and bounded input. They are not a peer connection protocol or a trust decision.
-- SQLite schema initializes under Tauri's app data directory. WAL, foreign keys and secure-delete are enabled; Unix database file permissions are set to 0600.
+- SQLite schema initializes under Tauri's app data directory. WAL, foreign keys and secure-delete are enabled; Unix database file permissions are set to 0600. Startup refuses schema versions newer than the binary supports and runs `PRAGMA integrity_check` before marking storage ready.
+- Storage tests cover repeat initialization, schema version preservation on a newer-version refusal, and SQLite integrity verification.
 - SQLite currently stores metadata and has a slot for encrypted message envelopes; no plaintext-message API is implemented. The database itself is not SQLCipher-encrypted.
 - Frontend bridge remains unchanged pending Agent 1 coordination.
 
