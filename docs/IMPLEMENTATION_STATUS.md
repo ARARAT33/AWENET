@@ -1,6 +1,6 @@
 # Implementation Status / Իրականացման վիճակ
 
-Last updated: 2026-12-19. Latest implementation commit: `7542dd36f5eb7e502a0edb4dac1a5e0c9225017307a2f132cf4bc51e45c4da5b` (SQLite migration safety and integrity verification).
+Last updated: 2026-12-19. Latest implementation commit: `06b77d35d85da268ea9f1efdf084cbeac2d345c83e3016e2af46af1eede52308` (libp2p Ed25519 feature enabled).
 
 A source module or build workflow existing does not mean its end-to-end feature works. The native API contract is documented in [NETWORK_API_CONTRACT.md](NETWORK_API_CONTRACT.md). Only explicitly implemented commands below may be called by the frontend.
 
@@ -12,7 +12,7 @@ A source module or build workflow existing does not mean its end-to-end feature 
 | Build automation | GitHub Actions for web plus Windows/Linux/macOS desktop builds; `.github/workflows/native-rust.yml` adds Rust check/tests on all three OS families | Green Actions runs and downloadable artifacts |
 | Rust Core | Status command plus native Ed25519 identity commands and SQLite initialization | Clean Rust build and command-level tests |
 | Identity | Ed25519 keypair; private key stored in OS credential store; public metadata only exposed; bounded domain-separated peer challenge sign/verify primitives | Verify Windows Credential Manager, macOS Keychain, Linux Secret Service; persistence/restart and trust-pinning tests |
-| P2P | Initial libp2p TCP + Noise + Yamux transport, Identify/Ping, listener, explicit PeerId dial and live peer list; no DHT/NAT/relay/reconnect | CI build and two-device LAN/internet tests |
+| P2P | Initial libp2p TCP + Noise + Yamux transport, Identify/Ping, listener, local PeerId reporting, explicit PeerId dial and live peer list; no DHT/NAT/relay/reconnect | CI build and two-device LAN/internet tests |
 | DHT / NAT / relay | Not implemented | Multi-network NAT and relay tests |
 | Local Storage | Versioned SQLite database initializes at desktop startup; peer metadata, encrypted-envelope slots and file-transfer metadata schema | Migration, backup/restore, filesystem permission and data recovery tests; SQLCipher not enabled |
 | Messenger | Not implemented; no message API or encryption protocol | E2E private/group delivery and offline queue |
