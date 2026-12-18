@@ -19,7 +19,6 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi", "appimage", "deb", "dmg"],
     "category": "Network",
     "shortDescription": "AWENET unified digital ecosystem",
     "longDescription": "AWENET desktop client and network platform."
