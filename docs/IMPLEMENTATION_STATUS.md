@@ -1,6 +1,6 @@
 # Implementation Status / Իրականացման վիճակ
 
-Last updated: 2026-12-18. Latest commit: `6ea3c85abc0eabb11b8e6b2d87948820cfb28bcb167f7d713e442afc777d0420`.
+Last updated: 2026-12-18. Latest verified commit before this status update: `c916720cdb80b778535ed5346147dd55ad2c506b0fd9fffed8e888037d536760`.
 
 A source module or build workflow existing does not mean its end-to-end feature works. The native API contract is documented in [NETWORK_API_CONTRACT.md](NETWORK_API_CONTRACT.md). Only explicitly implemented commands below may be called by the frontend.
 
@@ -8,30 +8,33 @@ A source module or build workflow existing does not mean its end-to-end feature 
 |---|---|---|
 | React UI | Existing UI retained; Agent 1 owns frontend integration | UI regression, responsive and accessibility checks |
 | PWA | Manifest, app icon and Workbox service-worker integration added | Successful HTTPS deployment and install test on Android/iOS/desktop |
-| Tauri desktop | Desktop shell and native packaging enabled | Successful clean build and install/uninstall on each OS |
-| Build automation | GitHub Actions for web plus Windows/Linux/macOS desktop builds; added `.github/workflows/native-rust.yml` for Rust check/tests on all three OS families | Green Actions runs and downloadable artifacts |
-| Rust Core | Status command plus native Ed25519 identity commands | Clean Rust build and command-level tests |
-| Identity | Implemented: Ed25519 keypair creation; private key stored using OS credential store; public metadata only exposed | Verify Windows Credential Manager, macOS Keychain, Linux Secret Service; persistence/restart and error-path tests |
-| P2P | Adapter placeholder; no live transport | Two physical devices, discovery, authenticated session, reconnect |
+| Tauri desktop | Desktop shell; startup now initializes local app database | Successful clean build and install/uninstall on each OS |
+| Build automation | GitHub Actions for web plus Windows/Linux/macOS desktop builds; `.github/workflows/native-rust.yml` adds Rust check/tests on all three OS families | Green Actions runs and downloadable artifacts |
+| Rust Core | Status command plus native Ed25519 identity commands and SQLite initialization | Clean Rust build and command-level tests |
+| Identity | Ed25519 keypair; private key stored in OS credential store; public metadata only exposed; bounded domain-separated peer challenge sign/verify primitives | Verify Windows Credential Manager, macOS Keychain, Linux Secret Service; persistence/restart and trust-pinning tests |
+| P2P | No live transport, listener, discovery, relay or peer sessions | Two physical devices, discovery, authenticated session, reconnect |
 | DHT / NAT / relay | Not implemented | Multi-network NAT and relay tests |
-| Browser | External-browser handoff | Embedded navigation, history, downloads, permissions |
-| Messenger | Not implemented | E2E private/group delivery and offline queue |
+| Local Storage | Versioned SQLite database initializes at desktop startup; peer metadata, encrypted-envelope slots and file-transfer metadata schema | Migration, backup/restore, filesystem permission and data recovery tests; SQLCipher not enabled |
+| Messenger | Not implemented; no message API or encryption protocol | E2E private/group delivery and offline queue |
 | Voice/video | Not implemented | WebRTC and TURN fallback tests |
-| Storage | Adapter placeholder; no SQLite persistence or replication | Encrypted local persistence, migrations and content replication |
 | ONECOIN | Not implemented | Chain choice, audited contract, signing, testnet validation |
 | Resource market | Not implemented | Verifiable jobs, abuse prevention, accounting |
 | App Store | Not implemented | Signed packages, sandbox, permissions, update/rollback |
 | Admin | Not implemented | RBAC, audit trail, key isolation |
 | Updater | Not implemented | Signed update and rollback validation |
 
-## Identity implementation notes
+## Implemented native foundation
 
-- Native commands: `identity_create` and `identity_public`.
-- Algorithm: Ed25519.
-- Secret storage: operating-system credential store through the `keyring` crate. No plaintext-file fallback.
-- Repeated create calls return the existing identity and do not replace it.
-- Frontend bridge is intentionally unchanged pending Agent 1 coordination.
-- Rust compilation, platform keyring behavior and runtime tests have NOT yet been verified in this session. The new native Rust workflow is committed, but no run result is visible yet.
+- Tauri commands: `identity_create`, `identity_public`, `get_core_status`.
+- Identity algorithm: Ed25519. Secret material stays in the OS credential store.
+- Internal challenge-proof helpers use a domain-separated signature transcript and bounded input. They are not a peer connection protocol or a trust decision.
+- SQLite schema initializes under Tauri's app data directory. WAL, foreign keys and secure-delete are enabled; Unix database file permissions are set to 0600.
+- SQLite currently stores metadata and has a slot for encrypted message envelopes; no plaintext-message API is implemented. The database itself is not SQLCipher-encrypted.
+- Frontend bridge remains unchanged pending Agent 1 coordination.
+
+## Verification status
+
+Unit tests were added for identity public metadata, peer challenge binding/bounds, and SQLite schema initialization. Rust compilation and tests have NOT been run successfully in this session. The native Rust GitHub Actions workflow exists, but no workflow run result has been returned by the connected GitHub interface. Do not treat this as a verified build.
 
 ## Release gate
 
@@ -39,4 +42,4 @@ Do not call a release production-ready until a clean machine can install/update/
 
 ## Important distinction
 
-The current PWA can package and cache the user interface, but it does not yet provide decentralized networking, messaging, wallet transactions, or remote file storage. The native identity implementation is an initial building block, not a complete account, device-approval, recovery, or synchronization system. Desktop workflows are configured, but no successful installer artifact has been verified yet.
+The current PWA can package and cache the user interface, but it does not yet provide decentralized networking, messaging, wallet transactions, or remote file storage. The native identity and local database are foundations, not a complete AWENET ecosystem. Desktop workflows are configured, but no successful installer artifact has been verified yet.
