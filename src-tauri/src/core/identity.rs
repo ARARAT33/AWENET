@@ -2,12 +2,14 @@
 //! Private key bytes are never returned to the frontend, persisted in SQLite,
 //! or included in logs/status output.
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::Serialize;
 
 const SERVICE: &str = "AWENET";
 const ACCOUNT: &str = "default";
+const PEER_PROOF_DOMAIN: &[u8] = b"AWENET/P2P/IDENTITY-PROOF/V1\0";
+const MAX_CHALLENGE_BYTES: usize = 256;
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct IdentityPublic {
@@ -63,6 +65,42 @@ pub fn public_identity() -> Result<IdentityPublic, String> {
     load_signing_key().map(|key| public_metadata(&key))
 }
 
+/// Sign a bounded, domain-separated challenge for a future authenticated peer handshake.
+/// The private key remains inside this module and the OS credential store.
+pub fn sign_peer_challenge(challenge: &[u8]) -> Result<(IdentityPublic, Vec<u8>), String> {
+    if challenge.is_empty() || challenge.len() > MAX_CHALLENGE_BYTES {
+        return Err("peer challenge must contain 1 to 256 bytes".to_string());
+    }
+    let key = load_signing_key()?;
+    let mut transcript = Vec::with_capacity(PEER_PROOF_DOMAIN.len() + challenge.len());
+    transcript.extend_from_slice(PEER_PROOF_DOMAIN);
+    transcript.extend_from_slice(challenge);
+    let signature = key.sign(&transcript);
+    Ok((public_metadata(&key), signature.to_bytes().to_vec()))
+}
+
+/// Verify a peer proof. Callers must still apply trust/pinning policy to the public key.
+pub fn verify_peer_challenge(
+    public_key: &[u8],
+    challenge: &[u8],
+    signature: &[u8],
+) -> Result<bool, String> {
+    if challenge.is_empty() || challenge.len() > MAX_CHALLENGE_BYTES {
+        return Err("peer challenge must contain 1 to 256 bytes".to_string());
+    }
+    let public_bytes: [u8; 32] = public_key
+        .try_into()
+        .map_err(|_| "peer public key must be 32 bytes".to_string())?;
+    let verifying_key = VerifyingKey::from_bytes(&public_bytes)
+        .map_err(|_| "peer public key is invalid".to_string())?;
+    let signature = Signature::from_slice(signature)
+        .map_err(|_| "peer signature is invalid".to_string())?;
+    let mut transcript = Vec::with_capacity(PEER_PROOF_DOMAIN.len() + challenge.len());
+    transcript.extend_from_slice(PEER_PROOF_DOMAIN);
+    transcript.extend_from_slice(challenge);
+    Ok(verifying_key.verify(&transcript, &signature).is_ok())
+}
+
 pub fn status() -> &'static str {
     match load_signing_key() {
         Ok(_) => "ready",
@@ -82,5 +120,25 @@ mod tests {
         assert_eq!(metadata.algorithm, "Ed25519");
         assert_eq!(metadata.public_key.len(), 64);
         assert!(metadata.public_key.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn peer_challenge_signature_verifies_and_is_bound_to_challenge() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let challenge = b"random-peer-challenge";
+        let mut transcript = PEER_PROOF_DOMAIN.to_vec();
+        transcript.extend_from_slice(challenge);
+        let signature = key.sign(&transcript);
+        assert!(key.verifying_key().verify(&transcript, &signature).is_ok());
+
+        let mut altered = PEER_PROOF_DOMAIN.to_vec();
+        altered.extend_from_slice(b"different-challenge");
+        assert!(key.verifying_key().verify(&altered, &signature).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_and_oversized_challenges() {
+        assert!(sign_peer_challenge(&[]).is_err());
+        assert!(sign_peer_challenge(&vec![0u8; MAX_CHALLENGE_BYTES + 1]).is_err());
     }
 }
