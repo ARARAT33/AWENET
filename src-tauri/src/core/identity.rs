@@ -65,6 +65,15 @@ pub fn public_identity() -> Result<IdentityPublic, String> {
     load_signing_key().map(|key| public_metadata(&key))
 }
 
+
+/// Build the libp2p Ed25519 key from the same OS-protected seed.
+/// The keypair is passed only to the native transport and never serialized.
+pub(crate) fn libp2p_keypair() -> Result<libp2p::identity::Keypair, String> {
+    let key = load_signing_key()?;
+    libp2p::identity::Keypair::ed25519_from_bytes(key.to_bytes())
+        .map_err(|_| "stored identity could not initialize the P2P keypair".to_string())
+}
+
 /// Sign a bounded, domain-separated challenge for a future authenticated peer handshake.
 /// The private key remains inside this module and the OS credential store.
 pub fn sign_peer_challenge(challenge: &[u8]) -> Result<(IdentityPublic, Vec<u8>), String> {
