@@ -2,7 +2,7 @@
 //! Message bodies must only be stored as authenticated encrypted envelopes.
 //! This database does not store identity private keys and is not a remote/IPFS store.
 
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,7 +16,26 @@ fn create_schema(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
             key TEXT PRIMARY KEY NOT NULL,
             value TEXT NOT NULL
         );
+        ",
+    )?;
 
+    // Never silently downgrade or overwrite metadata from a newer application.
+    let stored_version: Option<String> = tx
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(value) = stored_version {
+        let version = value.parse::<i64>().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if version > SCHEMA_VERSION || version < 0 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+
+    tx.execute_batch(
+        "
         CREATE TABLE IF NOT EXISTS peers (
             peer_id TEXT PRIMARY KEY NOT NULL CHECK(length(peer_id) BETWEEN 1 AND 256),
             public_key BLOB NOT NULL CHECK(length(public_key) = 32),
@@ -85,9 +104,16 @@ pub fn initialize(database_path: &Path) -> Result<(), String> {
     let tx = connection
         .transaction()
         .map_err(|_| "could not start database migration".to_string())?;
-    create_schema(&tx).map_err(|_| "local database migration failed".to_string())?;
+    create_schema(&tx).map_err(|_| "local database migration failed or requires a newer AWENET version".to_string())?;
     tx.commit()
         .map_err(|_| "could not commit database migration".to_string())?;
+
+    let integrity: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|_| "could not verify local database integrity".to_string())?;
+    if integrity != "ok" {
+        return Err("local database integrity check failed".to_string());
+    }
 
     // Restrict the database file on Unix. Platform ACLs still govern Windows/macOS.
     #[cfg(unix)]
@@ -114,16 +140,21 @@ pub fn status() -> &'static str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn initializes_schema_and_reopens_database() {
+    fn test_database(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let directory = std::env::temp_dir().join(format!(
-            "awenet-storage-test-{}",
+            "awenet-storage-{name}-{}",
             std::process::id()
         ));
         let path = directory.join("awenet.sqlite3");
         let _ = std::fs::remove_dir_all(&directory);
+        (directory, path)
+    }
 
+    #[test]
+    fn initializes_schema_and_reopens_database() {
+        let (directory, path) = test_database("reopen");
         initialize(&path).expect("database should initialize");
+        initialize(&path).expect("initialization should be idempotent");
         let connection = Connection::open(&path).expect("database should reopen");
         let version: String = connection
             .query_row(
@@ -133,7 +164,33 @@ mod tests {
             )
             .expect("schema version should exist");
         assert_eq!(version, SCHEMA_VERSION.to_string());
+        let integrity: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check should run");
+        assert_eq!(integrity, "ok");
+        drop(connection);
+        let _ = std::fs::remove_dir_all(directory);
+    }
 
+    #[test]
+    fn refuses_to_downgrade_a_newer_schema() {
+        let (directory, path) = test_database("newer-schema");
+        std::fs::create_dir_all(&directory).expect("test directory should exist");
+        let connection = Connection::open(&path).expect("test database should open");
+        connection.execute_batch(
+            "CREATE TABLE schema_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+             INSERT INTO schema_meta(key, value) VALUES('schema_version', '999');",
+        ).expect("future schema marker should be written");
+        drop(connection);
+
+        assert!(initialize(&path).is_err());
+        let connection = Connection::open(&path).expect("database should remain readable");
+        let version: String = connection.query_row(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            [],
+            |row| row.get(0),
+        ).expect("schema version should remain");
+        assert_eq!(version, "999");
         drop(connection);
         let _ = std::fs::remove_dir_all(directory);
     }
