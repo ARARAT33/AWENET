@@ -18,6 +18,6 @@ rand="0.8"
 keyring="3.6"
 rusqlite={version="0.32",features=["bundled"]}
 
-libp2p={version="0.56",features=["tokio","tcp","noise","yamux","identify","ping","macros"]}
+libp2p={version="0.56",features=["tokio","tcp","noise","yamux","identify","ping","macros","ed25519"]}
 tokio={version="1",features=["sync","macros","rt"]}
 futures="0.3"
