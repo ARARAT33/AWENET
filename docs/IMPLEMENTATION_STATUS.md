@@ -29,7 +29,7 @@ A source module or build workflow existing does not mean its end-to-end feature 
 - Identity algorithm: Ed25519. Secret material stays in the OS credential store.
 - Internal challenge-proof helpers use a domain-separated signature transcript and bounded input. They are not a peer connection protocol or a trust decision.
 - SQLite schema initializes under Tauri's app data directory. WAL, foreign keys and secure-delete are enabled; Unix database file permissions are set to 0600. Startup refuses schema versions newer than the binary supports and runs `PRAGMA integrity_check` before marking storage ready.
-- Storage tests cover repeat initialization, schema version preservation on a newer-version refusal, and SQLite integrity verification.
+- Storage tests cover repeat initialization, schema version preservation on a newer-version refusal, SQLite integrity verification, peer foreign-key enforcement, and encrypted-envelope size/non-empty constraints.
 - SQLite currently stores metadata and has a slot for encrypted message envelopes; no plaintext-message API is implemented. The database itself is not SQLCipher-encrypted.
 - Frontend bridge remains unchanged pending Agent 1 coordination.
 
