@@ -129,11 +129,17 @@ mod tests {
         let mut transcript = PEER_PROOF_DOMAIN.to_vec();
         transcript.extend_from_slice(challenge);
         let signature = key.sign(&transcript);
-        assert!(key.verifying_key().verify(&transcript, &signature).is_ok());
+        assert!(verify_peer_challenge(
+            &key.verifying_key().to_bytes(),
+            challenge,
+            &signature.to_bytes()
+        ).unwrap());
 
-        let mut altered = PEER_PROOF_DOMAIN.to_vec();
-        altered.extend_from_slice(b"different-challenge");
-        assert!(key.verifying_key().verify(&altered, &signature).is_err());
+        assert!(!verify_peer_challenge(
+            &key.verifying_key().to_bytes(),
+            b"different-challenge",
+            &signature.to_bytes()
+        ).unwrap());
     }
 
     #[test]
