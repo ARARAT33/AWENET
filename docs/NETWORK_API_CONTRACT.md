@@ -33,20 +33,16 @@ Target: Tauri 2 commands/events, Rust core, React/TypeScript frontend.
 ## Implemented P2P command surface
 
 - network_start(listen_address?): starts a TCP listener; default is /ip4/0.0.0.0/tcp/0.
-- network_status(): returns actual listener addresses, established peer IDs and last transport error.
+- network_status(): returns the local PeerId, actual listener addresses, established peer IDs and last transport error.
 - peer_connect(address): initiates a dial only when the multiaddress includes /p2p/<expected-peer-id>. The response confirms dial initiation, not successful connection.
 - peer_list(): returns peers with established transport connections only.
 
-Noise authenticates the remote libp2p identity. This transport encryption is not an application-level messaging encryption protocol. Identify and Ping are enabled, but no DHT or automatic peer discovery is present.
+Noise authenticates the remote libp2p identity. The local PeerId is returned by network_status() so the node can share a dialable identity. This transport encryption is not an application-level messaging encryption protocol. Identify and Ping are enabled, but no DHT or automatic peer discovery is present.
 
 ## Planned command surface (not yet implemented)
 
 | Command | Input | Output / guarantee |
 |---|---|---|
-| `network_start` | listen addresses, optional bootstrap peers | Actual listener startup result |
-| `network_status` | none | Listener addresses, connected peer count and health |
-| `peer_connect` | multiaddr and expected peer fingerprint | Result only after authenticated connection and explicit trust validation |
-| `peer_list` | none | Currently connected peers only |
 | `message_send` | peer ID, message ID, encrypted envelope | Accepted/persisted/enqueued state; delivery is a separate state |
 | `message_list` | peer ID, cursor, bounded limit | Persisted encrypted envelopes for that peer |
 | `file_offer` | peer ID, file metadata and local file handle | Transfer offer ID after local validation |
