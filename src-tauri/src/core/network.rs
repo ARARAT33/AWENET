@@ -54,7 +54,7 @@ fn build_swarm() -> Result<Swarm<AwennetBehaviour>, String> {
             "/awenet/1.0.0".into(), key.public()
         )),
         ping: ping::Behaviour::default(),
-    }).build())
+    }).map_err(|error| format!("could not initialize P2P behaviour: {error}"))?.build())
 }
 
 /// Start a real TCP listener. Default: all IPv4 interfaces, OS-assigned port.
@@ -162,9 +162,12 @@ pub fn status() -> NetworkStatus {
         return NetworkStatus { last_error: Some("network runtime lock is unavailable".into()), ..Default::default() };
     };
     let Some(runtime) = slot.as_ref() else { return NetworkStatus::default(); };
-    runtime.status.lock().map(|s| s.clone()).unwrap_or_else(|_| NetworkStatus {
-        last_error: Some("network status lock is unavailable".into()), ..Default::default()
-    })
+    match runtime.status.lock() {
+        Ok(state) => state.clone(),
+        Err(_) => NetworkStatus {
+            last_error: Some("network status lock is unavailable".into()), ..Default::default()
+        },
+    }
 }
 pub fn peers() -> Vec<String> { status().connected_peers }
 pub fn module_status() -> &'static str { if status().running { "running" } else { "stopped" } }
