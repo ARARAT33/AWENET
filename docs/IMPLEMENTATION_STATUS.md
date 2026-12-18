@@ -1,6 +1,6 @@
 # Implementation Status / Իրականացման վիճակ
 
-Last updated: 2026-12-18. Latest commit: `f25708f36f64df46dd7170bde6ffd3b5e4dd12fab150ef9a5f6973261ea989ee`.
+Last updated: 2026-12-18. Latest commit: `6ea3c85abc0eabb11b8e6b2d87948820cfb28bcb167f7d713e442afc777d0420`.
 
 A source module or build workflow existing does not mean its end-to-end feature works. The native API contract is documented in [NETWORK_API_CONTRACT.md](NETWORK_API_CONTRACT.md). Only explicitly implemented commands below may be called by the frontend.
 
