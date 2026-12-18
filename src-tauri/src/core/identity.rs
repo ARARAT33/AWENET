@@ -143,6 +143,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_malformed_peer_proof_inputs() {
+        let challenge = b"bounded-challenge";
+        assert!(verify_peer_challenge(&[0u8; 31], challenge, &[0u8; 64]).is_err());
+        assert!(verify_peer_challenge(&[0u8; 32], challenge, &[0u8; 63]).is_err());
+    }
+
+    #[test]
     fn rejects_empty_and_oversized_challenges() {
         assert!(sign_peer_challenge(&[]).is_err());
         assert!(sign_peer_challenge(&vec![0u8; MAX_CHALLENGE_BYTES + 1]).is_err());
