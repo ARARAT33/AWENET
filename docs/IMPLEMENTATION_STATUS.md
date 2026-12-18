@@ -35,7 +35,7 @@ A source module or build workflow existing does not mean its end-to-end feature 
 
 ## Verification status
 
-Unit tests were added for identity public metadata, peer challenge binding/bounds, and SQLite schema initialization. Rust compilation and tests have NOT been run successfully in this session. The native Rust GitHub Actions workflow exists, but no workflow run result has been returned by the connected GitHub interface. Do not treat this as a verified build.
+Unit tests were added for identity public metadata, peer challenge binding/bounds/malformed-input rejection, and SQLite schema initialization. Rust compilation and tests have NOT been run successfully in this session. The native Rust GitHub Actions workflow exists, but no workflow run result has been returned by the connected GitHub interface. Do not treat this as a verified build.
 
 ## Release gate
 
