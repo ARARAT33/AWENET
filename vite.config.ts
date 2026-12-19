@@ -1,10 +1,40 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin, type ViteDevServer } from "vite";
+
+const catalog = [
+  { name: "Figma", category: "Design", url: "https://figma.com", mark: "F" },
+  { name: "GitHub", category: "Development", url: "https://github.com", mark: "G" },
+  { name: "Excalidraw", category: "Whiteboard", url: "https://excalidraw.com", mark: "E" },
+  { name: "Photopea", category: "Design", url: "https://photopea.com", mark: "P" },
+  { name: "Notion", category: "Workspace", url: "https://notion.so", mark: "N" },
+  { name: "CodePen", category: "Development", url: "https://codepen.io", mark: "C" }
+];
+
+function registerCatalog(server: Pick<ViteDevServer, "middlewares">) {
+  server.middlewares.use("/api/catalog", (req, res) => {
+    if (req.method !== "GET") {
+      res.statusCode = 405;
+      res.end();
+      return;
+    }
+    const query = new URL(req.url || "/", "http://localhost").searchParams.get("q")?.toLowerCase() || "";
+    const items = catalog.filter(app => (app.name + " " + app.category).toLowerCase().includes(query));
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end(JSON.stringify(items));
+  });
+}
+
+const catalogApi: Plugin = {
+  name: "awenet-catalog-api",
+  configureServer: registerCatalog,
+  configurePreviewServer: registerCatalog
+};
 import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
 
 export default defineConfig({
   plugins: [
     react(),
+    catalogApi,
     VitePWA({
       registerType: "autoUpdate",
       includeAssets: ["awenet.svg"],
