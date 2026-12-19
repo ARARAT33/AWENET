@@ -1,10 +1,13 @@
 import { defineConfig, type Plugin, type ViteDevServer } from "vite";
+import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
+import { VitePWA } from "vite-plugin-pwa";
 
 const catalog = [
-  { name: "Figma", category: "Design", url: "https://figma.com", mark: "F" },
-  { name: "GitHub", category: "Development", url: "https://github.com", mark: "G" },
   { name: "Excalidraw", category: "Whiteboard", url: "https://excalidraw.com", mark: "E" },
+  { name: "GitHub", category: "Development", url: "https://github.com", mark: "G" },
   { name: "Photopea", category: "Design", url: "https://photopea.com", mark: "P" },
+  { name: "Figma", category: "Design", url: "https://figma.com", mark: "F" },
   { name: "Notion", category: "Workspace", url: "https://notion.so", mark: "N" },
   { name: "CodePen", category: "Development", url: "https://codepen.io", mark: "C" }
 ];
@@ -28,38 +31,66 @@ const catalogApi: Plugin = {
   configureServer: registerCatalog,
   configurePreviewServer: registerCatalog
 };
-import react from "@vitejs/plugin-react";
-import { VitePWA } from "vite-plugin-pwa";
 
 export default defineConfig({
   plugins: [
     react(),
+    tailwindcss(),
     catalogApi,
     VitePWA({
       registerType: "autoUpdate",
-      includeAssets: ["awenet.svg"],
+      includeAssets: ["awenet.svg", "apple-touch-icon.png", "pwa-192x192.png", "pwa-512x512.png", "pwa-maskable-512x512.png"],
       manifest: {
+        id: "/",
         name: "AWENET",
         short_name: "AWENET",
-        description: "AWENET — միասնական թվային էկոհամակարգ",
-        lang: "hy",
+        description: "AWENET — Full decentralized ecosystem in an installable app; minimal browser and chat on web.",
+        lang: "en",
         start_url: "/",
         scope: "/",
         display: "standalone",
-        background_color: "#0b1017",
-        theme_color: "#101923",
+        background_color: "#FFFBF9",
+        theme_color: "#FFFBF9",
         icons: [
-          { src: "/awenet.svg", sizes: "any", type: "image/svg+xml", purpose: "any maskable" }
+          { src: "/pwa-192x192.png", sizes: "192x192", type: "image/png", purpose: "any" },
+          { src: "/pwa-512x512.png", sizes: "512x512", type: "image/png", purpose: "any" },
+          { src: "/pwa-maskable-512x512.png", sizes: "512x512", type: "image/png", purpose: "maskable" }
         ]
       },
       workbox: {
         navigateFallback: "/index.html",
-        globPatterns: ["**/*.{js,css,html,svg,ico,png,woff2}"]
+        navigateFallbackDenylist: [/^\/api\//, /^\/ws/],
+        globPatterns: ["**/*.{js,css,html,svg,ico,png,jpg,woff2}"],
+        runtimeCaching: [
+          {
+            urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
+            handler: "CacheFirst",
+            options: {
+              cacheName: "google-fonts-cache",
+              expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 },
+              cacheableResponse: { statuses: [0, 200] }
+            }
+          },
+          {
+            urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
+            handler: "CacheFirst",
+            options: {
+              cacheName: "gstatic-fonts-cache",
+              expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 },
+              cacheableResponse: { statuses: [0, 200] }
+            }
+          }
+        ]
+      },
+      devOptions: {
+        enabled: true,
+        type: "module"
       }
     })
   ],
   clearScreen: false,
-  server: { host: "0.0.0.0", port: 1420, strictPort: true },
+  server: { host: "0.0.0.0", port: 3000, allowedHosts: true },
+  preview: { host: "0.0.0.0", port: 3000 },
   envPrefix: ["VITE_", "TAURI_ENV_*"],
   build: { target: "chrome105" }
 });

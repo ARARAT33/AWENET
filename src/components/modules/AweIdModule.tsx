@@ -1,0 +1,564 @@
+import React, { useState } from "react";
+import {
+  AtSign,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  Fingerprint,
+  KeyRound,
+  Lock,
+  LogOut,
+  Moon,
+  ShieldCheck,
+  SlidersHorizontal,
+  Smartphone,
+  Sun,
+  Trash2
+} from "lucide-react";
+import { useAwenet } from "../../context/AwenetContext";
+import { apiRequest } from "../../core/api";
+import {
+  buildNetsklKeyfile,
+  generateNetsklSecret,
+  shortId,
+  triggerFileDownload
+} from "../../core/crypto";
+import { PWAInstallButton } from "../PWAInstallButton";
+import { usePWAInstall } from "../../hooks/usePWAInstall";
+
+function base64UrlEncode(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function AweIdModule() {
+  const {
+    identity,
+    localKeypair,
+    advancedMode,
+    setAdvancedMode,
+    setActiveModule,
+    updateProfile,
+    updateUid,
+    addDevice,
+    revokeDevice,
+    signArbitrary,
+    logout,
+    notify,
+    theme,
+    toggleTheme,
+    authFactors,
+    refreshAuthFactors
+  } = useAwenet();
+  const { isStandalone } = usePWAInstall();
+
+  const [alias, setAlias] = useState(identity?.alias || "");
+  const [bio, setBio] = useState(identity?.bio || "");
+  const [uidInput, setUidInput] = useState(identity?.uid || "");
+  const [savingUid, setSavingUid] = useState(false);
+  const [copiedUid, setCopiedUid] = useState(false);
+  const [devLabel, setDevLabel] = useState("");
+  const [devPlatform, setDevPlatform] = useState("Desktop");
+  const [netsklPass, setNetsklPass] = useState("");
+  const [lastGenSecret, setLastGenSecret] = useState("");
+  const [newPasscode, setNewPasscode] = useState("");
+  const [passkeyLabel, setPasskeyLabel] = useState("This Device Passkey");
+  const [signInput, setSignInput] = useState("");
+  const [signOutput, setSignOutput] = useState("");
+  const [busyFactor, setBusyFactor] = useState(false);
+
+  if (!identity) return null;
+
+  const handleSaveUid = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = uidInput.trim().toLowerCase();
+    if (!/^[a-z0-9]{8,10}$/.test(cleaned)) {
+      notify("UID must be 8–10 lowercase letters or digits (a–z, 0–9).");
+      return;
+    }
+    setSavingUid(true);
+    try {
+      const updated = await updateUid(cleaned);
+      setUidInput(updated);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Could not update UID.");
+    } finally {
+      setSavingUid(false);
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await updateProfile(alias.trim(), bio.trim());
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to save profile.");
+    }
+  };
+
+  const handleAddDevice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!devLabel.trim()) return;
+    try {
+      await addDevice(devLabel.trim(), devPlatform);
+      setDevLabel("");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to register device.");
+    }
+  };
+
+  const handleExportNetskl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!localKeypair) return notify("Local private key unavailable.");
+    try {
+      const secret = netsklPass.trim() || (await generateNetsklSecret());
+      const content = await buildNetsklKeyfile(localKeypair, secret);
+      const safeAlias = identity.alias.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "user";
+      const filename = `${safeAlias}-${identity.aweId.slice(-6)}.netskl`;
+      triggerFileDownload(content, filename, "application/json");
+      await apiRequest("POST", "/api/auth/netskl-issued", {});
+      await refreshAuthFactors();
+      if (!netsklPass.trim()) setLastGenSecret(secret);
+      setNetsklPass("");
+      notify(`Downloaded encrypted ${filename} keyfile.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : ".netskl export failed.");
+    }
+  };
+
+  const handleSavePasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPasscode.trim().length < 4) {
+      notify("Passcode must be at least 4 characters.");
+      return;
+    }
+    setBusyFactor(true);
+    try {
+      await apiRequest("PUT", "/api/auth/passcode", { passcode: newPasscode.trim() });
+      await refreshAuthFactors();
+      setNewPasscode("");
+      notify("Optional passcode saved (server scrypt hash).");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to save passcode.");
+    } finally {
+      setBusyFactor(false);
+    }
+  };
+
+  const handleAddPasskey = async () => {
+    if (!window.PublicKeyCredential || !navigator.credentials?.create) {
+      notify("WebAuthn Passkeys are not supported in this browser or context.");
+      return;
+    }
+    setBusyFactor(true);
+    try {
+      const challenge = crypto.getRandomValues(new Uint8Array(32));
+      const userId = new TextEncoder().encode(identity.aweId);
+      const cred = (await navigator.credentials.create({
+        publicKey: {
+          challenge,
+          rp: { name: "AWENET" },
+          user: { id: userId, name: identity.alias, displayName: identity.alias },
+          pubKeyCredParams: [
+            { type: "public-key", alg: -7 },
+            { type: "public-key", alg: -257 }
+          ],
+          authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+          timeout: 60000
+        }
+      })) as PublicKeyCredential | null;
+
+      if (!cred) {
+        notify("Passkey registration cancelled.");
+        return;
+      }
+      await apiRequest("POST", "/api/auth/passkeys", {
+        credentialId: base64UrlEncode(cred.rawId),
+        label: passkeyLabel.trim() || "Passkey",
+        transports: []
+      });
+      await refreshAuthFactors();
+      notify("Passkey enrolled on your AWE-ID.");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Passkey creation was blocked or unsupported here.");
+    } finally {
+      setBusyFactor(false);
+    }
+  };
+
+  const handleDeletePasskey = async (id: string) => {
+    try {
+      await apiRequest("DELETE", `/api/auth/passkeys/${encodeURIComponent(id)}`);
+      await refreshAuthFactors();
+      notify("Passkey removed.");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to remove passkey.");
+    }
+  };
+
+  const handleSign = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!signInput.trim()) return;
+    try {
+      const sig = await signArbitrary(signInput);
+      setSignOutput(sig);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Signing failed.");
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-[#F3F7FC]">Profile, .netskl &amp; Security</h1>
+          <p className="mt-1 text-sm text-[#8FA2B7]">
+            Self-sovereign {identity.algorithm} identity. Your mandatory <span className="font-mono text-[#ECF1F7]">.netskl</span> keyfile stays on your devices alongside optional Passcode &amp; Passkey.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3C52] bg-[#111924] px-3 py-2 text-xs text-[#ECF1F7] hover:border-[#DFC07A]/60"
+          >
+            {theme === "dark" ? <Sun className="h-3.5 w-3.5 text-[#DFC07A]" /> : <Moon className="h-3.5 w-3.5 text-[#DFC07A]" />}
+            {theme === "dark" ? "Light Theme" : "Dark Theme"}
+          </button>
+          <button
+            type="button"
+            onClick={() => void logout()}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#2B3C52] bg-[#111924] px-3.5 py-2 text-xs text-[#ECF1F7] hover:border-rose-400/50"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Sign Out
+          </button>
+        </div>
+      </div>
+
+      <section className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-3">
+        <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+          <Fingerprint className="h-4 w-4 text-[#DFC07A]" />
+          Active Identity Record
+        </div>
+        <div className="grid gap-3 md:grid-cols-2 text-xs">
+          <div className="rounded-lg border border-[#1E2C3D] bg-[#0D141D] p-3">
+            <div className="text-[#7E92A8]">AWE-ID</div>
+            <div className="mt-1 break-all font-mono text-[#ECF1F7]">{identity.aweId}</div>
+          </div>
+          <div className="rounded-lg border border-[#1E2C3D] bg-[#0D141D] p-3">
+            <div className="text-[#7E92A8]">Algorithm · Role · Fingerprint</div>
+            <div className="mt-1 font-mono text-[#4EC49F]">
+              {identity.algorithm} · {identity.role}
+              {authFactors?.staffRole ? ` (${authFactors.staffRole.title})` : ""} · {shortId(identity.fingerprint, 10, 6)}
+            </div>
+          </div>
+        </div>
+
+        <form onSubmit={handleSaveUid} className="rounded-lg border border-[#1E2C3D] bg-[#0D141D] p-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="flex items-center gap-1.5 font-semibold text-[#F3F7FC]">
+              <AtSign className="h-3.5 w-3.5 text-[#DFC07A]" />
+              Messenger UID (8–10 chars, unique username)
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(identity.uid || uidInput);
+                setCopiedUid(true);
+                setTimeout(() => setCopiedUid(false), 1600);
+              }}
+              className="inline-flex items-center gap-1 text-[11px] text-[#8FA2B7] hover:text-[#DFC07A]"
+            >
+              {copiedUid ? <Check className="h-3 w-3 text-[#4EC49F]" /> : <Copy className="h-3 w-3" />}
+              {copiedUid ? "Copied" : "Copy UID"}
+            </button>
+          </div>
+          <div className="flex gap-2">
+            <input
+              value={uidInput}
+              onChange={e => setUidInput(e.target.value.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10))}
+              placeholder="e.g. ararat2026"
+              minLength={8}
+              maxLength={10}
+              className="flex-1 rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 font-mono text-xs text-[#ECF1F7]"
+            />
+            <button
+              type="submit"
+              disabled={savingUid}
+              className="rounded-lg bg-[#DFC07A] px-4 py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-50"
+            >
+              {savingUid ? "Saving…" : "Save UID"}
+            </button>
+          </div>
+          <p className="text-[11px] text-[#7E92A8]">
+            Share this UID so anyone in Messenger can find and message you directly.
+          </p>
+        </form>
+      </section>
+
+      {/* Multi-Factor Security: Mandatory .netskl + Optional Passcode + Optional Passkey */}
+      <div className="grid gap-6 lg:grid-cols-3">
+        <form onSubmit={handleExportNetskl} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+              <KeyRound className="h-4 w-4 text-[#DFC07A]" />
+              .netskl Keyfile
+            </span>
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-[#4EC49F]">Required</span>
+          </div>
+          <p className="text-xs leading-relaxed text-[#8FA2B7]">
+            AES-256-GCM encrypted backup. Leave passphrase blank to auto-generate a new secret.
+            {authFactors?.netsklIssuedAt && (
+              <span className="mt-1 block text-[#7E92A8]">
+                Last issued: {new Date(authFactors.netsklIssuedAt).toLocaleDateString()}
+              </span>
+            )}
+          </p>
+          <input
+            type="password"
+            value={netsklPass}
+            onChange={e => setNetsklPass(e.target.value)}
+            placeholder="Custom passphrase (optional)"
+            className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+          />
+          {lastGenSecret && (
+            <div className="rounded-lg border border-[#DFC07A]/35 bg-[#0A0F16] p-2.5 text-[11px]">
+              <div className="text-[#7E92A8]">Auto-generated secret (copy now):</div>
+              <code className="break-all font-mono text-[#DFC07A]">{lastGenSecret}</code>
+            </div>
+          )}
+          <button
+            type="submit"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296]"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Download .netskl
+          </button>
+        </form>
+
+        <form onSubmit={handleSavePasscode} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+              <Lock className="h-4 w-4 text-[#DFC07A]" />
+              Quick Passcode
+            </span>
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-[#7E92A8]">
+              {authFactors?.hasPasscode ? "Enabled" : "Optional"}
+            </span>
+          </div>
+          <p className="text-xs leading-relaxed text-[#8FA2B7]">
+            Stored server-side with salted <span className="font-mono">scrypt</span> hashing. Never replaces your <span className="font-mono">.netskl</span> keyfile.
+          </p>
+          <input
+            type="password"
+            value={newPasscode}
+            onChange={e => setNewPasscode(e.target.value)}
+            placeholder={authFactors?.hasPasscode ? "Enter new passcode to update" : "Set passcode (min 4 chars)"}
+            className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+          />
+          <button
+            type="submit"
+            disabled={busyFactor}
+            className="w-full rounded-lg border border-[#2B3C52] bg-[#1A2636] py-2 text-xs font-semibold text-[#ECF1F7] hover:border-[#DFC07A]/60 disabled:opacity-50"
+          >
+            {authFactors?.hasPasscode ? "Update Passcode" : "Enable Passcode"}
+          </button>
+        </form>
+
+        <div className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+              <ShieldCheck className="h-4 w-4 text-[#4EC49F]" />
+              Passkeys
+            </span>
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-[#7E92A8]">Optional</span>
+          </div>
+          <div className="flex gap-2">
+            <input
+              value={passkeyLabel}
+              onChange={e => setPasskeyLabel(e.target.value)}
+              placeholder="Passkey label"
+              className="flex-1 min-w-0 rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
+            />
+            <button
+              type="button"
+              disabled={busyFactor}
+              onClick={() => void handleAddPasskey()}
+              className="rounded-lg border border-[#4EC49F]/50 bg-[#1A2636] px-3 py-1.5 text-xs font-semibold text-[#4EC49F] disabled:opacity-50 shrink-0"
+            >
+              Enroll
+            </button>
+          </div>
+          <div className="space-y-1.5 text-xs max-h-28 overflow-y-auto">
+            {(authFactors?.passkeys || []).length === 0 ? (
+              <p className="text-[11px] text-[#7E92A8]">No WebAuthn passkeys registered yet.</p>
+            ) : (
+              authFactors!.passkeys.map(pk => (
+                <div key={pk.id} className="flex items-center justify-between rounded-lg bg-[#0D141D] px-2.5 py-1.5">
+                  <span className="flex items-center gap-1.5 truncate text-[#ECF1F7]">
+                    <CheckCircle2 className="h-3 w-3 text-[#4EC49F] shrink-0" />
+                    <span className="truncate">{pk.label}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeletePasskey(pk.id)}
+                    className="text-[#7E92A8] hover:text-rose-400"
+                    aria-label="Remove passkey"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      <section className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-4">
+        {isStandalone ? (
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <SlidersHorizontal className="mt-0.5 h-4 w-4 text-[#DFC07A] shrink-0" />
+              <div>
+                <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Dashboards &amp; Developer Tools</h2>
+                <p className="mt-0.5 text-xs text-[#8FA2B7]">
+                  Enable to unlock System, Node Dash, NODESMAP, Developer Dash (Sites, Apps, Teams), and Admin/Community Dash.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => setAdvancedMode(!advancedMode)}
+                className={`rounded-full px-4 py-1.5 text-xs font-semibold transition-colors ${
+                  advancedMode
+                    ? "bg-[#DFC07A] text-[#0B1017]"
+                    : "border border-[#2B3C52] bg-[#0D141D] text-[#ECF1F7] hover:border-[#DFC07A]/60"
+                }`}
+              >
+                {advancedMode ? "Enabled" : "Hidden"}
+              </button>
+              {advancedMode && (
+                <button
+                  type="button"
+                  onClick={() => setActiveModule("developer")}
+                  className="text-xs text-[#4EC49F] hover:underline"
+                >
+                  Open Developer Dash
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-semibold text-[#F3F7FC]">Full Ecosystem Lives in the App (PWA)</div>
+              <div className="mt-0.5 text-xs text-[#8FA2B7]">
+                On web, only minimal essentials are shown (Browser, Chat &amp; Profile). Install AWENET to unlock Vault, Wallet, Store, WORKS, Cloud, Mesh/IPFS, Nodes &amp; Admin tools.
+              </div>
+            </div>
+            <PWAInstallButton label="Install AWENET App" />
+          </div>
+        )}
+      </section>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <form onSubmit={handleSaveProfile} className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-4">
+          <h2 className="font-display text-base font-semibold text-[#F3F7FC]">Profile Details</h2>
+          <input
+            value={alias}
+            onChange={e => setAlias(e.target.value)}
+            placeholder="Display alias"
+            className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-sm text-[#ECF1F7]"
+          />
+          <textarea
+            value={bio}
+            onChange={e => setBio(e.target.value)}
+            rows={3}
+            placeholder="Operator bio"
+            className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-sm text-[#ECF1F7]"
+          />
+          <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2.5 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296]">
+            Save Profile to Database
+          </button>
+        </form>
+
+        <section className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-4">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+            <Smartphone className="h-4 w-4 text-[#DFC07A]" />
+            Registered Devices ({identity.devices.length})
+          </div>
+          <form onSubmit={handleAddDevice} className="flex flex-wrap gap-2">
+            <input
+              value={devLabel}
+              onChange={e => setDevLabel(e.target.value)}
+              placeholder="Device label"
+              className="flex-1 min-w-[140px] rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+            />
+            <select
+              value={devPlatform}
+              onChange={e => setDevPlatform(e.target.value)}
+              className="rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-2 text-xs text-[#ECF1F7]"
+            >
+              <option>Desktop</option>
+              <option>Laptop</option>
+              <option>Mobile</option>
+              <option>Server</option>
+            </select>
+            <button type="submit" className="rounded-lg bg-[#DFC07A] px-3.5 py-2 text-xs font-semibold text-[#0B1017]">
+              Add
+            </button>
+          </form>
+          <div className="divide-y divide-[#1E2C3D] text-xs max-h-40 overflow-y-auto">
+            {identity.devices.map(d => (
+              <div key={d.id} className="flex items-center justify-between py-2">
+                <div>
+                  <span className="font-medium text-[#ECF1F7]">{d.label}</span>
+                  <span className="ml-2 text-[#7E92A8]">({d.platform})</span>
+                  {d.revokedAt && <span className="ml-2 text-rose-400">Revoked</span>}
+                </div>
+                {!d.revokedAt && (
+                  <button
+                    type="button"
+                    onClick={() => void revokeDevice(d.id)}
+                    className="inline-flex items-center gap-1 text-[#8FA2B7] hover:text-rose-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Revoke
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+
+      <form onSubmit={handleSign} className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-3">
+        <h2 className="font-display text-base font-semibold text-[#F3F7FC]">Sign Arbitrary Statement</h2>
+        <div className="flex gap-2">
+          <input
+            value={signInput}
+            onChange={e => setSignInput(e.target.value)}
+            placeholder="Text payload to sign with local private key…"
+            className="flex-1 rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+          />
+          <button type="submit" className="rounded-lg border border-[#2B3C52] bg-[#1A2636] px-4 py-2 text-xs font-medium text-[#DFC07A]">
+            Sign
+          </button>
+        </div>
+        {signOutput && (
+          <textarea
+            readOnly
+            rows={2}
+            value={signOutput}
+            className="w-full rounded-lg border border-[#1E2C3D] bg-[#0A0F16] p-2.5 font-mono text-[11px] text-[#4EC49F]"
+          />
+        )}
+      </form>
+    </div>
+  );
+}
