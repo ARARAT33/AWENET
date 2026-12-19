@@ -28,10 +28,20 @@ jobs:
         os: [ubuntu-24.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      # The repository currently uses SHA-256 Git object IDs. GitHub's
+      # checkout/fetch endpoint rejects SHA-1 clients, so obtain the exact
+      # commit archive through the REST API instead of using git fetch.
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          ref: ${{ github.ref }}
-          fetch-depth: 1
+          python-version: "3.12"
+      - name: Download exact source snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python -c "import io,os,tarfile,urllib.request; u='https://api.github.com/repos/'+os.environ['REPOSITORY']+'/tarball/'+os.environ['COMMIT_SHA']; q=urllib.request.Request(u,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'AWENET-CI'}); d=urllib.request.urlopen(q,timeout=60).read(); t=tarfile.open(fileobj=io.BytesIO(d),mode='r:gz'); m=t.getmembers(); root=m[0].name.split('/')[0]; [setattr(x,'name',x.name[len(root)+1:]) for x in m if x.name.startswith(root+'/')]; t.extractall('.',members=[x for x in m if x.name],filter='data')"
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux Tauri build dependencies
         if: runner.os == 'Linux'
