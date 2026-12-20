@@ -45,28 +45,26 @@ export function OverviewModule() {
 
   return (
     <div className="space-y-8">
-      <section className="relative overflow-hidden rounded-2xl border border-[#223042] bg-[#111924]">
+      <section className="relative overflow-hidden rounded-2xl border border-[#223042] bg-slate-950">
         <img
           src={heroMeshImg}
           alt="Abstract dark slate network mesh"
           referrerPolicy="no-referrer"
-          className="absolute inset-0 h-full w-full object-cover opacity-35"
+          className="absolute inset-0 h-full w-full object-cover opacity-55"
         />
-        <div className="absolute inset-0 bg-gradient-to-r from-[#0A0F16]/95 via-[#0A0F16]/80 to-[#0A0F16]/40" />
+        <div className="absolute inset-0 bg-gradient-to-r from-black/90 via-black/75 to-black/40" />
 
         <div className="relative flex flex-col justify-between gap-6 p-7 lg:flex-row lg:items-end lg:p-10">
           <div className="max-w-2xl space-y-3">
-            <p className="font-mono text-xs tracking-wide text-[#DFC07A]">
-              {health ? `SQLite WAL · ${health.runtime}` : "Connecting to backend…"}
+            <p className="font-mono text-xs tracking-wide text-amber-300">
+              {health ? `AWENET ${health.version || "1.0.0"} · SQLite WAL · ${health.runtime}` : "Connecting to AWENET 1.0 backend…"}
             </p>
-            <h1 className="font-display text-3xl font-bold tracking-tight text-[#F3F7FC] sm:text-4xl">
-              Real Backend. Verifiable Ledger.
+            <h1 className="font-display text-3xl font-bold tracking-tight text-white sm:text-4xl">
+              AWENET 1.0 Live. Multi-Server &amp; Sovereign.
             </h1>
-            <p className="text-sm leading-relaxed text-[#A7B7C8]">
-              Authenticated as <span className="text-[#ECF1F7]">{identity?.alias}</span> (
-              <span className="font-mono text-xs">{identity ? shortId(identity.aweId, 10, 6) : "—"}</span>). All
-              balances, nodes, sites, files, messages, and governance records persist directly in the SQLite database
-              and sync over authenticated WebSockets.
+            <p className="text-sm leading-relaxed text-white/85">
+              Authenticated as <span className="font-semibold text-white">{identity?.alias}</span> (
+              <span className="font-mono text-xs text-white/90">{identity ? shortId(identity.aweId, 10, 6) : "—"}</span>). Store files across multiple network servers, edit rich documents, slide decks, and spreadsheets natively in-app, and transact on the verifiable SQLite ledger.
             </p>
           </div>
 
@@ -81,10 +79,17 @@ export function OverviewModule() {
             </button>
             <button
               type="button"
-              onClick={() => setActiveModule("onebank")}
-              className="rounded-lg border border-[#32455D] bg-[#0A0F16]/75 px-4 py-2.5 text-sm font-medium text-[#ECF1F7] hover:border-[#DFC07A]/60 transition-colors whitespace-nowrap"
+              onClick={() => setActiveModule("storage")}
+              className="rounded-lg border border-white/25 bg-black/50 px-4 py-2.5 text-sm font-medium text-white hover:border-amber-300/70 transition-colors whitespace-nowrap"
             >
-              Open ONEBANK
+              Open Files
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveModule("awework")}
+              className="rounded-lg border border-white/25 bg-black/50 px-4 py-2.5 text-sm font-medium text-white hover:border-emerald-300/70 transition-colors whitespace-nowrap"
+            >
+              Office &amp; Slides
             </button>
           </div>
         </div>
@@ -145,8 +150,7 @@ export function OverviewModule() {
           </div>
           {auditLogs.length === 0 ? (
             <p className="rounded-lg border border-dashed border-[#2A3A4F] p-5 text-sm text-[#8FA2B7]">
-              No audit events recorded yet. Register a node, publish a `.awe` site, upload a file, or submit a compute
-              proof to populate real server records.
+              No audit events recorded yet. Upload a multi-server file, author a slide deck or document, register a node, or publish a `.awe` site to populate live records.
             </p>
           ) : (
             <div className="divide-y divide-[#1E2C3D]">
@@ -168,13 +172,13 @@ export function OverviewModule() {
         </div>
 
         <div className="rounded-xl border border-[#223042] bg-[#111924] p-6 lg:col-span-2 space-y-4">
-          <h2 className="font-display text-base font-semibold text-[#F3F7FC]">Quick Workflows</h2>
+          <h2 className="font-display text-base font-semibold text-[#F3F7FC]">AWENET 1.0 Workflows</h2>
           <div className="space-y-2">
             {[
+              { id: "storage" as const, title: "Multi-Server Network Files", desc: "Shard & replicate files across independent storage servers." },
+              { id: "awework" as const, title: "AWENET Office (Docs & Slides)", desc: "Edit rich documents, presentations & formula spreadsheets in-app." },
               { id: "twonode" as const, title: "Register & Manage 2NODE", desc: "Declare hardware capacity and run verified proofs." },
-              { id: "developer" as const, title: "Publish an AWETLD Site", desc: "Write HTML for a .awe domain persisted in SQLite." },
-              { id: "messenger" as const, title: "Signed WebSocket Chat", desc: "Exchange signed messages in real time." },
-              { id: "governance" as const, title: "Founder Admin & Voting", desc: "Verify server-enforced Founder access and rules." }
+              { id: "governance" as const, title: "Founder Admin & ONEBANK", desc: "Server-enforced Single Founder Command Center & AI." }
             ].map(item => (
               <button
                 key={item.id}
@@ -192,9 +196,7 @@ export function OverviewModule() {
           </div>
 
           <div className="rounded-lg border border-[#223042] bg-[#0E1520] p-3.5 text-xs text-[#8FA2B7] leading-relaxed">
-            <span className="font-medium text-[#ECF1F7]">Web Container Honesty Note:</span> Native Rust libp2p TCP/Noise
-            (`src-tauri/`) is preserved for desktop builds, but unavailable inside this Node.js web container (
-            {health?.nativeRustP2P || "unavailable"}).
+            <span className="font-medium text-[#DFC07A]">AWENET 1.0 Release:</span> Full-stack SQLite persistence, multi-server chunk replication, built-in Document/Slide/Sheet studio, and signed WebSocket sync.
           </div>
         </div>
       </section>

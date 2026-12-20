@@ -3,7 +3,6 @@ import net from "node:net";
 import dns from "node:dns/promises";
 import type { Express, RequestHandler, Request, Response } from "express";
 import { z } from "zod";
-import { GoogleGenAI } from "@google/genai";
 import {
   DEFAULT_APPEARANCE_CONFIG,
   DEFAULT_PROTOCOL_CONFIG,
@@ -65,33 +64,12 @@ export function registerExtras(
   const getProtocolConfig = () => store.getConfig("protocol", DEFAULT_PROTOCOL_CONFIG);
   const getAppearanceConfig = () => store.getConfig("appearance", DEFAULT_APPEARANCE_CONFIG);
 
-  const hasStaffPerm = (aweId: string, role: string, perm: StaffPerm): boolean => {
-    if (role === "founder") return true;
-    const row = store.db
-      .prepare("SELECT permissions_json FROM staff_roles WHERE awe_id = ?")
-      .get(aweId) as { permissions_json: string } | undefined;
-    if (!row) return false;
-    try {
-      const perms = JSON.parse(row.permissions_json) as string[];
-      return Array.isArray(perms) && perms.includes(perm);
-    } catch {
-      return false;
-    }
+  // Exclusive Single-Admin policy: ONLY the single Founder has admin authority.
+  const hasStaffPerm = (_aweId: string, role: string, _perm: StaffPerm): boolean => {
+    return role === "founder";
   };
 
-  const requireFounderOrPerm = (perm: StaffPerm): RequestHandler => {
-    return (req: Request, res: Response, next) => {
-      if (!req.authUser) {
-        res.status(401).json({ error: "unauthorized" });
-        return;
-      }
-      if (!hasStaffPerm(req.authUser.aweId, req.authUser.role, perm)) {
-        res.status(403).json({ error: "forbidden", message: `Requires Founder or '${perm}' staff permission.` });
-        return;
-      }
-      next();
-    };
-  };
+  const requireFounderOrPerm = (_perm: StaffPerm): RequestHandler => requireFounder;
 
   // =========================================================================
   // 1. Optional Passcode & Passkey (WebAuthn) Factors + .netskl tracking
@@ -104,10 +82,6 @@ export function registerExtras(
     const passkeys = store.db
       .prepare("SELECT id, credential_id, label, created_at FROM passkeys WHERE awe_id = ? ORDER BY created_at DESC")
       .all(id) as Array<{ id: string; credential_id: string; label: string; created_at: number }>;
-    const staff = store.db
-      .prepare("SELECT title, permissions_json FROM staff_roles WHERE awe_id = ?")
-      .get(id) as { title: string; permissions_json: string } | undefined;
-
     res.json({
       hasPasscode: Boolean(row?.passcode_hash),
       netsklIssuedAt: row?.netskl_issued_at ?? null,
@@ -117,9 +91,7 @@ export function registerExtras(
         label: p.label,
         createdAt: p.created_at
       })),
-      staffRole: staff
-        ? { title: staff.title, permissions: JSON.parse(staff.permissions_json || "[]") as string[] }
-        : null
+      staffRole: null
     });
   });
 
@@ -1123,108 +1095,25 @@ export function registerExtras(
   });
 
   // =========================================================================
-  // 10. Delegated Staff Roles (Scoped below Founder; cannot edit balances or appoint staff)
+  // 10. Exclusive Single-Admin Lock (No delegated staff or secondary admins)
   // =========================================================================
   app.get("/api/admin/staff", requireAuth, requireFounder, (_req, res) => {
-    const rows = store.db
-      .prepare(
-        `SELECT s.*, i.alias FROM staff_roles s JOIN identities i ON i.awe_id = s.awe_id ORDER BY s.appointed_at DESC`
-      )
-      .all() as Array<Record<string, unknown>>;
     res.json({
-      availablePermissions: VALID_STAFF_PERMS,
-      staff: rows.map(s => ({
-        aweId: String(s.awe_id),
-        alias: String(s.alias),
-        title: String(s.title),
-        permissions: JSON.parse(String(s.permissions_json || "[]")) as string[],
-        appointedAt: Number(s.appointed_at)
-      }))
+      availablePermissions: [],
+      staff: [],
+      singleAdminOnly: true
     });
   });
 
-  app.post("/api/admin/staff", requireAuth, requireFounder, (req, res) => {
-    const parsed = z
-      .object({
-        aweId: z.string().min(8).max(64),
-        title: z.string().trim().min(2).max(64),
-        permissions: z.array(z.enum(VALID_STAFF_PERMS)).min(1)
-      })
-      .safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: "validation_error" });
-      return;
-    }
-    const userExists = store.db.prepare("SELECT awe_id, role FROM identities WHERE awe_id = ?").get(parsed.data.aweId) as
-      | { awe_id: string; role: string }
-      | undefined;
-    if (!userExists) {
-      res.status(404).json({ error: "identity_not_found" });
-      return;
-    }
-    if (userExists.role === "founder") {
-      res.status(400).json({ error: "already_founder" });
-      return;
-    }
-    store.db
-      .prepare(
-        `INSERT INTO staff_roles(awe_id, title, permissions_json, appointed_by, appointed_at)
-         VALUES(?, ?, ?, ?, ?)
-         ON CONFLICT(awe_id) DO UPDATE SET title = excluded.title, permissions_json = excluded.permissions_json, appointed_by = excluded.appointed_by, appointed_at = excluded.appointed_at`
-      )
-      .run(parsed.data.aweId, parsed.data.title, JSON.stringify(parsed.data.permissions), req.authUser!.aweId, Date.now());
-    store.audit(req.authUser!.aweId, "staff.appointed", "identity", parsed.data.aweId, { title: parsed.data.title });
-    res.json({ ok: true });
+  app.post("/api/admin/staff", requireAuth, requireFounder, (_req, res) => {
+    res.status(403).json({
+      error: "single_admin_only",
+      message: "Exclusive single-admin mode: only the single Founder is Admin; no additional admins or staff can be appointed."
+    });
   });
 
   app.delete("/api/admin/staff/:aweId", requireAuth, requireFounder, (req, res) => {
     store.db.prepare("DELETE FROM staff_roles WHERE awe_id = ?").run(String(req.params.aweId));
-    store.audit(req.authUser!.aweId, "staff.removed", "identity", String(req.params.aweId), {});
     res.json({ ok: true });
-  });
-
-  // =========================================================================
-  // 11. Founder-Only Private Admin AI Assistant (Server-side Gemini API)
-  // =========================================================================
-  app.post("/api/admin/ai", requireAuth, requireFounder, async (req, res) => {
-    const parsed = z.object({ prompt: z.string().trim().min(1).max(4000) }).safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: "validation_error" });
-      return;
-    }
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      res.status(503).json({
-        error: "ai_not_configured",
-        message: "GEMINI_API_KEY is not configured in Settings > Secrets."
-      });
-      return;
-    }
-
-    // Provide real live snapshot context to Founder AI
-    const userCount = (store.db.prepare("SELECT COUNT(*) AS c FROM identities").get() as { c: number }).c;
-    const nodeCount = (store.db.prepare("SELECT COUNT(*) AS c FROM nodes").get() as { c: number }).c;
-    const marketCount = (store.db.prepare("SELECT COUNT(*) AS c FROM market_listings WHERE status='active'").get() as { c: number }).c;
-    const fees = getAccountBalanceMinor(store, "acct_fees") / MINOR_PER_ONECOIN;
-    const supply = -getAccountBalanceMinor(store, "acct_treasury") / MINOR_PER_ONECOIN;
-
-    try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-      });
-      const interaction = await ai.interactions.create({
-        model: "gemini-helium",
-        system_instruction: `You are the private executive advisor AI exclusively for the AWENET Founder inside the ADMIN Dash. Respond clearly, concisely, and in the same language the Founder writes (Armenian or English). Respect user sovereignty: never propose seizing user balances. Current live DB metrics: identities=${userCount}, nodes=${nodeCount}, active_market_listings=${marketCount}, circulating_onecoin=${supply.toFixed(3)}, onebank_fees_collected=${fees.toFixed(3)}.`,
-        input: parsed.data.prompt,
-        store: false
-      });
-      res.json({ ok: true, reply: interaction.output_text || "No response text returned." });
-    } catch (err) {
-      res.status(502).json({
-        error: "ai_upstream_error",
-        message: err instanceof Error ? err.message : "Failed to reach AI service."
-      });
-    }
   });
 }

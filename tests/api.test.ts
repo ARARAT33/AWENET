@@ -333,10 +333,32 @@ test("AWENET full-stack end-to-end verification (DB, Auth, Double-Entry Ledger, 
     const claim = await api(baseUrl, "POST", "/api/admin/claim-founder", { passcode: "FounderSecret99!" }, alice.token);
     assert.equal(claim.status, 200);
     assert.equal(claim.json.firstClaim, true);
+    assert.equal(claim.json.founderLocked, true);
 
-    // Bob cannot steal Founder role with wrong passcode
+    const adminStatus = await api(baseUrl, "GET", "/api/admin/status", undefined, bob.token);
+    assert.equal(adminStatus.status, 200);
+    assert.equal(adminStatus.json.founderLocked, true);
+    assert.equal(adminStatus.json.lockedFounderAweId, alice.kp.aweId);
+
+    // Bob cannot steal Founder role even with the original passcode once permanently locked
     const stealAttempt = await api(baseUrl, "POST", "/api/admin/claim-founder", { passcode: "WrongPass123" }, bob.token);
     assert.equal(stealAttempt.status, 403);
+    assert.equal(stealAttempt.json.error, "founder_locked");
+
+    const stealSamePass = await api(baseUrl, "POST", "/api/admin/claim-founder", { passcode: "FounderSecret99!" }, bob.token);
+    assert.equal(stealSamePass.status, 403);
+    assert.equal(stealSamePass.json.error, "founder_locked");
+
+    // Locked Founder cannot be suspended
+    const suspendFounder = await api(
+      baseUrl,
+      "PATCH",
+      `/api/admin/users/${encodeURIComponent(alice.kp.aweId)}`,
+      { status: "suspended" },
+      alice.token
+    );
+    assert.equal(suspendFounder.status, 403);
+    assert.equal(suspendFounder.json.error, "founder_immutable");
 
     // Alice (verified Founder) updates protocol config
     const cfgUpdate = await api(baseUrl, "PUT", "/api/admin/config", { baseRewardMinor: 1500 }, alice.token);
@@ -353,6 +375,52 @@ test("AWENET full-stack end-to-end verification (DB, Auth, Double-Entry Ledger, 
     assert.equal(okPc.status, 200);
     const badPc = await api(baseUrl, "POST", "/api/auth/passcode/verify", { passcode: "9999" }, alice.token);
     assert.equal(badPc.status, 403);
+
+    // Public admin status leaks no AWE-IDs
+    const pubStatus = await api(baseUrl, "GET", "/api/auth/public-status");
+    assert.equal(pubStatus.status, 200);
+    assert.equal(pubStatus.json.founderLocked, true);
+    assert.equal("lockedFounderAweId" in pubStatus.json, false);
+
+    // Passcode login by alias works & returns valid session token
+    const pcLoginOk = await api(baseUrl, "POST", "/api/auth/passcode/login", { identifier: "alice", passcode: "4321" });
+    assert.equal(pcLoginOk.status, 200);
+    assert.ok(String(pcLoginOk.json.token).length > 10);
+
+    // Brute-force lockout on repeated wrong passcode attempts
+    for (let i = 0; i < 5; i++) {
+      const fail = await api(baseUrl, "POST", "/api/auth/passcode/login", { identifier: "bob", passcode: "wrong" });
+      assert.equal(fail.status, 401);
+    }
+    const lockedOut = await api(baseUrl, "POST", "/api/auth/passcode/login", { identifier: "bob", passcode: "wrong" });
+    assert.equal(lockedOut.status, 429);
+
+    // Zero-loss persistence & Founder-only SQLite snapshots
+    const persistRes = await api(baseUrl, "GET", "/api/system/persistence", undefined, alice.token);
+    assert.equal(persistRes.status, 200);
+    assert.equal(persistRes.json.integrityOk, true);
+    assert.equal(persistRes.json.zeroLossMigrations, true);
+
+    const bobBackupBlocked = await api(baseUrl, "POST", "/api/admin/backups", { label: "steal" }, bob.token);
+    assert.equal(bobBackupBlocked.status, 403);
+
+    const snapCreate = await api(baseUrl, "POST", "/api/admin/backups", { label: "e2e" }, alice.token);
+    assert.equal(snapCreate.status, 201);
+    const snapName = String((snapCreate.json.backup as Record<string, unknown>).name);
+
+    const snapList = await api(baseUrl, "GET", "/api/admin/backups", undefined, alice.token);
+    assert.equal(snapList.status, 200);
+    assert.ok((snapList.json.backups as unknown[]).length >= 1);
+
+    const snapBadPath = await api(baseUrl, "GET", "/api/admin/backups/..%2F..%2Fetc%2Fpasswd/download", undefined, alice.token);
+    assert.equal(snapBadPath.status, 404);
+
+    const snapDl = await fetch(`${baseUrl}/api/admin/backups/${encodeURIComponent(snapName)}/download`, {
+      headers: { authorization: `Bearer ${alice.token}` }
+    });
+    assert.equal(snapDl.status, 200);
+    const snapBuf = Buffer.from(await snapDl.arrayBuffer());
+    assert.equal(snapBuf.subarray(0, 15).toString("utf8"), "SQLite format 3");
 
     // SSRF protection on browser probe
     const ssrf1 = await api(baseUrl, "GET", `/api/browser/probe?url=${encodeURIComponent("http://127.0.0.1:3000")}`, undefined, alice.token);
@@ -429,18 +497,18 @@ test("AWENET full-stack end-to-end verification (DB, Auth, Double-Entry Ledger, 
     const appCfg = await api(baseUrl, "PUT", "/api/admin/appearance", { defaultTheme: "light", announcement: "Welcome!" }, alice.token);
     assert.equal(appCfg.status, 200);
 
-    // Delegated Staff scoped permissions & strict Founder-Only AI RBAC
+    // Exclusive Single-Admin RBAC: only Founder may use admin/staff endpoints; secondary admins/staff rejected
     const aiBlocked = await api(baseUrl, "POST", "/api/admin/ai", { prompt: "Status?" }, bob.token);
     assert.equal(aiBlocked.status, 403);
     const staffAdd = await api(baseUrl, "POST", "/api/admin/staff", { aweId: bob.kp.aweId, title: "Steward", permissions: ["manage_rules"] }, alice.token);
-    assert.equal(staffAdd.status, 200);
-    // Staff can publish a rule but still CANNOT access Founder-only AI or rates!
-    const staffRule = await api(baseUrl, "POST", "/api/admin/rules", { title: "Node Ethics", body: "Honest uptime reporting.", category: "Nodes" }, bob.token);
-    assert.equal(staffRule.status, 201);
-    const staffAiBlocked = await api(baseUrl, "POST", "/api/admin/ai", { prompt: "Bypass?" }, bob.token);
-    assert.equal(staffAiBlocked.status, 403);
-    const staffRatesBlocked = await api(baseUrl, "PUT", "/api/admin/rates", { rates: [{ symbol: "USD", ratePerOnecoin: 999 }] }, bob.token);
-    assert.equal(staffRatesBlocked.status, 403);
+    assert.equal(staffAdd.status, 403);
+    assert.equal(staffAdd.json.error, "single_admin_only");
+    const nonFounderRule = await api(baseUrl, "POST", "/api/admin/rules", { title: "Node Ethics", body: "Honest uptime reporting.", category: "Nodes" }, bob.token);
+    assert.equal(nonFounderRule.status, 403);
+    const nonFounderBounty = await api(baseUrl, "POST", "/api/admin/bounties", { title: "Unauthorized", description: "Should be blocked", reward: 1 }, bob.token);
+    assert.equal(nonFounderBounty.status, 403);
+    const nonFounderRates = await api(baseUrl, "PUT", "/api/admin/rates", { rates: [{ symbol: "USD", ratePerOnecoin: 999 }] }, bob.token);
+    assert.equal(nonFounderRates.status, 403);
 
     // 11. Restart server & confirm FULL SQLite persistence!
     await srv.close();
@@ -632,7 +700,7 @@ test("AWENET full-stack end-to-end verification (DB, Auth, Double-Entry Ledger, 
       assert.equal(ctr.status, 201);
       assert.ok(Number((ctr.json.cluster as Record<string, unknown>).cpuCores) > 0);
 
-      // 12e. AWENET Cloud deploy + metered usage billing pays actual provider minus ONEBANK fee
+      // 12e. Decontrol Cloud Net deploy + metered usage billing + overview/resize/migrate/config/env/events/buckets/CSV
       const bobBeforeCloud = Number((await api(restarted.baseUrl, "GET", "/api/wallet", undefined, bob.token)).json.balanceMinor);
       const instRes = await api(
         restarted.baseUrl,
@@ -648,6 +716,76 @@ test("AWENET full-stack end-to-end verification (DB, Auth, Double-Entry Ledger, 
       const bobAfterCloud = Number((await api(restarted.baseUrl, "GET", "/api/wallet", undefined, bob.token)).json.balanceMinor);
       assert.ok(bobAfterCloud > bobBeforeCloud);
       assert.ok(Number(meterRes.json.feeMinor) > 0);
+
+      const overviewRes = await api(restarted.baseUrl, "GET", "/api/cloud/overview", undefined, alice.token);
+      assert.equal(overviewRes.status, 200);
+      assert.ok(Number(overviewRes.json.totalCpuCores) > 0);
+
+      const resizeRes = await api(restarted.baseUrl, "POST", `/api/cloud/instances/${instId}/resize`, { plan: "standard" }, alice.token);
+      assert.equal(resizeRes.status, 200);
+      assert.equal(resizeRes.json.plan, "standard");
+
+      const migrateRes = await api(restarted.baseUrl, "POST", `/api/cloud/instances/${instId}/migrate`, { targetNodeId: aliceNode.nodeId }, alice.token);
+      assert.equal(migrateRes.status, 200);
+      assert.equal(migrateRes.json.hostNodeId, aliceNode.nodeId);
+
+      // External ICANN domain blocked on Cloud customDomain
+      const badCloudDom = await api(restarted.baseUrl, "PATCH", `/api/cloud/instances/${instId}/config`, { customDomain: "bad.com" }, alice.token);
+      assert.equal(badCloudDom.status, 400);
+
+      // Valid AWENET domain + autoscale + AES-256-GCM encrypted env vars
+      const cfgCloud = await api(
+        restarted.baseUrl,
+        "PATCH",
+        `/api/cloud/instances/${instId}/config`,
+        { customDomain: "api.netx", autoscaleEnabled: true, envVars: { APP_SECRET: "mesh-top-secret-42" } },
+        alice.token
+      );
+      assert.equal(cfgCloud.status, 200);
+      assert.equal(cfgCloud.json.customDomain, "api.netx");
+      assert.equal(cfgCloud.json.hasEnvVars, true);
+
+      // Non-owner cannot read encrypted env vars
+      const bobEnvBlocked = await api(restarted.baseUrl, "GET", `/api/cloud/instances/${instId}/env`, undefined, bob.token);
+      assert.equal(bobEnvBlocked.status, 403);
+      const aliceEnvOk = await api(restarted.baseUrl, "GET", `/api/cloud/instances/${instId}/env`, undefined, alice.token);
+      assert.equal(aliceEnvOk.status, 200);
+      assert.equal((aliceEnvOk.json.envVars as Record<string, string>).APP_SECRET, "mesh-top-secret-42");
+
+      const eventsRes = await api(restarted.baseUrl, "GET", `/api/cloud/instances/${instId}/events`, undefined, alice.token);
+      assert.equal(eventsRes.status, 200);
+      assert.ok((eventsRes.json.events as unknown[]).length >= 3);
+
+      // Replicated object bucket upload -> list -> download -> delete
+      const objBody = Buffer.from("decontrol-cloud-bucket-payload", "utf8");
+      const upObj = await api(
+        restarted.baseUrl,
+        "POST",
+        `/api/cloud/instances/${instId}/objects`,
+        { name: "backups/db.txt", mimeType: "text/plain", contentBase64: objBody.toString("base64") },
+        alice.token
+      );
+      assert.equal(upObj.status, 201);
+      const objId = String((upObj.json.object as Record<string, unknown>).id);
+      const listObj = await api(restarted.baseUrl, "GET", `/api/cloud/instances/${instId}/objects`, undefined, alice.token);
+      assert.equal(listObj.status, 200);
+      assert.equal((listObj.json.objects as unknown[]).length, 1);
+
+      const dlObjRes = await fetch(`${restarted.baseUrl}/api/cloud/instances/${instId}/objects/${objId}/download`, {
+        headers: { authorization: `Bearer ${alice.token}` }
+      });
+      assert.equal(dlObjRes.status, 200);
+      assert.equal(await dlObjRes.text(), "decontrol-cloud-bucket-payload");
+
+      const delObj = await api(restarted.baseUrl, "DELETE", `/api/cloud/instances/${instId}/objects/${objId}`, undefined, alice.token);
+      assert.equal(delObj.status, 200);
+
+      const csvRes = await fetch(`${restarted.baseUrl}/api/cloud/billing/export`, {
+        headers: { authorization: `Bearer ${alice.token}` }
+      });
+      assert.equal(csvRes.status, 200);
+      assert.ok(String(csvRes.headers.get("content-type")).includes("text/csv"));
+      assert.ok((await csvRes.text()).includes("meter_id,instance,role"));
 
       // 12f. WORKS program: regular user blocked from network treasury (403); user escrow payout + refund work
       const blockedNetTask = await api(
@@ -701,3 +839,331 @@ test("AWENET full-stack end-to-end verification (DB, Auth, Double-Entry Ledger, 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Unique user identity enforcement, permanent Founder SQLite lock, and Admin Command Center APIs", async () => {
+  const { srv, baseUrl, dir } = await startTempServer();
+  try {
+    // 1. Register unique Founder & regular User
+    const founder = await registerUser(baseUrl, "AraratFounder");
+    const member = await registerUser(baseUrl, "NarekMember");
+
+    // Check case-insensitive duplicate alias rejected at registration (409 alias_taken)
+    const dupKp = createTestKeypair();
+    const dupCh = await api(baseUrl, "POST", "/api/auth/challenge", { aweId: dupKp.aweId, purpose: "register" });
+    assert.equal(dupCh.status, 200);
+    const dupReg = await api(baseUrl, "POST", "/api/auth/register", {
+      algorithm: dupKp.algorithm,
+      publicKeyJwk: dupKp.publicKeyJwk,
+      alias: "  narekMEMBER  ",
+      nonce: dupCh.json.nonce,
+      signature: dupKp.sign(String(dupCh.json.transcript))
+    });
+    assert.equal(dupReg.status, 409);
+    assert.equal(dupReg.json.error, "alias_taken");
+
+    // Live check-availability accuracy
+    const availTaken = await api(baseUrl, "GET", "/api/auth/check-availability?alias=araratfounder");
+    assert.equal(availTaken.status, 200);
+    assert.equal(availTaken.json.aliasAvailable, false);
+    const availFree = await api(baseUrl, "GET", "/api/auth/check-availability?alias=UniqueNewName&uid=unique9999");
+    assert.equal(availFree.status, 200);
+    assert.equal(availFree.json.aliasAvailable, true);
+    assert.equal(availFree.json.uidAvailable, true);
+    assert.equal(availFree.json.uidValid, true);
+
+    // Profile PATCH rejects taken alias (case-insensitive)
+    const conflictPatch = await api(
+      baseUrl,
+      "PATCH",
+      "/api/identities/me",
+      { alias: "araratfounder", bio: "Trying duplicate" },
+      member.token
+    );
+    assert.equal(conflictPatch.status, 409);
+    assert.equal(conflictPatch.json.error, "alias_taken");
+
+    // 2. Claim & permanently lock Founder
+    const claimRes = await api(
+      baseUrl,
+      "POST",
+      "/api/admin/claim-founder",
+      { passcode: "FounderSecretPass123" },
+      founder.token
+    );
+    assert.equal(claimRes.status, 200);
+    assert.equal(claimRes.json.founderLocked, true);
+
+    const pubStatus = await api(baseUrl, "GET", "/api/auth/public-status");
+    assert.equal(pubStatus.json.founderLocked, true);
+    assert.equal(pubStatus.json.founderExists, true);
+    assert.equal(pubStatus.json.needsFounderClaim, false);
+
+    // Second user permanently blocked from claiming Founder even with valid-looking passcode
+    const hijackClaim = await api(
+      baseUrl,
+      "POST",
+      "/api/admin/claim-founder",
+      { passcode: "FounderSecretPass123" },
+      member.token
+    );
+    assert.equal(hijackClaim.status, 403);
+    assert.equal(hijackClaim.json.error, "founder_locked");
+
+    // SQLite trigger check: direct SQL promotion of second founder, founder demotion, or founder_lock mutation must throw
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE identities SET role = 'founder' WHERE awe_id = ?").run(member.kp.aweId);
+    });
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE identities SET role = 'user' WHERE awe_id = ?").run(founder.kp.aweId);
+    });
+    assert.throws(() => {
+      srv.store.db.prepare("DELETE FROM system_config WHERE key = 'founder_lock'").run();
+    });
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE system_config SET value_json = '{}' WHERE key = 'founder_lock'").run();
+    });
+    assert.throws(() => {
+      srv.store.db
+        .prepare("INSERT OR REPLACE INTO system_config(key, value_json, updated_by, updated_at) VALUES('founder_lock', '{}', 'x', 1)")
+        .run();
+    });
+    assert.throws(() => {
+      srv.store.db
+        .prepare("INSERT INTO staff_roles(awe_id, title, permissions_json, appointed_by, appointed_at) VALUES(?, 'Admin2', '[\"manage_rules\"]', ?, 1)")
+        .run(member.kp.aweId, founder.kp.aweId);
+    });
+
+    // 3. Expanded Admin Command Center & RBAC
+    const blockedCC = await api(baseUrl, "GET", "/api/admin/command-center", undefined, member.token);
+    assert.equal(blockedCC.status, 403);
+
+    const cc = await api(baseUrl, "GET", "/api/admin/command-center", undefined, founder.token);
+    assert.equal(cc.status, 200);
+    assert.equal((cc.json.metrics as Record<string, unknown>).totalUsers, 2);
+    assert.equal((cc.json.users as unknown[]).length, 2);
+
+    // User inspection + session revocation
+    const inspect = await api(
+      baseUrl,
+      "GET",
+      `/api/admin/users/${encodeURIComponent(member.kp.aweId)}/inspect`,
+      undefined,
+      founder.token
+    );
+    assert.equal(inspect.status, 200);
+    assert.equal((inspect.json.identity as Record<string, unknown>).alias, "NarekMember");
+
+    const revokeSess = await api(
+      baseUrl,
+      "POST",
+      `/api/admin/users/${encodeURIComponent(member.kp.aweId)}/revoke-sessions`,
+      {},
+      founder.token
+    );
+    assert.equal(revokeSess.status, 200);
+    assert.ok(Number(revokeSess.json.revokedCount) >= 1);
+
+    // Re-authenticate member after forced revocation
+    const reCh = await api(baseUrl, "POST", "/api/auth/challenge", { aweId: member.kp.aweId, purpose: "login" });
+    const reLogin = await api(baseUrl, "POST", "/api/auth/login", {
+      aweId: member.kp.aweId,
+      nonce: reCh.json.nonce,
+      signature: member.kp.sign(String(reCh.json.transcript))
+    });
+    assert.equal(reLogin.status, 200);
+    const freshMemberToken = String(reLogin.json.token);
+
+    // Treasury Grant Dispatch adds ONECOIN cleanly
+    const memberWalletBefore = Number(
+      (await api(baseUrl, "GET", "/api/wallet", undefined, freshMemberToken)).json.balanceMinor
+    );
+    const grantRes = await api(
+      baseUrl,
+      "POST",
+      "/api/admin/treasury/grant",
+      { toAweId: "NarekMember", amount: 12.5, memo: "Community launch reward" },
+      founder.token
+    );
+    assert.equal(grantRes.status, 201);
+    const memberWalletAfter = Number(
+      (await api(baseUrl, "GET", "/api/wallet", undefined, freshMemberToken)).json.balanceMinor
+    );
+    assert.equal(memberWalletAfter - memberWalletBefore, 12500);
+
+    // Global Broadcasts create -> active -> toggle -> delete
+    const brdRes = await api(
+      baseUrl,
+      "POST",
+      "/api/admin/broadcasts",
+      { title: "System Notice", message: "Mesh upgrade active.", severity: "info", pinBanner: true },
+      founder.token
+    );
+    assert.equal(brdRes.status, 201);
+    const brdId = String(brdRes.json.id);
+
+    const activeBrds = await api(baseUrl, "GET", "/api/broadcasts/active", undefined, freshMemberToken);
+    assert.equal(activeBrds.status, 200);
+    assert.equal((activeBrds.json.broadcasts as unknown[]).length, 1);
+
+    const hideBrd = await api(baseUrl, "PATCH", `/api/admin/broadcasts/${brdId}`, { active: false }, founder.token);
+    assert.equal(hideBrd.status, 200);
+    const delBrd = await api(baseUrl, "DELETE", `/api/admin/broadcasts/${brdId}`, undefined, founder.token);
+    assert.equal(delBrd.status, 200);
+
+    // Audit export & Founder AI history endpoints
+    const exportRes = await fetch(`${baseUrl}/api/admin/audit/export`, {
+      headers: { authorization: `Bearer ${founder.token}` }
+    });
+    assert.equal(exportRes.status, 200);
+    const exportJson = (await exportRes.json()) as { count: number; logs: unknown[] };
+    assert.ok(exportJson.count >= 1);
+
+    const aiHist = await api(baseUrl, "GET", "/api/admin/ai/history", undefined, founder.token);
+    assert.equal(aiHist.status, 200);
+    assert.ok(Array.isArray(aiHist.json.messages));
+
+    const blockedAi = await api(baseUrl, "GET", "/api/admin/ai/history", undefined, freshMemberToken);
+    assert.equal(blockedAi.status, 403);
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Permanent ID Immutability: only UID is user-editable; all other system IDs and keys stay fixed forever", async () => {
+  const { srv, baseUrl, dir } = await startTempServer();
+
+  try {
+    const user = await registerUser(baseUrl, "AraratImmut");
+    const originalAweId = user.kp.aweId;
+    const originalFp = String(user.identity.fingerprint);
+
+    // 1. User CAN change uid while aweId & fingerprint remain identical
+    const uidRes = await api(baseUrl, "PATCH", "/api/identities/uid", { uid: "immut991" }, user.token);
+    assert.equal(uidRes.status, 200);
+    assert.equal(uidRes.json.uid, "immut991");
+
+    const meAfterUid = await api(baseUrl, "GET", "/api/auth/me", undefined, user.token);
+    assert.equal(meAfterUid.status, 200);
+    const idAfter = meAfterUid.json.identity as Record<string, unknown>;
+    assert.equal(idAfter.aweId, originalAweId);
+    assert.equal(idAfter.fingerprint, originalFp);
+    assert.equal(idAfter.uid, "immut991");
+
+    // 2. PATCH /api/identities/me rejects attempts to overwrite immutable fields or uid directly
+    const badPatchAwe = await api(
+      baseUrl,
+      "PATCH",
+      "/api/identities/me",
+      { alias: "AraratImmut", bio: "test", aweId: "awe_hacked_999" },
+      user.token
+    );
+    assert.equal(badPatchAwe.status, 400);
+    assert.equal(badPatchAwe.json.error, "immutable_id");
+
+    const badPatchRole = await api(
+      baseUrl,
+      "PATCH",
+      "/api/identities/me",
+      { alias: "AraratImmut", bio: "test", role: "founder" },
+      user.token
+    );
+    assert.equal(badPatchRole.status, 400);
+    assert.equal(badPatchRole.json.error, "immutable_id");
+
+    const badPatchUidViaMe = await api(
+      baseUrl,
+      "PATCH",
+      "/api/identities/me",
+      { alias: "AraratImmut", bio: "test", uid: "another99" },
+      user.token
+    );
+    assert.equal(badPatchUidViaMe.status, 400);
+    assert.equal(badPatchUidViaMe.json.error, "use_uid_endpoint");
+
+    // 3. Registration rejects forged role or custom aweId/uid
+    const kp2 = createTestKeypair();
+    const ch = await api(baseUrl, "POST", "/api/auth/challenge", { aweId: kp2.aweId, purpose: "register" });
+    const sig = kp2.sign(String(ch.json.transcript));
+    const badReg = await api(baseUrl, "POST", "/api/auth/register", {
+      algorithm: kp2.algorithm,
+      publicKeyJwk: kp2.publicKeyJwk,
+      alias: "ForgedFounder",
+      role: "founder",
+      nonce: ch.json.nonce,
+      signature: sig
+    });
+    assert.equal(badReg.status, 400);
+    assert.equal(badReg.json.error, "immutable_or_forbidden_field");
+
+    // Create sample node, file, and work doc to exercise DB triggers
+    const nodeRes = await api(
+      baseUrl,
+      "POST",
+      "/api/nodes/register",
+      { clusterName: "FixedNode", protocol: "WebSocket", cpuCores: 2, gpuPercent: 10, ramGb: 4, storageGb: 50, bandwidthMbps: 100 },
+      user.token
+    );
+    assert.equal(nodeRes.status, 201);
+    const nodeId = String(nodeRes.json.nodeId);
+
+    const fileRes = await api(
+      baseUrl,
+      "POST",
+      "/api/files",
+      { name: "doc.txt", mimeType: "text/plain", contentBase64: Buffer.from("immutable id test").toString("base64") },
+      user.token
+    );
+    assert.equal(fileRes.status, 201);
+    const fileId = String((fileRes.json.file as Record<string, unknown>).id);
+
+    const docId = "doc_spec_01";
+    const docRes = await api(
+      baseUrl,
+      "PUT",
+      `/api/work/docs/${docId}`,
+      { title: "Spec", content: "Content", docType: "document" },
+      user.token
+    );
+    assert.equal(docRes.status, 200);
+    const docUpdate = await api(
+      baseUrl,
+      "PUT",
+      `/api/work/docs/${docId}`,
+      { title: "Spec v2", content: "Updated Content", docType: "document" },
+      user.token
+    );
+    assert.equal(docUpdate.status, 200);
+
+    // 4. Direct SQL mutations of system IDs / keys / ledger rows must ALL throw via triggers
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE identities SET awe_id = 'awe_mutated_01' WHERE awe_id = ?").run(originalAweId);
+    });
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE identities SET fingerprint = 'fp_mutated' WHERE awe_id = ?").run(originalAweId);
+    });
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE identities SET public_key_jwk = '{}' WHERE awe_id = ?").run(originalAweId);
+    });
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE nodes SET node_id = 'node_mutated' WHERE node_id = ?").run(nodeId);
+    });
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE files SET id = 'file_mutated' WHERE id = ?").run(fileId);
+    });
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE files SET cid = 'cid_mutated' WHERE id = ?").run(fileId);
+    });
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE work_docs SET id = 'doc_mutated' WHERE id = ?").run(docId);
+    });
+    assert.throws(() => {
+      srv.store.db.prepare("UPDATE accounts SET id = 'acct_mutated' WHERE id = 'acct_treasury'").run();
+    });
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+

@@ -1030,7 +1030,7 @@ export function registerEcosystem(
   });
 
   // =========================================================================
-  // 5. AWENET Cloud (AWS / GCP / Oracle-style managed cloud + real ONECOIN usage billing)
+  // 5. Decontrol Cloud Net (AWS / GCP / Oracle-style decentralized cloud + real ONECOIN billing)
   // =========================================================================
   const CLOUD_PLANS: Record<string, { cpu: number; ram: number; storage: number; bandwidth: number; rateMinor: number }> = {
     micro: { cpu: 1, ram: 1, storage: 10, bandwidth: 100, rateMinor: 250 },      // 0.25 ONECOIN / unit
@@ -1039,10 +1039,149 @@ export function registerEcosystem(
     cluster: { cpu: 8, ram: 32, storage: 500, bandwidth: 5000, rateMinor: 4500 } // 4.50 ONECOIN / unit
   };
 
+  const getCloudVaultKey = (): Buffer => {
+    const envKey = (process.env.AWENET_CLOUD_KEY || "").trim();
+    if (envKey) {
+      return crypto.createHash("sha256").update(envKey).digest();
+    }
+    const existing = store.getConfig<string | null>("cloud_vault_key", null);
+    if (existing && /^[0-9a-f]{64}$/i.test(existing)) {
+      return Buffer.from(existing, "hex");
+    }
+    const generated = crypto.randomBytes(32);
+    store.setConfig("cloud_vault_key", generated.toString("hex"), "system");
+    return generated;
+  };
+
+  const encryptCloudEnv = (vars: Record<string, string>): string => {
+    const key = getCloudVaultKey();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+    const encrypted = Buffer.concat([cipher.update(JSON.stringify(vars), "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return JSON.stringify({
+      iv: iv.toString("base64"),
+      tag: tag.toString("base64"),
+      data: encrypted.toString("base64")
+    });
+  };
+
+  const decryptCloudEnv = (blob: string | null | undefined): Record<string, string> => {
+    if (!blob) return {};
+    try {
+      const parsed = JSON.parse(blob) as { iv: string; tag: string; data: string };
+      const key = getCloudVaultKey();
+      const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(parsed.iv, "base64"));
+      decipher.setAuthTag(Buffer.from(parsed.tag, "base64"));
+      const plain = Buffer.concat([
+        decipher.update(Buffer.from(parsed.data, "base64")),
+        decipher.final()
+      ]).toString("utf8");
+      const out = JSON.parse(plain) as Record<string, unknown>;
+      const clean: Record<string, string> = {};
+      for (const [k, v] of Object.entries(out)) {
+        clean[String(k)] = String(v ?? "");
+      }
+      return clean;
+    } catch {
+      return {};
+    }
+  };
+
+  const logCloudEvent = (instanceId: string, actorId: string, eventType: string, summary: string) => {
+    store.db
+      .prepare(
+        "INSERT INTO cloud_events(id, instance_id, actor_id, event_type, summary, created_at) VALUES(?, ?, ?, ?, ?, ?)"
+      )
+      .run(`cev_${crypto.randomBytes(5).toString("hex")}`, instanceId, actorId, eventType, summary, Date.now());
+  };
+
+  app.get("/api/cloud/overview", requireAuth, (_req, res) => {
+    const nodeAgg = store.db
+      .prepare(
+        `SELECT COUNT(*) AS total_nodes,
+                SUM(CASE WHEN status = 'online' THEN 1 ELSE 0 END) AS online_nodes,
+                COALESCE(SUM(cpu_cores), 0) AS cpu_cores,
+                COALESCE(AVG(gpu_percent), 0) AS avg_gpu,
+                COALESCE(SUM(ram_gb), 0) AS ram_gb,
+                COALESCE(SUM(storage_gb), 0) AS storage_gb,
+                COALESCE(SUM(bandwidth_mbps), 0) AS bandwidth_mbps
+         FROM nodes WHERE removed_at IS NULL`
+      )
+      .get() as Record<string, number>;
+
+    const clusterRows = store.db
+      .prepare("SELECT kind, COUNT(*) AS c FROM infra_clusters GROUP BY kind")
+      .all() as Array<{ kind: string; c: number }>;
+    const clusterCounts = { datacenter: 0, dgroup: 0, center: 0 };
+    for (const r of clusterRows) {
+      if (r.kind === "datacenter" || r.kind === "dgroup" || r.kind === "center") {
+        clusterCounts[r.kind] = Number(r.c);
+      }
+    }
+
+    const instAgg = store.db
+      .prepare(
+        `SELECT COUNT(*) AS total_instances,
+                SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running_instances
+         FROM cloud_instances`
+      )
+      .get() as { total_instances: number; running_instances: number | null };
+
+    const meterAgg = store.db
+      .prepare("SELECT COALESCE(SUM(amount_minor), 0) AS gross, COALESCE(SUM(fee_minor), 0) AS fees, COALESCE(SUM(units), 0) AS units FROM usage_metering")
+      .get() as { gross: number; fees: number; units: number };
+
+    const objCount = Number((store.db.prepare("SELECT COUNT(*) AS c FROM distributed_objects").get() as { c: number }).c);
+    const chunkCount = Number((store.db.prepare("SELECT COUNT(*) AS c FROM object_chunks").get() as { c: number }).c);
+    const bucketObjCount = Number((store.db.prepare("SELECT COUNT(*) AS c FROM cloud_bucket_objects").get() as { c: number }).c);
+    const totalReplicas = Number((store.db.prepare("SELECT COUNT(*) AS c FROM object_replicas").get() as { c: number }).c);
+    const healthyReplicas = Number(
+      (
+        store.db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM object_replicas r
+             LEFT JOIN nodes n ON n.node_id = r.node_id
+             WHERE r.holder_type = 'vault' OR (n.status = 'online' AND n.removed_at IS NULL)`
+          )
+          .get() as { c: number }
+      ).c
+    );
+
+    const totalNodes = Number(nodeAgg.total_nodes || 0);
+    const onlineNodes = Number(nodeAgg.online_nodes || 0);
+    const survivalPercent =
+      objCount === 0 ? 100 : totalReplicas === 0 ? 0 : Math.min(100, Math.round((healthyReplicas / totalReplicas) * 100));
+
+    res.json({
+      totalNodes,
+      onlineNodes,
+      offlineNodes: Math.max(0, totalNodes - onlineNodes),
+      totalCpuCores: Number(nodeAgg.cpu_cores || 0),
+      avgGpuPercent: Math.round(Number(nodeAgg.avg_gpu || 0)),
+      totalRamGb: Number(nodeAgg.ram_gb || 0),
+      totalStorageGb: Number(nodeAgg.storage_gb || 0),
+      totalBandwidthMbps: Number(nodeAgg.bandwidth_mbps || 0),
+      clusterCounts,
+      totalInstances: Number(instAgg.total_instances || 0),
+      runningInstances: Number(instAgg.running_instances || 0),
+      totalObjects: objCount,
+      bucketObjects: bucketObjCount,
+      totalChunks: chunkCount,
+      healthyReplicas,
+      survivalPercent,
+      totalMeteredMinor: Number(meterAgg.gross || 0),
+      totalFeesMinor: Number(meterAgg.fees || 0),
+      totalUnitsServed: Number(meterAgg.units || 0)
+    });
+  });
+
   app.get("/api/cloud/instances", requireAuth, (req, res) => {
     const rows = store.db
       .prepare(
-        `SELECT ci.*, i.alias AS provider_alias, n.cluster_name AS host_node_name, ic.name AS host_cluster_name
+        `SELECT ci.*, i.alias AS provider_alias, n.cluster_name AS host_node_name, n.status AS host_node_status,
+                ic.name AS host_cluster_name,
+                (SELECT COUNT(*) FROM cloud_bucket_objects bo WHERE bo.instance_id = ci.id) AS bucket_object_count
          FROM cloud_instances ci
          LEFT JOIN identities i ON i.awe_id = ci.provider_id
          LEFT JOIN nodes n ON n.node_id = ci.host_node_id
@@ -1070,13 +1209,19 @@ export function registerEcosystem(
         hostClusterName: r.host_cluster_name ? String(r.host_cluster_name) : null,
         hostNodeId: r.host_node_id ? String(r.host_node_id) : null,
         hostNodeName: r.host_node_name ? String(r.host_node_name) : null,
+        hostNodeStatus: r.host_node_status ? String(r.host_node_status) : null,
         endpointUrl: String(r.endpoint_url),
+        customDomain: r.custom_domain ? String(r.custom_domain) : null,
+        autoscaleEnabled: Boolean(r.autoscale_enabled),
+        hasEnvVars: Boolean(r.env_encrypted),
+        bucketObjectCount: Number(r.bucket_object_count || 0),
         status: String(r.status),
         ratePerUnitMinor: Number(r.rate_per_unit_minor),
         usageUnits: Number(r.usage_units),
         totalPaidMinor: Number(r.total_paid_minor),
         createdAt: Number(r.created_at),
         lastBilledAt: r.last_billed_at ? Number(r.last_billed_at) : null,
+        lastMigratedAt: r.last_migrated_at ? Number(r.last_migrated_at) : null,
         isOwner: String(r.owner_id) === req.authUser!.aweId,
         isProvider: String(r.provider_id) === req.authUser!.aweId
       }))
@@ -1091,7 +1236,9 @@ export function registerEcosystem(
         plan: z.enum(["micro", "standard", "pro", "cluster"]).default("standard"),
         region: z.string().trim().max(48).optional().default("Global Mesh"),
         hostNodeId: z.string().optional(),
-        hostClusterId: z.string().optional()
+        hostClusterId: z.string().optional(),
+        customDomain: z.string().trim().max(120).optional(),
+        autoscaleEnabled: z.boolean().optional().default(false)
       })
       .safeParse(req.body);
     if (!parsed.success) {
@@ -1099,54 +1246,69 @@ export function registerEcosystem(
       return;
     }
 
+    let customDomain: string | null = null;
+    if (parsed.data.customDomain) {
+      const domainCheck = validateAndNormalizeAwenetDomain(parsed.data.customDomain);
+      if (!domainCheck.ok) {
+        res.status(400).json({ error: domainCheck.code, message: domainCheck.message });
+        return;
+      }
+      customDomain = domainCheck.domain;
+    }
+
     let providerId = req.authUser!.aweId;
     let hostNodeId: string | null = null;
     let hostClusterId: string | null = null;
+    let hostLabel = "mesh-core";
 
     if (parsed.data.hostClusterId) {
       const cl = store.db
-        .prepare("SELECT id, owner_id FROM infra_clusters WHERE id = ?")
-        .get(parsed.data.hostClusterId) as { id: string; owner_id: string } | undefined;
+        .prepare("SELECT id, owner_id, name FROM infra_clusters WHERE id = ?")
+        .get(parsed.data.hostClusterId) as { id: string; owner_id: string; name: string } | undefined;
       if (!cl) {
         res.status(404).json({ error: "cluster_not_found", message: "Selected host cluster not found." });
         return;
       }
       hostClusterId = cl.id;
       providerId = cl.owner_id;
+      hostLabel = cl.name;
     } else if (parsed.data.hostNodeId) {
       const nd = store.db
-        .prepare("SELECT node_id, owner_id FROM nodes WHERE node_id = ? AND removed_at IS NULL")
-        .get(parsed.data.hostNodeId) as { node_id: string; owner_id: string } | undefined;
+        .prepare("SELECT node_id, owner_id, cluster_name FROM nodes WHERE node_id = ? AND removed_at IS NULL")
+        .get(parsed.data.hostNodeId) as { node_id: string; owner_id: string; cluster_name: string } | undefined;
       if (!nd) {
         res.status(404).json({ error: "node_not_found", message: "Selected host node not found." });
         return;
       }
       hostNodeId = nd.node_id;
       providerId = nd.owner_id;
+      hostLabel = nd.cluster_name;
     } else {
       const bestNode = store.db
         .prepare(
-          "SELECT node_id, owner_id FROM nodes WHERE status = 'online' AND removed_at IS NULL ORDER BY reputation_score DESC LIMIT 1"
+          "SELECT node_id, owner_id, cluster_name FROM nodes WHERE status = 'online' AND removed_at IS NULL ORDER BY reputation_score DESC LIMIT 1"
         )
-        .get() as { node_id: string; owner_id: string } | undefined;
+        .get() as { node_id: string; owner_id: string; cluster_name: string } | undefined;
       if (bestNode) {
         hostNodeId = bestNode.node_id;
         providerId = bestNode.owner_id;
+        hostLabel = bestNode.cluster_name;
       }
     }
 
     const spec = CLOUD_PLANS[parsed.data.plan];
     const slug = parsed.data.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-") || "svc";
     const id = `cld_${crypto.randomBytes(5).toString("hex")}`;
-    const endpointUrl = `${slug}-${id.slice(-4)}.cloudx`;
+    const endpointUrl = customDomain || `${slug}-${id.slice(-4)}.cloudx`;
     const now = Date.now();
 
     store.db
       .prepare(
         `INSERT INTO cloud_instances(
            id, owner_id, provider_id, name, kind, plan, cpu_cores, ram_gb, storage_gb, bandwidth_gb,
-           region, host_cluster_id, host_node_id, endpoint_url, status, rate_per_unit_minor, usage_units, total_paid_minor, created_at
-         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, ?)`
+           region, host_cluster_id, host_node_id, endpoint_url, custom_domain, autoscale_enabled,
+           status, rate_per_unit_minor, usage_units, total_paid_minor, created_at
+         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, ?)`
       )
       .run(
         id,
@@ -1163,10 +1325,13 @@ export function registerEcosystem(
         hostClusterId,
         hostNodeId,
         endpointUrl,
+        customDomain,
+        parsed.data.autoscaleEnabled ? 1 : 0,
         spec.rateMinor,
         now
       );
 
+    logCloudEvent(id, req.authUser!.aweId, "deploy", `Deployed ${parsed.data.kind} (${parsed.data.plan}) on ${hostLabel}`);
     store.audit(req.authUser!.aweId, "cloud.instance_created", "cloud_instance", id, {
       kind: parsed.data.kind,
       plan: parsed.data.plan,
@@ -1179,6 +1344,8 @@ export function registerEcosystem(
         kind: parsed.data.kind,
         plan: parsed.data.plan,
         endpointUrl,
+        customDomain,
+        autoscaleEnabled: parsed.data.autoscaleEnabled,
         providerId,
         hostNodeId,
         hostClusterId,
@@ -1202,7 +1369,355 @@ export function registerEcosystem(
       res.status(404).json({ error: "not_found" });
       return;
     }
+    logCloudEvent(id, req.authUser!.aweId, "status", `Instance state changed to ${parsed.data.status}`);
     res.json({ ok: true, id, status: parsed.data.status });
+  });
+
+  app.post("/api/cloud/instances/:id/resize", requireAuth, (req, res) => {
+    const parsed = z.object({ plan: z.enum(["micro", "standard", "pro", "cluster"]) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error" });
+      return;
+    }
+    const id = String(req.params.id);
+    const existing = store.db
+      .prepare("SELECT owner_id, plan FROM cloud_instances WHERE id = ?")
+      .get(id) as { owner_id: string; plan: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (existing.owner_id !== req.authUser!.aweId && req.authUser!.role !== "founder") {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const spec = CLOUD_PLANS[parsed.data.plan];
+    store.db
+      .prepare(
+        "UPDATE cloud_instances SET plan = ?, cpu_cores = ?, ram_gb = ?, storage_gb = ?, bandwidth_gb = ?, rate_per_unit_minor = ? WHERE id = ?"
+      )
+      .run(parsed.data.plan, spec.cpu, spec.ram, spec.storage, spec.bandwidth, spec.rateMinor, id);
+    logCloudEvent(id, req.authUser!.aweId, "resize", `Resized plan from ${existing.plan} to ${parsed.data.plan} (${spec.cpu} vCPU / ${spec.ram} GB RAM)`);
+    res.json({ ok: true, id, plan: parsed.data.plan, ...spec });
+  });
+
+  app.post("/api/cloud/instances/:id/migrate", requireAuth, (req, res) => {
+    const parsed = z
+      .object({
+        hostNodeId: z.string().optional(),
+        hostClusterId: z.string().optional()
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error" });
+      return;
+    }
+    const id = String(req.params.id);
+    const existing = store.db
+      .prepare("SELECT * FROM cloud_instances WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (String(existing.owner_id) !== req.authUser!.aweId && req.authUser!.role !== "founder") {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+
+    let nextNodeId: string | null = null;
+    let nextClusterId: string | null = null;
+    let nextProviderId = String(existing.provider_id);
+    let targetLabel = "";
+
+    if (parsed.data.hostClusterId) {
+      const cl = store.db
+        .prepare("SELECT id, owner_id, name FROM infra_clusters WHERE id = ?")
+        .get(parsed.data.hostClusterId) as { id: string; owner_id: string; name: string } | undefined;
+      if (!cl) {
+        res.status(404).json({ error: "cluster_not_found" });
+        return;
+      }
+      nextClusterId = cl.id;
+      nextProviderId = cl.owner_id;
+      targetLabel = `cluster ${cl.name}`;
+    } else if (parsed.data.hostNodeId) {
+      const nd = store.db
+        .prepare("SELECT node_id, owner_id, cluster_name FROM nodes WHERE node_id = ? AND removed_at IS NULL")
+        .get(parsed.data.hostNodeId) as { node_id: string; owner_id: string; cluster_name: string } | undefined;
+      if (!nd) {
+        res.status(404).json({ error: "node_not_found" });
+        return;
+      }
+      nextNodeId = nd.node_id;
+      nextProviderId = nd.owner_id;
+      targetLabel = `node ${nd.cluster_name}`;
+    } else {
+      const altNode = store.db
+        .prepare(
+          "SELECT node_id, owner_id, cluster_name FROM nodes WHERE status = 'online' AND removed_at IS NULL AND node_id != ? ORDER BY reputation_score DESC, last_heartbeat_at DESC LIMIT 1"
+        )
+        .get(String(existing.host_node_id || "")) as { node_id: string; owner_id: string; cluster_name: string } | undefined;
+      if (!altNode) {
+        res.status(409).json({ error: "no_alternate_node", message: "No alternate online node is available for failover migration right now." });
+        return;
+      }
+      nextNodeId = altNode.node_id;
+      nextProviderId = altNode.owner_id;
+      targetLabel = `node ${altNode.cluster_name}`;
+    }
+
+    const now = Date.now();
+    store.db
+      .prepare(
+        "UPDATE cloud_instances SET host_node_id = ?, host_cluster_id = ?, provider_id = ?, last_migrated_at = ? WHERE id = ?"
+      )
+      .run(nextNodeId, nextClusterId, nextProviderId, now, id);
+    logCloudEvent(id, req.authUser!.aweId, "migrate", `Failover migrated workload to ${targetLabel}`);
+    res.json({ ok: true, id, hostNodeId: nextNodeId, hostClusterId: nextClusterId, providerId: nextProviderId, targetLabel, migratedAt: now });
+  });
+
+  app.patch("/api/cloud/instances/:id/config", requireAuth, (req, res) => {
+    const parsed = z
+      .object({
+        customDomain: z.string().trim().max(120).nullable().optional(),
+        autoscaleEnabled: z.boolean().optional(),
+        envVars: z.record(z.string().min(1).max(64), z.string().max(1000)).optional()
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error", details: parsed.error.flatten() });
+      return;
+    }
+    const id = String(req.params.id);
+    const existing = store.db
+      .prepare("SELECT * FROM cloud_instances WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (String(existing.owner_id) !== req.authUser!.aweId && req.authUser!.role !== "founder") {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+
+    let nextDomain = existing.custom_domain ? String(existing.custom_domain) : null;
+    let nextEndpoint = String(existing.endpoint_url);
+    if (parsed.data.customDomain !== undefined) {
+      if (!parsed.data.customDomain) {
+        nextDomain = null;
+      } else {
+        const check = validateAndNormalizeAwenetDomain(parsed.data.customDomain);
+        if (!check.ok) {
+          res.status(400).json({ error: check.code, message: check.message });
+          return;
+        }
+        nextDomain = check.domain;
+        nextEndpoint = check.domain;
+      }
+    }
+
+    const nextAutoscale =
+      parsed.data.autoscaleEnabled !== undefined ? (parsed.data.autoscaleEnabled ? 1 : 0) : Number(existing.autoscale_enabled || 0);
+    const nextEnv =
+      parsed.data.envVars !== undefined
+        ? Object.keys(parsed.data.envVars).length > 0
+          ? encryptCloudEnv(parsed.data.envVars)
+          : null
+        : (existing.env_encrypted as string | null);
+
+    store.db
+      .prepare(
+        "UPDATE cloud_instances SET custom_domain = ?, endpoint_url = ?, autoscale_enabled = ?, env_encrypted = ? WHERE id = ?"
+      )
+      .run(nextDomain, nextEndpoint, nextAutoscale, nextEnv, id);
+
+    const changes: string[] = [];
+    if (parsed.data.customDomain !== undefined) changes.push(nextDomain ? `domain ${nextDomain}` : "cleared custom domain");
+    if (parsed.data.autoscaleEnabled !== undefined) changes.push(`autoscale ${nextAutoscale ? "ON" : "OFF"}`);
+    if (parsed.data.envVars !== undefined) changes.push(`encrypted env (${Object.keys(parsed.data.envVars).length} keys)`);
+    logCloudEvent(id, req.authUser!.aweId, "config", `Updated ${changes.join(", ") || "config"}`);
+
+    res.json({ ok: true, id, customDomain: nextDomain, endpointUrl: nextEndpoint, autoscaleEnabled: Boolean(nextAutoscale), hasEnvVars: Boolean(nextEnv) });
+  });
+
+  app.get("/api/cloud/instances/:id/env", requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    const existing = store.db
+      .prepare("SELECT owner_id, env_encrypted FROM cloud_instances WHERE id = ?")
+      .get(id) as { owner_id: string; env_encrypted: string | null } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (existing.owner_id !== req.authUser!.aweId && req.authUser!.role !== "founder") {
+      res.status(403).json({ error: "forbidden", message: "Only the instance owner can view encrypted secrets." });
+      return;
+    }
+    res.json({ envVars: decryptCloudEnv(existing.env_encrypted) });
+  });
+
+  app.get("/api/cloud/instances/:id/events", requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    const existing = store.db
+      .prepare("SELECT owner_id, provider_id FROM cloud_instances WHERE id = ?")
+      .get(id) as { owner_id: string; provider_id: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (
+      existing.owner_id !== req.authUser!.aweId &&
+      existing.provider_id !== req.authUser!.aweId &&
+      req.authUser!.role !== "founder"
+    ) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const rows = store.db
+      .prepare("SELECT id, event_type, summary, created_at FROM cloud_events WHERE instance_id = ? ORDER BY created_at DESC LIMIT 40")
+      .all(id) as Array<{ id: string; event_type: string; summary: string; created_at: number }>;
+    res.json({
+      events: rows.map(r => ({
+        id: r.id,
+        eventType: r.event_type,
+        summary: r.summary,
+        createdAt: r.created_at
+      }))
+    });
+  });
+
+  app.get("/api/cloud/instances/:id/objects", requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    const existing = store.db
+      .prepare("SELECT owner_id, provider_id FROM cloud_instances WHERE id = ?")
+      .get(id) as { owner_id: string; provider_id: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (
+      existing.owner_id !== req.authUser!.aweId &&
+      existing.provider_id !== req.authUser!.aweId &&
+      req.authUser!.role !== "founder"
+    ) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const rows = store.db
+      .prepare("SELECT * FROM cloud_bucket_objects WHERE instance_id = ? ORDER BY created_at DESC LIMIT 100")
+      .all(id) as Array<Record<string, unknown>>;
+    res.json({
+      objects: rows.map(r => {
+        const cid = String(r.cid);
+        const avail = evaluateObjectAvailability(cid);
+        return {
+          id: String(r.id),
+          cid,
+          name: String(r.name),
+          mimeType: String(r.mime_type),
+          sizeBytes: Number(r.size_bytes),
+          survivingReplicas: avail?.survivingReplicas ?? 0,
+          available: avail?.available ?? false,
+          createdAt: Number(r.created_at)
+        };
+      })
+    });
+  });
+
+  app.post("/api/cloud/instances/:id/objects", requireAuth, (req, res) => {
+    const parsed = z
+      .object({
+        name: z.string().trim().min(1).max(160),
+        mimeType: z.string().trim().max(120).optional().default("application/octet-stream"),
+        contentBase64: z.string().min(1)
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error" });
+      return;
+    }
+    const id = String(req.params.id);
+    const existing = store.db
+      .prepare("SELECT owner_id FROM cloud_instances WHERE id = ?")
+      .get(id) as { owner_id: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (existing.owner_id !== req.authUser!.aweId && req.authUser!.role !== "founder") {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const buf = Buffer.from(parsed.data.contentBase64, "base64");
+    if (buf.length > MAX_SINGLE_OBJECT_BYTES) {
+      res.status(413).json({ error: "file_too_large", message: "Maximum bucket object size is 10 MB." });
+      return;
+    }
+    const stored = storeAndReplicateObject(req.authUser!.aweId, parsed.data.name, parsed.data.mimeType, buf, 3);
+    const objId = `bkt_${crypto.randomBytes(5).toString("hex")}`;
+    const now = Date.now();
+    store.db
+      .prepare(
+        "INSERT INTO cloud_bucket_objects(id, instance_id, cid, name, mime_type, size_bytes, owner_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(objId, id, stored.cid, stored.name, stored.mimeType, stored.sizeBytes, req.authUser!.aweId, now);
+    logCloudEvent(id, req.authUser!.aweId, "bucket_upload", `Uploaded ${stored.name} (${(stored.sizeBytes / 1024).toFixed(1)} KB, ${stored.replicaCount} replicas)`);
+    res.status(201).json({ object: { id: objId, ...stored } });
+  });
+
+  app.get("/api/cloud/instances/:id/objects/:objId/download", requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    const objId = String(req.params.objId);
+    const row = store.db
+      .prepare(
+        `SELECT bo.*, ci.owner_id AS inst_owner, ci.provider_id AS inst_provider, d.storage_key
+         FROM cloud_bucket_objects bo
+         JOIN cloud_instances ci ON ci.id = bo.instance_id
+         JOIN distributed_objects d ON d.cid = bo.cid
+         WHERE bo.id = ? AND bo.instance_id = ?`
+      )
+      .get(objId, id) as Record<string, unknown> | undefined;
+    if (!row) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (
+      String(row.inst_owner) !== req.authUser!.aweId &&
+      String(row.inst_provider) !== req.authUser!.aweId &&
+      req.authUser!.role !== "founder"
+    ) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const filePath = safeResolveUpload(String(row.storage_key));
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: "blob_missing" });
+      return;
+    }
+    const safeName = String(row.name).replace(/["\r\n]/g, "_");
+    res.setHeader("Content-Type", String(row.mime_type || "application/octet-stream"));
+    res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+    res.sendFile(filePath);
+  });
+
+  app.delete("/api/cloud/instances/:id/objects/:objId", requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    const objId = String(req.params.objId);
+    const existing = store.db
+      .prepare("SELECT owner_id FROM cloud_instances WHERE id = ?")
+      .get(id) as { owner_id: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (existing.owner_id !== req.authUser!.aweId && req.authUser!.role !== "founder") {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    store.db.prepare("DELETE FROM cloud_bucket_objects WHERE id = ? AND instance_id = ?").run(objId, id);
+    res.json({ ok: true });
   });
 
   app.post("/api/cloud/instances/:id/meter", requireAuth, (req, res) => {
@@ -1237,7 +1752,6 @@ export function registerEcosystem(
       { accountId: ownerAcct, direction: "debit", amountMinor: grossMinor }
     ];
     if (providerId === ownerId) {
-      // Self-hosted: net returns to self, ONEBANK fee routed to acct_fees
       lines.push({ accountId: ownerAcct, direction: "credit", amountMinor: netMinor });
     } else {
       lines.push({ accountId: providerAcct, direction: "credit", amountMinor: netMinor });
@@ -1271,6 +1785,7 @@ export function registerEcosystem(
           )
           .run(parsed.data.units, grossMinor, now, id);
       });
+      logCloudEvent(id, req.authUser!.aweId, "billing", `Metered ${parsed.data.units}u · ${(grossMinor / 1000).toFixed(3)} ONE (${(feeMinor / 1000).toFixed(3)} ONE fee)`);
 
       hub.sendToUser(ownerId, "ledger:updated", { entryId: entry.id });
       hub.sendToUser(providerId, "ledger:updated", { entryId: entry.id });
@@ -1343,6 +1858,45 @@ export function registerEcosystem(
         createdAt: Number(r.created_at)
       }))
     });
+  });
+
+  app.get("/api/cloud/billing/export", requireAuth, (req, res) => {
+    const rows = store.db
+      .prepare(
+        `SELECT m.id, ci.name AS instance_name, m.provider_id, m.consumer_id, m.units,
+                m.amount_minor, m.fee_minor, m.ledger_entry_id, m.created_at
+         FROM usage_metering m
+         LEFT JOIN cloud_instances ci ON ci.id = m.instance_id
+         WHERE m.consumer_id = ? OR m.provider_id = ? OR ? = 'founder'
+         ORDER BY m.created_at DESC LIMIT 500`
+      )
+      .all(req.authUser!.aweId, req.authUser!.aweId, req.authUser!.role) as Array<Record<string, unknown>>;
+
+    const escapeCsv = (val: unknown) => {
+      const raw = String(val ?? "");
+      const s = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const header = "meter_id,instance,role,units,gross_one,fee_one,net_one,ledger_entry_id,timestamp_iso";
+    const lines = rows.map(r => {
+      const gross = Number(r.amount_minor) / 1000;
+      const fee = Number(r.fee_minor) / 1000;
+      const role = String(r.provider_id) === req.authUser!.aweId ? "provider" : "consumer";
+      return [
+        escapeCsv(r.id),
+        escapeCsv(r.instance_name || r.id),
+        role,
+        Number(r.units),
+        gross.toFixed(3),
+        fee.toFixed(3),
+        (gross - fee).toFixed(3),
+        escapeCsv(r.ledger_entry_id || ""),
+        new Date(Number(r.created_at)).toISOString()
+      ].join(",");
+    });
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="awenet-cloud-billing.csv"');
+    res.send([header, ...lines].join("\n"));
   });
 
   // =========================================================================

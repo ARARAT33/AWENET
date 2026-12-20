@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AtSign,
   Check,
@@ -51,7 +51,8 @@ export function AweIdModule() {
     theme,
     toggleTheme,
     authFactors,
-    refreshAuthFactors
+    refreshAuthFactors,
+    adminStatus
   } = useAwenet();
   const { isStandalone } = usePWAInstall();
 
@@ -69,6 +70,48 @@ export function AweIdModule() {
   const [signInput, setSignInput] = useState("");
   const [signOutput, setSignOutput] = useState("");
   const [busyFactor, setBusyFactor] = useState(false);
+  const [uidAvailability, setUidAvailability] = useState<"idle" | "available" | "taken" | "invalid">("idle");
+  const [aliasAvailability, setAliasAvailability] = useState<"idle" | "available" | "taken">("idle");
+
+  useEffect(() => {
+    if (!identity) return;
+    const cleaned = uidInput.trim().toLowerCase();
+    if (!cleaned || cleaned === (identity.uid || "")) {
+      setUidAvailability("idle");
+      return;
+    }
+    if (!/^[a-z0-9]{8,10}$/.test(cleaned)) {
+      setUidAvailability("invalid");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      apiRequest<{ uidAvailable: boolean }>(
+        "GET",
+        `/api/auth/check-availability?uid=${encodeURIComponent(cleaned)}&excludeAweId=${encodeURIComponent(identity.aweId)}`
+      )
+        .then(res => setUidAvailability(res.uidAvailable ? "available" : "taken"))
+        .catch(() => setUidAvailability("idle"));
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [identity, uidInput]);
+
+  useEffect(() => {
+    if (!identity) return;
+    const cleaned = alias.trim();
+    if (cleaned.length < 2 || cleaned.toLowerCase() === identity.alias.toLowerCase()) {
+      setAliasAvailability("idle");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      apiRequest<{ aliasAvailable: boolean }>(
+        "GET",
+        `/api/auth/check-availability?alias=${encodeURIComponent(cleaned)}&excludeAweId=${encodeURIComponent(identity.aweId)}`
+      )
+        .then(res => setAliasAvailability(res.aliasAvailable ? "available" : "taken"))
+        .catch(() => setAliasAvailability("idle"));
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [alias, identity]);
 
   if (!identity) return null;
 
@@ -118,7 +161,7 @@ export function AweIdModule() {
       const content = await buildNetsklKeyfile(localKeypair, secret);
       const safeAlias = identity.alias.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "user";
       const filename = `${safeAlias}-${identity.aweId.slice(-6)}.netskl`;
-      triggerFileDownload(content, filename, "application/json");
+      triggerFileDownload(content, filename, "application/octet-stream");
       await apiRequest("POST", "/api/auth/netskl-issued", {});
       await refreshAuthFactors();
       if (!netsklPass.trim()) setLastGenSecret(secret);
@@ -240,20 +283,31 @@ export function AweIdModule() {
       </div>
 
       <section className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-3">
-        <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
-          <Fingerprint className="h-4 w-4 text-[#DFC07A]" />
-          Active Identity Record
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+            <Fingerprint className="h-4 w-4 text-[#DFC07A]" />
+            Active Identity Record
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-md border border-[#4EC49F]/30 bg-[#0D141D] px-2.5 py-0.5 font-mono text-[10px] text-[#4EC49F]">
+            <Lock className="h-2.5 w-2.5" />
+            All System IDs Fixed Forever · Only UID Editable
+          </span>
         </div>
         <div className="grid gap-3 md:grid-cols-2 text-xs">
           <div className="rounded-lg border border-[#1E2C3D] bg-[#0D141D] p-3">
-            <div className="text-[#7E92A8]">AWE-ID</div>
+            <div className="flex items-center justify-between text-[#7E92A8]">
+              <span>AWE-ID</span>
+              <span className="font-mono text-[10px] text-[#DFC07A]">Permanent · Immutable</span>
+            </div>
             <div className="mt-1 break-all font-mono text-[#ECF1F7]">{identity.aweId}</div>
           </div>
           <div className="rounded-lg border border-[#1E2C3D] bg-[#0D141D] p-3">
-            <div className="text-[#7E92A8]">Algorithm · Role · Fingerprint</div>
+            <div className="flex items-center justify-between text-[#7E92A8]">
+              <span>Algorithm · Role · Fingerprint</span>
+              <span className="font-mono text-[10px] text-[#4EC49F]">Immutable</span>
+            </div>
             <div className="mt-1 font-mono text-[#4EC49F]">
-              {identity.algorithm} · {identity.role}
-              {authFactors?.staffRole ? ` (${authFactors.staffRole.title})` : ""} · {shortId(identity.fingerprint, 10, 6)}
+              {identity.algorithm} · {identity.role} · {shortId(identity.fingerprint, 10, 6)}
             </div>
           </div>
         </div>
@@ -262,7 +316,7 @@ export function AweIdModule() {
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className="flex items-center gap-1.5 font-semibold text-[#F3F7FC]">
               <AtSign className="h-3.5 w-3.5 text-[#DFC07A]" />
-              Messenger UID (8–10 chars, unique username)
+              Messenger UID (8–10 chars, user-editable unique handle)
             </span>
             <button
               type="button"
@@ -284,19 +338,24 @@ export function AweIdModule() {
               placeholder="e.g. ararat2026"
               minLength={8}
               maxLength={10}
-              className="flex-1 rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 font-mono text-xs text-[#ECF1F7]"
+              className={`min-w-0 flex-1 rounded-lg border bg-[#0A0F16] px-3 py-2 font-mono text-xs text-[#ECF1F7] ${
+                uidAvailability === "taken" ? "border-rose-500/70" : "border-[#223042]"
+              }`}
             />
             <button
               type="submit"
-              disabled={savingUid}
+              disabled={savingUid || uidAvailability === "taken" || uidAvailability === "invalid"}
               className="rounded-lg bg-[#DFC07A] px-4 py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-50"
             >
               {savingUid ? "Saving…" : "Save UID"}
             </button>
           </div>
-          <p className="text-[11px] text-[#7E92A8]">
-            Share this UID so anyone in Messenger can find and message you directly.
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="text-[#7E92A8]">Only UID (and Alias/Bio) can be changed. AWE-ID, Fingerprint, Node IDs, and File IDs stay permanently fixed.</span>
+            {uidAvailability === "available" && <span className="text-[#4EC49F]">UID unique &amp; available ✓</span>}
+            {uidAvailability === "taken" && <span className="text-rose-400">UID already registered by another operator</span>}
+            {uidAvailability === "invalid" && <span className="text-amber-300">Must be 8–10 lowercase a-z / 0-9</span>}
+          </div>
         </form>
       </section>
 
@@ -419,61 +478,64 @@ export function AweIdModule() {
       </div>
 
       <section className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-4">
-        {isStandalone ? (
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <SlidersHorizontal className="mt-0.5 h-4 w-4 text-[#DFC07A] shrink-0" />
-              <div>
-                <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Dashboards &amp; Developer Tools</h2>
-                <p className="mt-0.5 text-xs text-[#8FA2B7]">
-                  Enable to unlock System, Node Dash, NODESMAP, Developer Dash (Sites, Apps, Teams), and Admin/Community Dash.
-                </p>
-              </div>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <SlidersHorizontal className="mt-0.5 h-4 w-4 text-[#DFC07A] shrink-0" />
+            <div>
+              <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Dashboards &amp; Developer Tools</h2>
+              <p className="mt-0.5 text-xs text-[#8FA2B7]">
+                Available identically on Web, PWA, and Desktop: System, Node Dash, NODESMAP, Developer Dash, and Admin Dash.
+              </p>
             </div>
-            <div className="flex items-center gap-3 shrink-0">
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {(adminStatus?.isFounder || !adminStatus?.founderLocked) && (
               <button
                 type="button"
-                onClick={() => setAdvancedMode(!advancedMode)}
-                className={`rounded-full px-4 py-1.5 text-xs font-semibold transition-colors ${
-                  advancedMode
-                    ? "bg-[#DFC07A] text-[#0B1017]"
-                    : "border border-[#2B3C52] bg-[#0D141D] text-[#ECF1F7] hover:border-[#DFC07A]/60"
-                }`}
+                onClick={() => setActiveModule("governance")}
+                className="rounded-full bg-[#DFC07A] px-4 py-1.5 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296]"
               >
-                {advancedMode ? "Enabled" : "Hidden"}
+                Open Admin Dash
               </button>
-              {advancedMode && (
-                <button
-                  type="button"
-                  onClick={() => setActiveModule("developer")}
-                  className="text-xs text-[#4EC49F] hover:underline"
-                >
-                  Open Developer Dash
-                </button>
-              )}
-            </div>
+            )}
+            <button
+              type="button"
+              onClick={() => setAdvancedMode(!advancedMode)}
+              className={`rounded-full px-4 py-1.5 text-xs font-semibold transition-colors ${
+                advancedMode
+                  ? "border border-[#DFC07A]/50 bg-[#192434] text-[#DFC07A]"
+                  : "border border-[#2B3C52] bg-[#0D141D] text-[#ECF1F7] hover:border-[#DFC07A]/60"
+              }`}
+            >
+              {advancedMode ? "All Tools Shown" : "Show All Tools"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveModule("developer")}
+              className="text-xs text-[#4EC49F] hover:underline"
+            >
+              Developer Dash
+            </button>
           </div>
-        ) : (
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="text-sm font-semibold text-[#F3F7FC]">Full Ecosystem Lives in the App (PWA)</div>
-              <div className="mt-0.5 text-xs text-[#8FA2B7]">
-                On web, only minimal essentials are shown (Browser, Chat &amp; Profile). Install AWENET to unlock Vault, Wallet, Store, WORKS, Cloud, Mesh/IPFS, Nodes &amp; Admin tools.
-              </div>
-            </div>
-            <PWAInstallButton label="Install AWENET App" />
-          </div>
-        )}
+        </div>
       </section>
 
       <div className="grid gap-6 lg:grid-cols-2">
         <form onSubmit={handleSaveProfile} className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-4">
-          <h2 className="font-display text-base font-semibold text-[#F3F7FC]">Profile Details</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-base font-semibold text-[#F3F7FC]">Profile Details</h2>
+            {aliasAvailability === "available" && <span className="text-[11px] text-[#4EC49F]">Alias unique ✓</span>}
+            {aliasAvailability === "taken" && <span className="text-[11px] text-rose-400">Alias already taken</span>}
+          </div>
           <input
             value={alias}
             onChange={e => setAlias(e.target.value)}
             placeholder="Display alias"
-            className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-sm text-[#ECF1F7]"
+            minLength={2}
+            maxLength={40}
+            className={`w-full rounded-lg border bg-[#0A0F16] px-3 py-2 text-sm text-[#ECF1F7] ${
+              aliasAvailability === "taken" ? "border-rose-500/70" : "border-[#223042]"
+            }`}
           />
           <textarea
             value={bio}
@@ -482,7 +544,11 @@ export function AweIdModule() {
             placeholder="Operator bio"
             className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-sm text-[#ECF1F7]"
           />
-          <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2.5 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296]">
+          <button
+            type="submit"
+            disabled={aliasAvailability === "taken"}
+            className="w-full rounded-lg bg-[#DFC07A] py-2.5 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-50"
+          >
             Save Profile to Database
           </button>
         </form>
@@ -544,9 +610,9 @@ export function AweIdModule() {
             value={signInput}
             onChange={e => setSignInput(e.target.value)}
             placeholder="Text payload to sign with local private key…"
-            className="flex-1 rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+            className="min-w-0 flex-1 rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
           />
-          <button type="submit" className="rounded-lg border border-[#2B3C52] bg-[#1A2636] px-4 py-2 text-xs font-medium text-[#DFC07A]">
+          <button type="submit" className="shrink-0 rounded-lg border border-[#2B3C52] bg-[#1A2636] px-4 py-2 text-xs font-medium text-[#DFC07A]">
             Sign
           </button>
         </div>

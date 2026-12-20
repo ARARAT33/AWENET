@@ -1,8 +1,6 @@
 import { AwenetProvider, useAwenet } from "./context/AwenetContext";
 import { AuthGate } from "./components/AuthGate";
-import { PWAInstallButton } from "./components/PWAInstallButton";
-import { Shell, WEB_MINIMAL_IDS } from "./components/Shell";
-import { usePWAInstall } from "./hooks/usePWAInstall";
+import { Shell } from "./components/Shell";
 import { OverviewModule } from "./components/modules/OverviewModule";
 import { BrowserModule } from "./components/modules/BrowserModule";
 import { MessengerModule } from "./components/modules/MessengerModule";
@@ -21,8 +19,7 @@ import { CloudModule } from "./components/modules/CloudModule";
 import { MeshNetworkModule } from "./components/modules/MeshNetworkModule";
 
 function ActiveView() {
-  const { booting, authenticated, activeModule, setActiveModule } = useAwenet();
-  const { isStandalone } = usePWAInstall();
+  const { booting, authenticated, activeModule } = useAwenet();
 
   if (booting) {
     return (
@@ -36,29 +33,6 @@ function ActiveView() {
 
   if (!authenticated) {
     return <AuthGate />;
-  }
-
-  if (!isStandalone && !WEB_MINIMAL_IDS.includes(activeModule)) {
-    return (
-      <Shell>
-        <div className="mx-auto my-12 max-w-md rounded-2xl border border-[#223042] bg-[#111924] p-7 text-center space-y-4">
-          <h2 className="font-display text-xl font-bold text-[#F3F7FC]">Available in AWENET App (PWA)</h2>
-          <p className="text-xs leading-relaxed text-[#8FA2B7]">
-            The web version shows only minimal tools (Browser, Chat &amp; Profile) for everyday users. Install AWENET as an app to unlock the full ecosystem.
-          </p>
-          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-            <PWAInstallButton label="Install AWENET App" />
-            <button
-              type="button"
-              onClick={() => setActiveModule("browser")}
-              className="rounded-full border border-[#2B3C52] bg-[#0D141D] px-4 py-2 text-xs font-medium text-[#ECF1F7]"
-            >
-              Back to Browser
-            </button>
-          </div>
-        </div>
-      </Shell>
-    );
   }
 
   let view;

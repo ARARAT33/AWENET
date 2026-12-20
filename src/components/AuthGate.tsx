@@ -1,8 +1,23 @@
-import React, { useRef, useState } from "react";
-import { ArrowRight, Download, Fingerprint, KeyRound, Moon, ShieldCheck, Sun, Upload } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  ArrowRight,
+  CheckCircle2,
+  Download,
+  FileKey2,
+  Fingerprint,
+  KeyRound,
+  Lock,
+  Moon,
+  Shield,
+  ShieldCheck,
+  Sun,
+  Trash2,
+  Upload
+} from "lucide-react";
 import heroMeshImg from "../assets/images/awenet_hero_mesh_1797702336195.jpg";
 import { useAwenet } from "../context/AwenetContext";
-import { shortId } from "../core/crypto";
+import { inspectKeyfile, shortId } from "../core/crypto";
+import { apiRequest } from "../core/api";
 import { PWAInstallButton } from "./PWAInstallButton";
 
 export function AuthGate() {
@@ -12,25 +27,84 @@ export function AuthGate() {
     theme,
     toggleTheme,
     appearance,
+    setActiveModule,
     registerWithNewKey,
     signInWithStoredKey,
+    signInWithPasscode,
+    forgetLocalKey,
     importVaultAndLogin
   } = useAwenet();
-  const [mode, setMode] = useState<"register" | "netskl">("register");
+  const [mode, setMode] = useState<"register" | "passcode" | "keyfile">(localKeypair ? "passcode" : "register");
   const [alias, setAlias] = useState(localKeypair?.alias || "");
   const [bio, setBio] = useState("");
   const [netsklPass, setNetsklPass] = useState("");
   const [optPasscode, setOptPasscode] = useState("");
+
+  // Passcode login state
+  const [pcIdentifier, setPcIdentifier] = useState(localKeypair?.alias || "");
+  const [pcSecret, setPcSecret] = useState("");
+
+  // Public founder status (no private AWE-ID leaked)
+  const [publicAdmin, setPublicAdmin] = useState<{
+    founderLocked: boolean;
+    founderExists?: boolean;
+    needsFounderClaim: boolean;
+  } | null>(null);
+  const [adminIntent, setAdminIntent] = useState(false);
+
+  // Live uniqueness check for Display Alias
+  const [aliasStatus, setAliasStatus] = useState<"idle" | "checking" | "available" | "taken">("idle");
+
+  // Universal keyfile import state (.netskl, .netskl.json, .json, or pasted JSON)
+  const [selectedFileName, setSelectedFileName] = useState("");
+  const [keyfileText, setKeyfileText] = useState("");
+  const [showPaste, setShowPaste] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const [importPassphrase, setImportPassphrase] = useState("");
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    apiRequest<{ founderLocked: boolean; founderExists?: boolean; needsFounderClaim: boolean }>(
+      "GET",
+      "/api/auth/public-status"
+    )
+      .then(setPublicAdmin)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const clean = alias.trim();
+    if (mode !== "register" || clean.length < 2) {
+      setAliasStatus("idle");
+      return;
+    }
+    setAliasStatus("checking");
+    const timer = window.setTimeout(() => {
+      apiRequest<{ aliasAvailable: boolean }>("GET", `/api/auth/check-availability?alias=${encodeURIComponent(clean)}`)
+        .then(res => setAliasStatus(res.aliasAvailable ? "available" : "taken"))
+        .catch(() => setAliasStatus("idle"));
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [alias, mode]);
+
+  const detected = keyfileText.trim() ? inspectKeyfile(keyfileText.trim()) : null;
+
+  const maybeOpenAdmin = () => {
+    if (adminIntent) setActiveModule("governance");
+  };
+
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+    if (aliasStatus === "taken") {
+      setError("This Display Alias is already registered by another operator. Please choose a unique alias.");
+      return;
+    }
     if (optPasscode.trim() && optPasscode.trim().length < 4) {
-      setError("Optional quick passcode must be at least 4 characters.");
+      setError("Quick passcode must be at least 4 characters.");
       return;
     }
     setBusy(true);
@@ -39,6 +113,7 @@ export function AuthGate() {
         netsklPassphrase: netsklPass.trim() || undefined,
         optionalPasscode: optPasscode.trim() || undefined
       });
+      maybeOpenAdmin();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Registration failed.");
     } finally {
@@ -51,32 +126,74 @@ export function AuthGate() {
     setBusy(true);
     try {
       await signInWithStoredKey();
+      maybeOpenAdmin();
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : "Could not authenticate stored key. Restore your .netskl keyfile or create a new AWE-ID."
+          : "Could not authenticate stored key. Restore your .netskl/.json keyfile or sign in with passcode."
       );
     } finally {
       setBusy(false);
     }
   };
 
-  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    if (!importPassphrase.trim()) {
-      setError("Enter the secret passphrase used to encrypt your .netskl keyfile.");
+  const handlePasscodeLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pcIdentifier.trim() || !pcSecret) {
+      setError("Enter your UID, Alias, or AWE-ID and your passcode.");
       return;
     }
     setError("");
     setBusy(true);
     try {
-      const json = await file.text();
-      await importVaultAndLogin(json, importPassphrase.trim(), alias || "Operator");
+      await signInWithPasscode(pcIdentifier.trim(), pcSecret);
+      maybeOpenAdmin();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not decrypt .netskl keyfile. Check passphrase and file.");
+      setError(err instanceof Error ? err.message : "Passcode sign-in failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadKeyfileObject = async (file: File) => {
+    setError("");
+    try {
+      const text = await file.text();
+      setSelectedFileName(file.name);
+      setKeyfileText(text);
+      const info = inspectKeyfile(text.trim());
+      if (info.kind === "invalid") {
+        setError("This file is not a valid AWENET .netskl or JSON identity keyfile.");
+      }
+    } catch {
+      setError("Could not read selected file.");
+    }
+  };
+
+  const handleImportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = keyfileText.trim();
+    if (!raw) {
+      fileRef.current?.click();
+      return;
+    }
+    const info = inspectKeyfile(raw);
+    if (info.kind === "invalid") {
+      setError("This file is not a valid AWENET .netskl or JSON keyfile.");
+      return;
+    }
+    if (info.encrypted && !importPassphrase.trim()) {
+      setError("Enter the secret passphrase used when this keyfile was created.");
+      return;
+    }
+    setError("");
+    setBusy(true);
+    try {
+      await importVaultAndLogin(raw, importPassphrase.trim(), alias || "Operator");
+      maybeOpenAdmin();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not decrypt keyfile. Check passphrase and file.");
     } finally {
       setBusy(false);
     }
@@ -84,7 +201,23 @@ export function AuthGate() {
 
   return (
     <div className="min-h-screen w-full bg-[#0A0F16] text-[#ECF1F7] flex items-center justify-center p-5 relative">
-      <div className="absolute right-5 top-5 flex items-center gap-2">
+      <div className="absolute right-5 top-5 flex flex-wrap items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            setAdminIntent(true);
+            setMode(localKeypair ? "passcode" : "keyfile");
+            setError("");
+          }}
+          className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold transition-colors ${
+            adminIntent
+              ? "border-[#DFC07A] bg-[#DFC07A] text-[#0B1017]"
+              : "border-[#DFC07A]/50 bg-[#111924] text-[#DFC07A] hover:bg-[#192434]"
+          }`}
+        >
+          <Shield className="h-3.5 w-3.5" />
+          <span>Admin Login</span>
+        </button>
         <PWAInstallButton compact label="Install App" />
         <button
           type="button"
@@ -97,7 +230,7 @@ export function AuthGate() {
         </button>
       </div>
 
-      <div className="grid w-full max-w-4xl grid-cols-1 overflow-hidden rounded-2xl border border-[#223042] bg-[#111924] lg:grid-cols-12">
+      <div className="grid w-full max-w-4xl grid-cols-1 overflow-hidden rounded-2xl border border-[#223042] bg-[#111924] lg:grid-cols-12 shadow-sm">
         {/* Visual Side */}
         <div className="relative min-h-[240px] bg-slate-950 lg:col-span-5 flex flex-col justify-between">
           <img
@@ -109,18 +242,33 @@ export function AuthGate() {
           <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/45 to-black/15" />
           <div className="relative z-10 flex items-center gap-3 p-7">
             <img src="/awenet.svg" alt="AWENET" referrerPolicy="no-referrer" className="h-9 w-9 rounded-lg border border-white/25" />
-            <span className="font-display text-lg font-bold tracking-[0.14em] text-white">AWENET</span>
+            <span className="flex items-baseline gap-2">
+              <span className="font-display text-lg font-bold tracking-[0.14em] text-white">AWENET</span>
+              <span className="font-mono text-xs font-semibold text-[#DFC07A]">v1.0</span>
+            </span>
           </div>
           <div className="relative z-10 p-7 space-y-2.5">
             <h1 className="font-display text-2xl font-bold leading-tight text-white">
-              Sovereign Identity. Encrypted .netskl Keyfile.
+              AWENET 1.0 — Full Network, Multi-Server Files &amp; Built-In Office.
             </h1>
             <p className="text-xs leading-relaxed text-white/80">
-              {appearance.tagline || "Zero email required. Every account generates a mandatory AES-256-GCM encrypted .netskl keyfile alongside optional Passcode & Passkey."}
+              {appearance.tagline || "Sign in with Passcode, .netskl keyfile, or JSON backup. Updates preserve all SQLite data & snapshots automatically."}
             </p>
+            {publicAdmin && (
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-black/45 px-2.5 py-1 text-[11px] text-white/90 border border-white/15">
+                <Shield className="h-3 w-3 text-[#DFC07A]" />
+                <span>
+                  {publicAdmin.founderLocked
+                    ? "Admin Locked Permanently"
+                    : publicAdmin.needsFounderClaim
+                      ? "Admin Unclaimed — Sign in to Claim"
+                      : "Admin Protected"}
+                </span>
+              </div>
+            )}
             {health && (
               <p className="pt-1 font-mono text-[11px] text-white/65">
-                DB: {health.database} · {health.counts.identities} identities · {health.counts.nodes} nodes
+                AWENET {health.version || "1.0.0"} · {health.database} · {health.counts.identities} identities · {health.counts.nodes} nodes
               </p>
             )}
           </div>
@@ -128,11 +276,37 @@ export function AuthGate() {
 
         {/* Auth Form Side */}
         <div className="p-7 lg:p-9 lg:col-span-7 space-y-5">
+          {adminIntent && (
+            <div className="flex items-start justify-between gap-2 rounded-xl border border-[#DFC07A]/40 bg-[#DFC07A]/10 px-3.5 py-2.5 text-xs text-[#DFC07A]">
+              <div className="flex items-start gap-2">
+                <Shield className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  {publicAdmin?.founderLocked || publicAdmin?.founderExists ? (
+                    <>
+                      <strong>Single-Admin Permanently Locked:</strong> Ադմինը միայն հիմնադիրն է · Ուրիշ ոչ մեկ չի կարող դառնալ ադմին։ Sign in using only the locked Founder&apos;s Passcode or <span className="font-mono">.netskl</span> keyfile.
+                    </>
+                  ) : (
+                    <>
+                      <strong>Admin Login active:</strong> sign in below and you will land straight in <strong>Admin Dash</strong>.
+                    </>
+                  )}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdminIntent(false)}
+                className="text-[11px] underline shrink-0"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
           {localKeypair && (
             <div className="rounded-xl border border-[#2B3C52] bg-[#0D141D] p-4 space-y-3">
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="text-xs text-[#8FA2B7]">Stored local AWE-ID</div>
+                  <div className="text-xs text-[#8FA2B7]">Stored AWE-ID on this device</div>
                   <div className="mt-0.5 font-mono text-sm font-semibold text-[#DFC07A] truncate">
                     {shortId(localKeypair.aweId, 12, 8)}
                   </div>
@@ -140,7 +314,18 @@ export function AuthGate() {
                     {localKeypair.alias} · {localKeypair.algorithm}
                   </div>
                 </div>
-                <Fingerprint className="h-5 w-5 text-[#DFC07A] shrink-0" />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Fingerprint className="h-5 w-5 text-[#DFC07A]" />
+                  <button
+                    type="button"
+                    onClick={() => void forgetLocalKey()}
+                    title="Forget stored local key"
+                    aria-label="Forget stored local key"
+                    className="rounded-lg p-1.5 text-[#7E92A8] hover:bg-[#192434] hover:text-rose-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
               <button
                 type="button"
@@ -148,44 +333,66 @@ export function AuthGate() {
                 onClick={() => void handleSignIn()}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#DFC07A] px-4 py-2.5 text-xs font-semibold text-[#111821] hover:bg-[#EBD296] disabled:opacity-50"
               >
-                Sign Challenge &amp; Enter
+                {busy ? "Signing in…" : adminIntent ? "Enter Admin with Stored Key" : "Sign In with Stored Key"}
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
 
-          <div className="inline-flex rounded-lg border border-[#223042] bg-[#0A0F16] p-1">
+          <div className="inline-flex flex-wrap rounded-lg border border-[#223042] bg-[#0A0F16] p-1 gap-0.5">
             <button
               type="button"
               onClick={() => { setMode("register"); setError(""); }}
-              className={`rounded-md px-3.5 py-1.5 text-xs font-medium ${
+              className={`rounded-md px-3 py-1.5 text-xs font-medium ${
                 mode === "register" ? "bg-[#1A2636] text-[#DFC07A]" : "text-[#A7B7C8]"
               }`}
             >
-              Create Account + .netskl
+              Create Account
             </button>
             <button
               type="button"
-              onClick={() => { setMode("netskl"); setError(""); }}
-              className={`rounded-md px-3.5 py-1.5 text-xs font-medium ${
-                mode === "netskl" ? "bg-[#1A2636] text-[#DFC07A]" : "text-[#A7B7C8]"
+              onClick={() => { setMode("passcode"); setError(""); }}
+              className={`inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium ${
+                mode === "passcode" ? "bg-[#1A2636] text-[#DFC07A]" : "text-[#A7B7C8]"
               }`}
             >
-              Sign in with .netskl
+              <Lock className="h-3 w-3" />
+              Passcode
+            </button>
+            <button
+              type="button"
+              onClick={() => { setMode("keyfile"); setError(""); }}
+              className={`inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium ${
+                mode === "keyfile" ? "bg-[#1A2636] text-[#DFC07A]" : "text-[#A7B7C8]"
+              }`}
+            >
+              <FileKey2 className="h-3 w-3" />
+              Keyfile
             </button>
           </div>
 
-          {mode === "register" ? (
+          {mode === "register" && (
             <form onSubmit={handleRegister} className="space-y-3.5">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-xs text-[#92A5B9]">Display Alias *</label>
+                  <label className="mb-1 flex items-center justify-between text-xs text-[#92A5B9]">
+                    <span>Display Alias (unique) *</span>
+                    {aliasStatus === "checking" && <span className="text-[10px] text-[#7E92A8]">Checking…</span>}
+                    {aliasStatus === "available" && <span className="text-[10px] text-[#4EC49F]">Unique ✓</span>}
+                    {aliasStatus === "taken" && <span className="text-[10px] text-rose-400">Already taken</span>}
+                  </label>
                   <input
                     value={alias}
                     onChange={e => setAlias(e.target.value)}
                     placeholder="e.g. Ararat"
                     required
-                    className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2 text-sm text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
+                    minLength={2}
+                    maxLength={40}
+                    className={`w-full rounded-lg border bg-[#0A0F16] px-3.5 py-2 text-sm text-[#ECF1F7] focus:outline-none ${
+                      aliasStatus === "taken"
+                        ? "border-rose-500/70 focus:border-rose-400"
+                        : "border-[#2A3A4F] focus:border-[#DFC07A]"
+                    }`}
                   />
                 </div>
                 <div>
@@ -199,44 +406,48 @@ export function AuthGate() {
                 </div>
               </div>
 
+              {publicAdmin?.founderLocked && (
+                <p className="text-[11px] text-[#8FA2B7]">
+                  Admin registration is permanently sealed — new accounts are created strictly as standard User identities with unique UID &amp; AWE-ID.
+                </p>
+              )}
+
+              <div>
+                <label className="mb-1 block text-xs text-[#92A5B9]">Quick Login Passcode (recommended, min 4 chars)</label>
+                <input
+                  type="password"
+                  value={optPasscode}
+                  onChange={e => setOptPasscode(e.target.value)}
+                  placeholder="Lets you sign in anytime with Alias/UID + Passcode"
+                  className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2 text-xs text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
+                />
+              </div>
+
               <div className="rounded-xl border border-[#28384D] bg-[#0D141D] p-3.5 space-y-2.5">
                 <div className="flex items-center gap-2 text-xs font-semibold text-[#DFC07A]">
                   <Download className="h-3.5 w-3.5" />
-                  Mandatory Encrypted .netskl Keyfile
+                  Encrypted .netskl Backup Keyfile
                 </div>
                 <p className="text-[11px] leading-relaxed text-[#8FA2B7]">
-                  Auto-generated and downloaded when your account is created. Leave blank for a random 36-char secret (shown once after login), or enter your own encryption passphrase.
+                  Downloaded automatically on signup (and available to re-download in the backup modal right after). Leave blank to auto-generate a 36-char secret.
                 </p>
                 <input
                   type="password"
                   value={netsklPass}
                   onChange={e => setNetsklPass(e.target.value)}
-                  placeholder="Custom .netskl passphrase (optional)"
+                  placeholder="Custom .netskl encryption secret (optional)"
                   className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2 text-xs text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
                 />
               </div>
 
-              <div className="flex items-center gap-3">
-                <div className="flex-1">
-                  <label className="mb-1 block text-xs text-[#92A5B9]">Optional Quick Passcode (min 4 chars)</label>
-                  <input
-                    type="password"
-                    value={optPasscode}
-                    onChange={e => setOptPasscode(e.target.value)}
-                    placeholder="Optional second factor"
-                    className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2 text-xs text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
-                  />
-                </div>
-              </div>
-
               <p className="flex items-center gap-1.5 text-[11px] text-[#7E92A8]">
                 <ShieldCheck className="h-3.5 w-3.5 text-[#4EC49F] shrink-0" />
-                WebAuthn Passkeys can be added anytime inside Profile after signing in.
+                WebAuthn Passkeys &amp; Passcode updates are always available inside Profile.
               </p>
 
               <button
                 type="submit"
-                disabled={busy}
+                disabled={busy || aliasStatus === "taken"}
                 className={`flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors disabled:opacity-50 ${
                   localKeypair
                     ? "border border-[#32455D] bg-[#16202E] text-[#ECF1F7] hover:border-[#DFC07A]/60"
@@ -247,32 +458,168 @@ export function AuthGate() {
                 {busy ? "Generating keypair & .netskl…" : "Create AWE-ID & Download .netskl"}
               </button>
             </form>
-          ) : (
-            <div className="space-y-4">
+          )}
+
+          {mode === "passcode" && (
+            <form onSubmit={handlePasscodeLogin} className="space-y-4">
               <p className="text-xs leading-relaxed text-[#92A5B9]">
-                Upload your encrypted <span className="font-mono text-[#ECF1F7]">.netskl</span> keyfile (or legacy <span className="font-mono text-[#ECF1F7]">.awenet-id.json</span>) to decrypt your private key locally and sign in.
+                Sign in quickly on any device using your <span className="text-[#ECF1F7] font-medium">UID</span>, <span className="text-[#ECF1F7] font-medium">Alias</span>, or <span className="font-mono text-[#ECF1F7]">AWE-ID</span> and your account passcode. Protected with salted scrypt &amp; brute-force lockout.
               </p>
+
               <div>
-                <label className="mb-1 block text-xs text-[#92A5B9]">Keyfile Decryption Secret *</label>
+                <label className="mb-1 block text-xs text-[#92A5B9]">UID, Alias, or AWE-ID *</label>
                 <input
-                  type="password"
-                  value={importPassphrase}
-                  onChange={e => setImportPassphrase(e.target.value)}
-                  placeholder="Enter your .netskl secret passphrase"
+                  value={pcIdentifier}
+                  onChange={e => setPcIdentifier(e.target.value)}
+                  placeholder="e.g. ararat99 or Ararat"
+                  required
                   className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2.5 text-sm text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
                 />
               </div>
-              <input ref={fileRef} type="file" accept=".netskl,.json" hidden onChange={e => void handleImportFile(e)} />
+
+              <div>
+                <label className="mb-1 block text-xs text-[#92A5B9]">Passcode *</label>
+                <input
+                  type="password"
+                  value={pcSecret}
+                  onChange={e => setPcSecret(e.target.value)}
+                  placeholder="Enter your account passcode"
+                  required
+                  className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2.5 text-sm text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
+                />
+              </div>
+
               <button
-                type="button"
+                type="submit"
                 disabled={busy}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#DFC07A] px-4 py-2.5 text-sm font-semibold text-[#111821] hover:bg-[#EBD296] disabled:opacity-50"
+              >
+                <Lock className="h-4 w-4" />
+                {busy ? "Verifying passcode…" : adminIntent ? "Sign In & Open Admin Dash" : "Sign In with Passcode"}
+              </button>
+
+              <p className="text-[11px] text-[#7E92A8]">
+                Haven&apos;t set a passcode yet? Switch to <button type="button" onClick={() => setMode("keyfile")} className="text-[#DFC07A] underline">Keyfile (.netskl / .json)</button> to sign in and configure one inside Profile.
+              </p>
+            </form>
+          )}
+
+          {mode === "keyfile" && (
+            <form onSubmit={handleImportSubmit} className="space-y-4">
+              <p className="text-xs leading-relaxed text-[#92A5B9]">
+                Accepts <span className="font-mono text-[#ECF1F7]">.netskl</span>, <span className="font-mono text-[#ECF1F7]">.netskl.json</span>, encrypted vault <span className="font-mono text-[#ECF1F7]">.json</span>, or legacy AWENET JSON backups.
+              </p>
+
+              <input
+                ref={fileRef}
+                type="file"
+                accept=".netskl,.json,application/json,application/octet-stream,*/*"
+                hidden
+                onChange={e => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (f) void loadKeyfileObject(f);
+                }}
+              />
+
+              <div
+                onDragOver={e => {
+                  e.preventDefault();
+                  setDragActive(true);
+                }}
+                onDragLeave={() => setDragActive(false)}
+                onDrop={e => {
+                  e.preventDefault();
+                  setDragActive(false);
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) void loadKeyfileObject(f);
+                }}
                 onClick={() => fileRef.current?.click()}
+                className={`cursor-pointer rounded-xl border border-dashed p-5 text-center transition-colors ${
+                  dragActive
+                    ? "border-[#DFC07A] bg-[#192434]"
+                    : "border-[#2B3C52] bg-[#0D141D] hover:border-[#DFC07A]/60"
+                }`}
+              >
+                {detected && detected.kind !== "invalid" ? (
+                  <div className="space-y-1">
+                    <CheckCircle2 className="mx-auto h-5 w-5 text-[#4EC49F]" />
+                    <div className="text-xs font-semibold text-[#ECF1F7]">
+                      {selectedFileName || "Pasted keyfile"}
+                    </div>
+                    <div className="font-mono text-[11px] text-[#4EC49F]">
+                      {detected.kind === "netskl"
+                        ? "Encrypted .netskl (AWENET-NETSKL-V1)"
+                        : detected.kind === "vault"
+                          ? "Encrypted JSON Vault"
+                          : "Plain JSON Keyfile (no passphrase needed)"}
+                      {detected.aweId ? ` · ${shortId(detected.aweId, 8, 5)}` : ""}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <FileKey2 className="mx-auto h-5 w-5 text-[#DFC07A]" />
+                    <div className="text-xs font-medium text-[#ECF1F7]">
+                      Click or drag your .netskl / .json keyfile here
+                    </div>
+                    <div className="text-[11px] text-[#7E92A8]">
+                      Decrypted strictly on your device — private key is never uploaded
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={() => setShowPaste(v => !v)}
+                  className="text-[11px] text-[#8FA2B7] hover:text-[#DFC07A]"
+                >
+                  {showPaste ? "Hide text paste" : "Or paste keyfile JSON text"}
+                </button>
+              </div>
+
+              {showPaste && (
+                <textarea
+                  rows={3}
+                  value={keyfileText}
+                  onChange={e => {
+                    setSelectedFileName("");
+                    setKeyfileText(e.target.value);
+                  }}
+                  placeholder='Paste contents of .netskl or .json file…'
+                  className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] p-3 font-mono text-[11px] text-[#ECF1F7]"
+                />
+              )}
+
+              {(!detected || detected.encrypted || detected.kind === "invalid") && (
+                <div>
+                  <label className="mb-1 block text-xs text-[#92A5B9]">
+                    Decryption Secret {detected?.encrypted ? "*" : "(required for encrypted files)"}
+                  </label>
+                  <input
+                    type="password"
+                    value={importPassphrase}
+                    onChange={e => setImportPassphrase(e.target.value)}
+                    placeholder="Enter your keyfile secret passphrase"
+                    className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2.5 text-sm text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
+                  />
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#DFC07A] px-4 py-2.5 text-sm font-semibold text-[#111821] hover:bg-[#EBD296] disabled:opacity-50"
               >
                 <Upload className="h-4 w-4" />
-                {busy ? "Decrypting & authenticating…" : "Select .netskl File & Sign In"}
+                {busy
+                  ? "Decrypting & signing in…"
+                  : keyfileText.trim()
+                    ? adminIntent ? "Decrypt & Open Admin Dash" : "Decrypt & Sign In"
+                    : "Choose Keyfile (.netskl / .json)"}
               </button>
-            </div>
+            </form>
           )}
 
           {error && (

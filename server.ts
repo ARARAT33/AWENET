@@ -27,7 +27,19 @@ import {
 } from "./server/ledger.ts";
 import { createRateLimiter } from "./server/rateLimit.ts";
 import { registerExtras } from "./server/extras.ts";
+import { registerAdminCommandCenter } from "./server/adminCommandCenter.ts";
 import { generateUniqueUid, registerEcosystem, validateAndNormalizeAwenetDomain } from "./server/ecosystem.ts";
+import {
+  BUILTIN_STORAGE_SERVERS,
+  getServerStorageInventory,
+  reconstructBufferFromServerShards,
+  removeAllServerShardsForFile,
+  removeServerReplicaForFile,
+  splitBufferIntoChunks,
+  verifyFileShardsOnDisk,
+  writeFileShardsAcrossServers,
+  type StorageServerNode
+} from "./server/shardLogic.ts";
 import { createRealtimeHub, type RealtimeHub } from "./server/ws.ts";
 
 declare global {
@@ -132,6 +144,22 @@ export function createAwenetServer(opts?: {
     next();
   };
 
+  const getFounderLock = (): { founderAweId: string; lockedAt: number; immutable: true } | null => {
+    const row = store.db
+      .prepare("SELECT value_json FROM system_config WHERE key = 'founder_lock'")
+      .get() as { value_json: string } | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value_json) as { founderAweId?: string; lockedAt?: number; immutable?: boolean };
+      if (parsed?.founderAweId) {
+        return { founderAweId: parsed.founderAweId, lockedAt: Number(parsed.lockedAt || 0), immutable: true };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
   const requireFounder = (req: Request, res: Response, next: NextFunction) => {
     if (!req.authUser) {
       res.status(401).json({ error: "unauthorized", message: "Authentication required." });
@@ -140,7 +168,23 @@ export function createAwenetServer(opts?: {
     if (req.authUser.role !== "founder") {
       res.status(403).json({
         error: "forbidden",
-        message: "Founder authorization is verified server-side and required for this action."
+        message: "Exclusive single-Founder authorization is required for this action."
+      });
+      return;
+    }
+    const dbIdentity = store.db
+      .prepare("SELECT role, status FROM identities WHERE awe_id = ?")
+      .get(req.authUser.aweId) as { role: string; status: string } | undefined;
+    const lock = getFounderLock();
+    if (
+      !dbIdentity ||
+      dbIdentity.role !== "founder" ||
+      dbIdentity.status !== "active" ||
+      (lock && lock.founderAweId !== req.authUser.aweId)
+    ) {
+      res.status(403).json({
+        error: "founder_locked",
+        message: "Admin access is permanently locked to the single verified Founder AWE-ID."
       });
       return;
     }
@@ -209,6 +253,8 @@ export function createAwenetServer(opts?: {
     };
     res.json({
       status: "ok",
+      version: "1.0.0",
+      release: "AWENET 1.0",
       runtime: "node-express-sqlite",
       database: "sqlite-wal",
       nativeRustP2P: "unavailable_in_web_container",
@@ -241,6 +287,16 @@ export function createAwenetServer(opts?: {
   });
 
   app.post("/api/auth/register", authLimiter, (req, res) => {
+    const rawBody = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const forbiddenFields = ["role", "aweId", "awe_id", "uid", "fingerprint", "status"].filter(k => k in rawBody);
+    if (forbiddenFields.length > 0) {
+      res.status(400).json({
+        error: "immutable_or_forbidden_field",
+        message: `System-managed fields (${forbiddenFields.join(", ")}) cannot be supplied on registration.`
+      });
+      return;
+    }
+
     const parsed = z
       .object({
         algorithm: z.enum(["Ed25519", "ECDSA-P256"]),
@@ -287,21 +343,36 @@ export function createAwenetServer(opts?: {
       return;
     }
 
+    const cleanAlias = parsed.data.alias.trim();
+    if (!cleanAlias) {
+      res.status(400).json({ error: "validation_error", message: "Display alias is required." });
+      return;
+    }
+
     try {
       const result = store.withTransaction(() => {
         const now = Date.now();
         store.db.prepare("UPDATE auth_challenges SET consumed_at = ? WHERE nonce = ?").run(now, challenge.nonce);
-        const existing = store.db.prepare("SELECT awe_id FROM identities WHERE awe_id = ?").get(aweId);
-        if (existing) {
-          return { exists: true as const };
+        const existingId = store.db.prepare("SELECT awe_id FROM identities WHERE awe_id = ?").get(aweId);
+        if (existingId) {
+          return { conflict: "already_registered" as const, message: "This AWE-ID already exists. Sign in instead." };
         }
+        const existingFp = store.db.prepare("SELECT awe_id FROM identities WHERE fingerprint = ?").get(fingerprint);
+        if (existingFp) {
+          return { conflict: "key_already_registered" as const, message: "This cryptographic public key is already bound to an existing account." };
+        }
+        const existingAlias = store.db.prepare("SELECT awe_id FROM identities WHERE lower(alias) = lower(?)").get(cleanAlias);
+        if (existingAlias) {
+          return { conflict: "alias_taken" as const, message: `Display alias "${cleanAlias}" is already taken. Choose a unique name.` };
+        }
+
         const uid = generateUniqueUid(store);
         store.db
           .prepare(
             `INSERT INTO identities(awe_id, uid, algorithm, public_key_jwk, fingerprint, alias, bio, role, status, created_at, updated_at)
              VALUES(?, ?, ?, ?, ?, ?, ?, 'user', 'active', ?, ?)`
           )
-          .run(aweId, uid, parsed.data.algorithm, JSON.stringify(parsed.data.publicKeyJwk), fingerprint, parsed.data.alias, parsed.data.bio, now, now);
+          .run(aweId, uid, parsed.data.algorithm, JSON.stringify(parsed.data.publicKeyJwk), fingerprint, cleanAlias, parsed.data.bio, now, now);
 
         const deviceId = `dev_${crypto.randomBytes(6).toString("hex")}`;
         store.db
@@ -311,12 +382,12 @@ export function createAwenetServer(opts?: {
         ensureUserAccount(store, aweId);
 
         const session = issueSession(aweId, deviceId);
-        store.audit(aweId, "identity.registered", "identity", aweId, { algorithm: parsed.data.algorithm }, req.ip || "local");
-        return { exists: false as const, session, deviceId };
+        store.audit(aweId, "identity.registered", "identity", aweId, { algorithm: parsed.data.algorithm, alias: cleanAlias }, req.ip || "local");
+        return { conflict: null, session, deviceId };
       });
 
-      if (result.exists) {
-        res.status(409).json({ error: "already_registered", message: "This AWE-ID already exists. Sign in instead." });
+      if (result.conflict) {
+        res.status(409).json({ error: result.conflict, message: result.message });
         return;
       }
 
@@ -327,7 +398,12 @@ export function createAwenetServer(opts?: {
         identity: getPublicIdentity(aweId)
       });
     } catch (err) {
-      res.status(500).json({ error: "registration_failed", message: err instanceof Error ? err.message : "Database error" });
+      const msg = err instanceof Error ? err.message : "Database error";
+      if (/UNIQUE constraint failed/i.test(msg)) {
+        res.status(409).json({ error: "duplicate_identity", message: "Alias, key, or UID is already registered by another user." });
+        return;
+      }
+      res.status(500).json({ error: "registration_failed", message: msg });
     }
   });
 
@@ -407,7 +483,164 @@ export function createAwenetServer(opts?: {
     res.json({ identity: getPublicIdentity(req.authUser!.aweId) });
   });
 
+  app.get("/api/auth/public-status", (_req, res) => {
+    const founderCount = Number(
+      (store.db.prepare("SELECT COUNT(*) AS c FROM identities WHERE role = 'founder'").get() as { c: number }).c
+    );
+    const lock = getFounderLock();
+    const locked = Boolean(lock) || founderCount > 0;
+    res.json({
+      founderLocked: locked,
+      founderExists: founderCount > 0,
+      needsFounderClaim: !locked && !hasEnvPasscode() && !getFounderHash()
+    });
+  });
+
+  app.get("/api/auth/check-availability", (req, res) => {
+    const rawAlias = typeof req.query.alias === "string" ? req.query.alias.trim() : "";
+    const rawUid = typeof req.query.uid === "string" ? req.query.uid.trim().toLowerCase() : "";
+    const excludeAweId = typeof req.query.excludeAweId === "string" ? req.query.excludeAweId.trim() : "";
+
+    let aliasAvailable: boolean | null = null;
+    if (rawAlias.length >= 1) {
+      const hit = store.db
+        .prepare("SELECT awe_id FROM identities WHERE lower(alias) = lower(?) AND awe_id != ?")
+        .get(rawAlias, excludeAweId);
+      aliasAvailable = !hit;
+    }
+
+    let uidAvailable: boolean | null = null;
+    let uidValid = true;
+    if (rawUid.length >= 1) {
+      uidValid = /^[a-z0-9]{8,10}$/.test(rawUid);
+      if (uidValid) {
+        const hit = store.db
+          .prepare("SELECT awe_id FROM identities WHERE uid = ? AND awe_id != ?")
+          .get(rawUid, excludeAweId);
+        uidAvailable = !hit;
+      } else {
+        uidAvailable = false;
+      }
+    }
+
+    res.json({ aliasAvailable, uidAvailable, uidValid });
+  });
+
+  // Passcode login (UID, AWE-ID, or unique Alias) with brute-force lockout
+  const passcodeAttempts = new Map<string, { count: number; lockedUntil: number }>();
+  app.post("/api/auth/passcode/login", authLimiter, (req, res) => {
+    const parsed = z
+      .object({
+        identifier: z.string().trim().min(2).max(64),
+        passcode: z.string().min(1).max(128),
+        deviceLabel: z.string().trim().min(1).max(80).optional(),
+        devicePlatform: z.string().trim().min(1).max(64).optional()
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error", message: "Enter your UID/Alias/AWE-ID and passcode." });
+      return;
+    }
+
+    const key = parsed.data.identifier.toLowerCase();
+    const now = Date.now();
+    const rec = passcodeAttempts.get(key);
+    if (rec && rec.lockedUntil > now) {
+      res.status(429).json({
+        error: "too_many_attempts",
+        message: "Too many failed passcode attempts. Try again in 15 minutes or sign in with your .netskl keyfile."
+      });
+      return;
+    }
+
+    const row = store.db
+      .prepare(
+        `SELECT awe_id, passcode_hash, status
+         FROM identities
+         WHERE lower(uid) = ? OR awe_id = ? OR lower(alias) = ?
+         ORDER BY CASE WHEN lower(uid) = ? THEN 0 WHEN awe_id = ? THEN 1 ELSE 2 END
+         LIMIT 1`
+      )
+      .get(key, parsed.data.identifier, key, key, parsed.data.identifier) as
+      | { awe_id: string; passcode_hash: string | null; status: string }
+      | undefined;
+
+    if (!row || !row.passcode_hash || !verifyPassword(parsed.data.passcode, row.passcode_hash)) {
+      const nextCount = (rec && rec.lockedUntil <= now ? rec.count : 0) + 1;
+      passcodeAttempts.set(key, {
+        count: nextCount >= 5 ? 0 : nextCount,
+        lockedUntil: nextCount >= 5 ? now + 15 * 60 * 1000 : 0
+      });
+      res.status(401).json({
+        error: "invalid_credentials",
+        message: !row
+          ? "Account not found. Check your UID, Alias, or AWE-ID."
+          : !row.passcode_hash
+            ? "No passcode set on this account yet. Sign in with your .netskl keyfile and set one in Profile."
+            : "Incorrect passcode."
+      });
+      return;
+    }
+
+    if (row.status !== "active") {
+      res.status(403).json({ error: "identity_suspended", message: "This AWE-ID is suspended." });
+      return;
+    }
+
+    passcodeAttempts.delete(key);
+    let deviceId: string | null = null;
+    if (parsed.data.deviceLabel) {
+      deviceId = `dev_${crypto.randomBytes(6).toString("hex")}`;
+      store.db
+        .prepare("INSERT INTO devices(id, awe_id, label, platform, created_at, last_seen_at) VALUES(?, ?, ?, ?, ?, ?)")
+        .run(deviceId, row.awe_id, parsed.data.deviceLabel, parsed.data.devicePlatform || "Web", now, now);
+    }
+    const session = issueSession(row.awe_id, deviceId);
+    store.audit(row.awe_id, "auth.passcode_login", "session", row.awe_id, { deviceId }, req.ip || "local");
+
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      deviceId,
+      identity: getPublicIdentity(row.awe_id)
+    });
+  });
+
+  app.get("/api/system/persistence", requireAuth, (_req, res) => {
+    const backups = store.listBackups();
+    const lock = getFounderLock();
+    const integrity = store.db.prepare("PRAGMA integrity_check").get() as { integrity_check: string } | undefined;
+    res.json({
+      schemaVersion: store.schemaVersion,
+      dbEngine: "sqlite-wal",
+      integrityOk: integrity?.integrity_check === "ok",
+      backupCount: backups.length,
+      latestBackupAt: backups[0]?.createdAt ?? null,
+      founderLocked: Boolean(lock),
+      zeroLossMigrations: true
+    });
+  });
+
   app.patch("/api/identities/me", requireAuth, (req, res) => {
+    const rawBody = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    if ("uid" in rawBody) {
+      res.status(400).json({
+        error: "use_uid_endpoint",
+        message: "Use PATCH /api/identities/uid to update your UID; all other IDs are permanently fixed."
+      });
+      return;
+    }
+    const immutableKeys = ["aweId", "awe_id", "fingerprint", "publicKeyJwk", "public_key_jwk", "algorithm", "role", "id", "createdAt", "created_at"].filter(
+      k => k in rawBody
+    );
+    if (immutableKeys.length > 0) {
+      res.status(400).json({
+        error: "immutable_id",
+        message: "System IDs, cryptographic keys, fingerprints, and roles are permanently fixed and cannot be changed."
+      });
+      return;
+    }
+
     const parsed = z
       .object({
         alias: z.string().trim().min(1).max(64),
@@ -418,10 +651,21 @@ export function createAwenetServer(opts?: {
       res.status(400).json({ error: "validation_error", details: parsed.error.flatten() });
       return;
     }
+    const cleanAlias = parsed.data.alias.trim();
+    const dup = store.db
+      .prepare("SELECT awe_id FROM identities WHERE lower(alias) = lower(?) AND awe_id != ?")
+      .get(cleanAlias, req.authUser!.aweId);
+    if (dup) {
+      res.status(409).json({
+        error: "alias_taken",
+        message: `Display alias "${cleanAlias}" is already taken by another user.`
+      });
+      return;
+    }
     store.db
       .prepare("UPDATE identities SET alias = ?, bio = ?, updated_at = ? WHERE awe_id = ?")
-      .run(parsed.data.alias, parsed.data.bio, Date.now(), req.authUser!.aweId);
-    store.audit(req.authUser!.aweId, "identity.updated", "identity", req.authUser!.aweId, { alias: parsed.data.alias });
+      .run(cleanAlias, parsed.data.bio, Date.now(), req.authUser!.aweId);
+    store.audit(req.authUser!.aweId, "identity.updated", "identity", req.authUser!.aweId, { alias: cleanAlias });
     res.json({ identity: getPublicIdentity(req.authUser!.aweId) });
   });
 
@@ -1467,22 +1711,107 @@ export function createAwenetServer(opts?: {
   });
 
   // =========================================================================
-  // 6. Real Confined File Storage (SHA-256 CIDs on disk)
+  // 6. Real Multi-Server Distributed File Storage (SHA-256 Chunk Replication)
   // =========================================================================
+  const listActiveStorageServers = (): StorageServerNode[] => {
+    const activeNodes = store.db
+      .prepare(
+        "SELECT node_id, cluster_name, region_bucket FROM nodes WHERE status = 'online' AND removed_at IS NULL ORDER BY reputation_score DESC LIMIT 8"
+      )
+      .all() as Array<{ node_id: string; cluster_name: string; region_bucket: string }>;
+    const nodeServers: StorageServerNode[] = activeNodes.map(n => ({
+      serverId: `node-${n.node_id}`,
+      label: n.cluster_name,
+      region: n.region_bucket || "Mesh Node",
+      role: "Community Node",
+      kind: "node"
+    }));
+    return [...BUILTIN_STORAGE_SERVERS, ...nodeServers];
+  };
+
+  const ensureFileShardPlacement = (row: Record<string, unknown>) => {
+    const fileId = String(row.id);
+    const existing = store.db
+      .prepare("SELECT * FROM file_server_shards WHERE file_id = ? ORDER BY server_id ASC")
+      .all(fileId) as Array<Record<string, unknown>>;
+    if (existing.length > 0) return existing;
+
+    const filePath = safeResolveUpload(String(row.storage_key));
+    if (!fs.existsSync(filePath)) return [];
+    const buf = fs.readFileSync(filePath);
+    const servers = listActiveStorageServers();
+    const { placements } = writeFileShardsAcrossServers({
+      uploadsDir: store.uploadsDir,
+      fileId,
+      buffer: buf,
+      servers,
+      replicationFactor: 3
+    });
+    const now = Date.now();
+    const ins = store.db.prepare(
+      `INSERT OR REPLACE INTO file_server_shards(
+         file_id, server_id, server_label, region, role, chunk_indices_json, total_bytes, status, verified_at
+       ) VALUES(?, ?, ?, ?, ?, ?, ?, 'healthy', ?)`
+    );
+    for (const p of placements) {
+      ins.run(fileId, p.serverId, p.serverLabel, p.region, p.role, JSON.stringify(p.chunkIndices), p.totalBytes, now);
+    }
+    return store.db
+      .prepare("SELECT * FROM file_server_shards WHERE file_id = ? ORDER BY server_id ASC")
+      .all(fileId) as Array<Record<string, unknown>>;
+  };
+
+  const mapShardRows = (rows: Array<Record<string, unknown>>) =>
+    rows.map(r => {
+      let chunkIndices: number[] = [];
+      try {
+        chunkIndices = JSON.parse(String(r.chunk_indices_json || "[]")) as number[];
+      } catch {
+        chunkIndices = [];
+      }
+      return {
+        serverId: String(r.server_id),
+        serverLabel: String(r.server_label),
+        region: String(r.region),
+        role: String(r.role || "Mirror"),
+        chunkIndices,
+        totalBytes: Number(r.total_bytes),
+        status: String(r.status) as "healthy" | "degraded" | "missing",
+        verifiedAt: Number(r.verified_at)
+      };
+    });
+
+  app.get("/api/files/servers", requireAuth, (_req, res) => {
+    const servers = getServerStorageInventory(store.uploadsDir, listActiveStorageServers());
+    res.json({ servers });
+  });
+
   app.get("/api/files", requireAuth, (req, res) => {
     const rows = store.db
       .prepare("SELECT * FROM files WHERE owner_id = ? ORDER BY created_at DESC LIMIT 200")
       .all(req.authUser!.aweId) as Array<Record<string, unknown>>;
+
     res.json({
-      files: rows.map(f => ({
-        id: String(f.id),
-        cid: String(f.cid),
-        name: String(f.name),
-        mimeType: String(f.mime_type),
-        sizeBytes: Number(f.size_bytes),
-        pinned: Boolean(f.pinned),
-        createdAt: Number(f.created_at)
-      }))
+      files: rows.map(f => {
+        const shards = mapShardRows(ensureFileShardPlacement(f));
+        const healthyServers = shards.filter(s => s.status === "healthy").length;
+        const sizeBytes = Number(f.size_bytes);
+        const totalChunks = Math.max(1, Math.ceil(sizeBytes / (64 * 1024)));
+        return {
+          id: String(f.id),
+          cid: String(f.cid),
+          name: String(f.name),
+          mimeType: String(f.mime_type),
+          sizeBytes,
+          totalChunks,
+          pinned: Boolean(f.pinned),
+          replicationFactor: shards.length || 1,
+          healthyServers,
+          totalServers: shards.length,
+          serverReplicas: shards,
+          createdAt: Number(f.created_at)
+        };
+      })
     });
   });
 
@@ -1491,7 +1820,8 @@ export function createAwenetServer(opts?: {
       .object({
         name: z.string().trim().min(1).max(255),
         mimeType: z.string().trim().max(120).optional().default("application/octet-stream"),
-        contentBase64: z.string().min(0)
+        contentBase64: z.string().min(0),
+        replicationFactor: z.number().int().min(2).max(12).optional().default(3)
       })
       .safeParse(req.body);
     if (!parsed.success) {
@@ -1505,22 +1835,148 @@ export function createAwenetServer(opts?: {
       return;
     }
 
-    const cid = `cid:sha256:${sha256Hex(buffer).slice(0, 32)}`;
     const id = `file_${crypto.randomBytes(6).toString("hex")}`;
     const storageKey = `${id}.bin`;
     const filePath = safeResolveUpload(storageKey);
     fs.writeFileSync(filePath, buffer, { mode: 0o600 });
 
+    const servers = listActiveStorageServers();
+    const { cid, chunks, placements } = writeFileShardsAcrossServers({
+      uploadsDir: store.uploadsDir,
+      fileId: id,
+      buffer,
+      servers,
+      replicationFactor: parsed.data.replicationFactor
+    });
+
     const now = Date.now();
     const safeName = parsed.data.name.replace(/[/\\:*?"<>|]/g, "_");
-    store.db
-      .prepare(
-        "INSERT INTO files(id, cid, owner_id, name, mime_type, size_bytes, storage_key, pinned, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?)"
-      )
-      .run(id, cid, req.authUser!.aweId, safeName, parsed.data.mimeType, buffer.length, storageKey, now);
-    store.audit(req.authUser!.aweId, "file.uploaded", "file", id, { cid, sizeBytes: buffer.length });
+    const magnetUri = `magnet:?xt=urn:awe:${cid.replace("cid:sha256:", "")}&dn=${encodeURIComponent(safeName)}&xl=${buffer.length}`;
+
+    store.withTransaction(() => {
+      store.db
+        .prepare(
+          "INSERT INTO files(id, cid, owner_id, name, mime_type, size_bytes, storage_key, pinned, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?)"
+        )
+        .run(id, cid, req.authUser!.aweId, safeName, parsed.data.mimeType, buffer.length, storageKey, now);
+
+      const insShard = store.db.prepare(
+        `INSERT INTO file_server_shards(
+           file_id, server_id, server_label, region, role, chunk_indices_json, total_bytes, status, verified_at
+         ) VALUES(?, ?, ?, ?, ?, ?, ?, 'healthy', ?)`
+      );
+      for (const p of placements) {
+        insShard.run(id, p.serverId, p.serverLabel, p.region, p.role, JSON.stringify(p.chunkIndices), p.totalBytes, now);
+      }
+
+      // Mirror metadata into distributed_objects & object_chunks for Mesh / IPFS visibility
+      store.db
+        .prepare(
+          `INSERT INTO distributed_objects(
+             cid, name, mime_type, size_bytes, total_chunks, owner_id, storage_key, replication_factor, pinned, magnet_uri, created_at
+           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT(cid) DO UPDATE SET
+             pinned = 1,
+             replication_factor = MAX(replication_factor, excluded.replication_factor)`
+        )
+        .run(cid, safeName, parsed.data.mimeType, buffer.length, chunks.length, req.authUser!.aweId, storageKey, placements.length, magnetUri, now);
+
+      const insChunk = store.db.prepare(
+        "INSERT OR IGNORE INTO object_chunks(cid, chunk_index, chunk_hash, size_bytes) VALUES(?, ?, ?, ?)"
+      );
+      for (const c of chunks) {
+        insChunk.run(cid, c.chunkIndex, c.chunkHash, c.sizeBytes);
+      }
+
+      store.db
+        .prepare(
+          `INSERT OR REPLACE INTO object_replicas(cid, node_id, holder_type, status, verified_at)
+           VALUES(?, 'vault_core', 'vault', 'healthy', ?)`
+        )
+        .run(cid, now);
+    });
+
+    store.audit(req.authUser!.aweId, "file.replicated", "file", id, {
+      cid,
+      sizeBytes: buffer.length,
+      chunks: chunks.length,
+      servers: placements.map(p => p.serverId)
+    });
+
     res.status(201).json({
-      file: { id, cid, name: safeName, mimeType: parsed.data.mimeType, sizeBytes: buffer.length, pinned: true, createdAt: now }
+      file: {
+        id,
+        cid,
+        name: safeName,
+        mimeType: parsed.data.mimeType,
+        sizeBytes: buffer.length,
+        totalChunks: chunks.length,
+        pinned: true,
+        replicationFactor: placements.length,
+        healthyServers: placements.length,
+        totalServers: placements.length,
+        serverReplicas: placements.map(p => ({ ...p, status: "healthy" as const, verifiedAt: now })),
+        createdAt: now
+      }
+    });
+  });
+
+  const loadReconstructedFileBuffer = (row: Record<string, unknown>): { buffer: Buffer; serversUsed: string[] } | null => {
+    const id = String(row.id);
+    const shards = ensureFileShardPlacement(row);
+    const serverIds = shards.map(s => String(s.server_id));
+    const filePath = safeResolveUpload(String(row.storage_key));
+
+    // Attempt reconstruction from multi-server shards if chunk metadata exists
+    const chunkRows = store.db
+      .prepare("SELECT chunk_index, chunk_hash, size_bytes FROM object_chunks WHERE cid = ? ORDER BY chunk_index ASC")
+      .all(String(row.cid)) as Array<{ chunk_index: number; chunk_hash: string; size_bytes: number }>;
+
+    if (chunkRows.length > 0 && serverIds.length > 0) {
+      const rebuilt = reconstructBufferFromServerShards({
+        uploadsDir: store.uploadsDir,
+        fileId: id,
+        chunks: chunkRows.map(c => ({
+          chunkIndex: Number(c.chunk_index),
+          chunkHash: String(c.chunk_hash),
+          sizeBytes: Number(c.size_bytes)
+        })),
+        serverIds
+      });
+      if (rebuilt) return rebuilt;
+    }
+
+    if (fs.existsSync(filePath)) {
+      return { buffer: fs.readFileSync(filePath), serversUsed: ["primary-vault"] };
+    }
+    return null;
+  };
+
+  app.get("/api/files/:id/content", requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    const row = store.db
+      .prepare("SELECT * FROM files WHERE id = ? AND owner_id = ?")
+      .get(id, req.authUser!.aweId) as Record<string, unknown> | undefined;
+    if (!row) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const loaded = loadReconstructedFileBuffer(row);
+    if (!loaded) {
+      res.status(404).json({ error: "blob_missing" });
+      return;
+    }
+    if (loaded.buffer.length > 512 * 1024) {
+      res.status(413).json({ error: "file_too_large", message: "Inline editor preview supports files up to 512 KB." });
+      return;
+    }
+    res.json({
+      id,
+      name: String(row.name),
+      mimeType: String(row.mime_type),
+      sizeBytes: loaded.buffer.length,
+      textContent: loaded.buffer.toString("utf8"),
+      serversUsed: loaded.serversUsed
     });
   });
 
@@ -1531,28 +1987,158 @@ export function createAwenetServer(opts?: {
       res.status(404).json({ error: "not_found" });
       return;
     }
-    const filePath = safeResolveUpload(String(row.storage_key));
-    if (!fs.existsSync(filePath)) {
+    const loaded = loadReconstructedFileBuffer(row);
+    if (!loaded) {
       res.status(404).json({ error: "blob_missing" });
       return;
     }
     const safeDownloadName = String(row.name).replace(/["\r\n]/g, "_");
     res.setHeader("Content-Type", String(row.mime_type));
     res.setHeader("Content-Disposition", `attachment; filename="${safeDownloadName}"`);
-    res.sendFile(filePath);
+    res.setHeader("X-Awenet-Reconstructed-From", loaded.serversUsed.join(","));
+    res.send(loaded.buffer);
   });
 
-  app.get("/api/files/:id/verify", requireAuth, (req, res) => {
+  const handleVerifyFile = (req: Request, res: Response) => {
     const id = String(req.params.id);
     const row = store.db.prepare("SELECT * FROM files WHERE id = ?").get(id) as Record<string, unknown> | undefined;
     if (!row) {
       res.status(404).json({ error: "not_found" });
       return;
     }
-    const filePath = safeResolveUpload(String(row.storage_key));
-    const buf = fs.readFileSync(filePath);
-    const computedCid = `cid:sha256:${sha256Hex(buf).slice(0, 32)}`;
-    res.json({ valid: computedCid === String(row.cid), storedCid: String(row.cid), computedCid });
+    const shards = mapShardRows(ensureFileShardPlacement(row));
+    const loaded = loadReconstructedFileBuffer(row);
+    if (!loaded) {
+      res.status(404).json({ error: "blob_missing" });
+      return;
+    }
+    const chunks = splitBufferIntoChunks(loaded.buffer).map(c => ({
+      chunkIndex: c.chunkIndex,
+      chunkHash: c.chunkHash,
+      sizeBytes: c.sizeBytes
+    }));
+    const diskReport = verifyFileShardsOnDisk({
+      uploadsDir: store.uploadsDir,
+      fileId: id,
+      chunks,
+      placements: shards.map(s => ({
+        serverId: s.serverId,
+        serverLabel: s.serverLabel,
+        region: s.region,
+        chunkIndices: s.chunkIndices
+      }))
+    });
+
+    const now = Date.now();
+    const upd = store.db.prepare("UPDATE file_server_shards SET status = ?, verified_at = ? WHERE file_id = ? AND server_id = ?");
+    for (const s of diskReport.perServer) {
+      upd.run(s.status, now, id, s.serverId);
+    }
+
+    const computedCid = `cid:sha256:${sha256Hex(loaded.buffer).slice(0, 32)}`;
+    const valid = computedCid === String(row.cid) && diskReport.allChunksRecoverable;
+    res.json({
+      valid,
+      storedCid: String(row.cid),
+      computedCid,
+      allChunksRecoverable: diskReport.allChunksRecoverable,
+      fullyReplicated: diskReport.fullyReplicated,
+      healthyServers: diskReport.healthyServers,
+      totalServers: diskReport.totalServers,
+      perServer: diskReport.perServer
+    });
+  };
+
+  app.get("/api/files/:id/verify", requireAuth, handleVerifyFile);
+  app.post("/api/files/:id/verify", requireAuth, handleVerifyFile);
+
+  app.post("/api/files/:id/replicate", requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    const parsed = z
+      .object({
+        replicationFactor: z.number().int().min(2).max(12).optional()
+      })
+      .safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error" });
+      return;
+    }
+
+    const row = store.db
+      .prepare("SELECT * FROM files WHERE id = ? AND owner_id = ?")
+      .get(id, req.authUser!.aweId) as Record<string, unknown> | undefined;
+    if (!row) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const loaded = loadReconstructedFileBuffer(row);
+    if (!loaded) {
+      res.status(409).json({ error: "blob_missing", message: "No healthy chunk source found to heal from." });
+      return;
+    }
+
+    const existingRows = store.db
+      .prepare("SELECT server_id FROM file_server_shards WHERE file_id = ?")
+      .all(id) as Array<{ server_id: string }>;
+    const factor = parsed.data.replicationFactor ?? Math.max(3, existingRows.length);
+
+    removeAllServerShardsForFile(store.uploadsDir, id);
+    const servers = listActiveStorageServers();
+    const { chunks, placements } = writeFileShardsAcrossServers({
+      uploadsDir: store.uploadsDir,
+      fileId: id,
+      buffer: loaded.buffer,
+      servers,
+      replicationFactor: factor
+    });
+
+    const now = Date.now();
+    store.withTransaction(() => {
+      store.db.prepare("DELETE FROM file_server_shards WHERE file_id = ?").run(id);
+      const ins = store.db.prepare(
+        `INSERT INTO file_server_shards(
+           file_id, server_id, server_label, region, role, chunk_indices_json, total_bytes, status, verified_at
+         ) VALUES(?, ?, ?, ?, ?, ?, ?, 'healthy', ?)`
+      );
+      for (const p of placements) {
+        ins.run(id, p.serverId, p.serverLabel, p.region, p.role, JSON.stringify(p.chunkIndices), p.totalBytes, now);
+      }
+      const insChunk = store.db.prepare(
+        "INSERT OR IGNORE INTO object_chunks(cid, chunk_index, chunk_hash, size_bytes) VALUES(?, ?, ?, ?)"
+      );
+      for (const c of chunks) {
+        insChunk.run(String(row.cid), c.chunkIndex, c.chunkHash, c.sizeBytes);
+      }
+    });
+
+    store.audit(req.authUser!.aweId, "file.healed", "file", id, {
+      replicationFactor: placements.length,
+      servers: placements.map(p => p.serverId)
+    });
+
+    res.json({
+      ok: true,
+      healthyServers: placements.length,
+      totalServers: placements.length,
+      serverReplicas: placements.map(p => ({ ...p, status: "healthy" as const, verifiedAt: now }))
+    });
+  });
+
+  app.delete("/api/files/:id/servers/:serverId", requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    const serverId = String(req.params.serverId);
+    const row = store.db
+      .prepare("SELECT id FROM files WHERE id = ? AND owner_id = ?")
+      .get(id, req.authUser!.aweId) as { id: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const removed = removeServerReplicaForFile({ uploadsDir: store.uploadsDir, fileId: id, serverId });
+    store.db
+      .prepare("UPDATE file_server_shards SET status = 'missing', verified_at = ? WHERE file_id = ? AND server_id = ?")
+      .run(Date.now(), id, serverId);
+    res.json({ ok: true, removed, serverId });
   });
 
   app.delete("/api/files/:id", requireAuth, (req, res) => {
@@ -1566,6 +2152,7 @@ export function createAwenetServer(opts?: {
     }
     const filePath = safeResolveUpload(row.storage_key);
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    removeAllServerShardsForFile(store.uploadsDir, id);
     store.db.prepare("DELETE FROM files WHERE id = ? AND owner_id = ?").run(id, req.authUser!.aweId);
     res.json({ ok: true });
   });
@@ -1843,20 +2430,30 @@ export function createAwenetServer(opts?: {
   });
 
   // =========================================================================
-  // 9. AWEWORK (Docs & Tasks)
+  // 9. AWEWORK (Documents, Slides, Spreadsheets & Tasks)
   // =========================================================================
   app.get("/api/work/docs", requireAuth, (req, res) => {
     const rows = store.db
       .prepare("SELECT * FROM work_docs WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 100")
       .all(req.authUser!.aweId) as Array<Record<string, unknown>>;
     res.json({
-      docs: rows.map(d => ({
-        id: String(d.id),
-        title: String(d.title),
-        content: String(d.content),
-        updatedAt: Number(d.updated_at),
-        createdAt: Number(d.created_at)
-      }))
+      docs: rows.map(d => {
+        let meta: Record<string, unknown> = {};
+        try {
+          meta = JSON.parse(String(d.meta_json || "{}")) as Record<string, unknown>;
+        } catch {
+          meta = {};
+        }
+        return {
+          id: String(d.id),
+          title: String(d.title),
+          content: String(d.content),
+          docType: (String(d.doc_type || "document") as "document" | "slides" | "sheet"),
+          meta,
+          updatedAt: Number(d.updated_at),
+          createdAt: Number(d.created_at)
+        };
+      })
     });
   });
 
@@ -1864,7 +2461,9 @@ export function createAwenetServer(opts?: {
     const parsed = z
       .object({
         title: z.string().trim().min(1).max(160),
-        content: z.string().max(200_000)
+        content: z.string().max(200_000),
+        docType: z.enum(["document", "slides", "sheet"]).optional().default("document"),
+        meta: z.record(z.string(), z.unknown()).optional().default({})
       })
       .safeParse(req.body);
     if (!parsed.success) {
@@ -1880,14 +2479,29 @@ export function createAwenetServer(opts?: {
       res.status(403).json({ error: "forbidden" });
       return;
     }
+    const metaJson = JSON.stringify(parsed.data.meta || {});
     store.db
       .prepare(
-        `INSERT INTO work_docs(id, owner_id, title, content, created_at, updated_at)
-         VALUES(?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET title = excluded.title, content = excluded.content, updated_at = excluded.updated_at`
+        `INSERT INTO work_docs(id, owner_id, title, content, doc_type, meta_json, created_at, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           content = excluded.content,
+           doc_type = excluded.doc_type,
+           meta_json = excluded.meta_json,
+           updated_at = excluded.updated_at`
       )
-      .run(id, req.authUser!.aweId, parsed.data.title, parsed.data.content, now, now);
-    res.json({ doc: { id, title: parsed.data.title, content: parsed.data.content, updatedAt: now } });
+      .run(id, req.authUser!.aweId, parsed.data.title, parsed.data.content, parsed.data.docType, metaJson, now, now);
+    res.json({
+      doc: {
+        id,
+        title: parsed.data.title,
+        content: parsed.data.content,
+        docType: parsed.data.docType,
+        meta: parsed.data.meta || {},
+        updatedAt: now
+      }
+    });
   });
 
   app.delete("/api/work/docs/:id", requireAuth, (req, res) => {
@@ -2046,21 +2660,83 @@ export function createAwenetServer(opts?: {
       .get() as { value_json: string } | undefined;
     return row ? (JSON.parse(row.value_json) as string) : null;
   };
+  // Founder passcode lookup helper (getFounderLock defined above requireFounder)
 
   app.get("/api/admin/status", requireAuth, (req, res) => {
-    const founderCount = Number(
-      (store.db.prepare("SELECT COUNT(*) AS c FROM identities WHERE role = 'founder'").get() as { c: number }).c
-    );
+    const founderRow = store.db
+      .prepare("SELECT awe_id, alias FROM identities WHERE role = 'founder' LIMIT 1")
+      .get() as { awe_id: string; alias: string } | undefined;
     const envConfigured = hasEnvPasscode();
     const storedHash = getFounderHash();
+    const lock = getFounderLock();
+    const lockedIdentity = lock
+      ? (store.db.prepare("SELECT alias FROM identities WHERE awe_id = ?").get(lock.founderAweId) as { alias: string } | undefined)
+      : founderRow;
+    const effectivelyLocked = Boolean(lock) || Boolean(founderRow);
+
     res.json({
-      isFounder: req.authUser!.role === "founder",
-      needsFounderClaim: !envConfigured && !storedHash && founderCount === 0,
+      isFounder: req.authUser!.role === "founder" && (!lock || lock.founderAweId === req.authUser!.aweId),
+      needsFounderClaim: !effectivelyLocked && !envConfigured && !storedHash,
+      founderLocked: effectivelyLocked,
+      lockedFounderAweId: lock?.founderAweId ?? founderRow?.awe_id ?? null,
+      lockedFounderAlias: lockedIdentity?.alias ?? null,
+      lockedAt: lock?.lockedAt ?? null,
       envPasscodeConfigured: envConfigured
     });
   });
 
-  // One-time atomic Founder setup when AWENET_FOUNDER_PASSCODE is unset
+  // Permanent one-time Founder lock (cannot be overwritten, stolen, or reassigned)
+  app.post("/api/admin/lock-founder", requireAuth, requireFounder, (req, res) => {
+    const existing = getFounderLock();
+    if (existing) {
+      if (existing.founderAweId !== req.authUser!.aweId) {
+        res.status(403).json({
+          error: "founder_locked",
+          message: "Founder Admin is already permanently locked to another AWE-ID."
+        });
+        return;
+      }
+      res.json({ ok: true, locked: true, lock: existing });
+      return;
+    }
+    const lock = { founderAweId: req.authUser!.aweId, lockedAt: Date.now(), immutable: true as const };
+    store.setConfig("founder_lock", lock, req.authUser!.aweId);
+    store.audit(req.authUser!.aweId, "founder.permanently_locked", "identity", req.authUser!.aweId, lock);
+    res.json({ ok: true, locked: true, lock });
+  });
+
+  // Zero-loss SQLite snapshots (Founder only)
+  app.get("/api/admin/backups", requireAuth, requireFounder, (_req, res) => {
+    res.json({
+      schemaVersion: store.schemaVersion,
+      backups: store.listBackups()
+    });
+  });
+
+  app.post("/api/admin/backups", requireAuth, requireFounder, (req, res) => {
+    try {
+      const label = typeof req.body?.label === "string" ? req.body.label : "manual";
+      const snap = store.createBackup(label);
+      store.audit(req.authUser!.aweId, "admin.backup_created", "database", snap.name, { sizeBytes: snap.sizeBytes });
+      res.status(201).json({ ok: true, backup: snap });
+    } catch (err) {
+      res.status(500).json({ error: "backup_failed", message: err instanceof Error ? err.message : "Could not create backup." });
+    }
+  });
+
+  app.get("/api/admin/backups/:name/download", requireAuth, requireFounder, (req, res) => {
+    const fileName = String(req.params.name);
+    const resolved = store.getBackupPath(fileName);
+    if (!resolved) {
+      res.status(404).json({ error: "not_found", message: "Backup snapshot not found." });
+      return;
+    }
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.sendFile(resolved);
+  });
+
+  // One-time atomic Founder setup & permanent lock to the claiming AWE-ID
   app.post("/api/admin/claim-founder", requireAuth, authLimiter, (req, res) => {
     const parsed = z.object({ passcode: z.string().min(8).max(128) }).safeParse(req.body);
     if (!parsed.success) {
@@ -2068,42 +2744,89 @@ export function createAwenetServer(opts?: {
       return;
     }
 
+    const existingLock = getFounderLock();
+    if (existingLock && existingLock.founderAweId !== req.authUser!.aweId) {
+      res.status(403).json({
+        error: "founder_locked",
+        message: "Founder Admin is permanently locked to another AWE-ID. No additional admins can ever register or claim."
+      });
+      return;
+    }
+
+    const existingFounder = store.db
+      .prepare("SELECT awe_id FROM identities WHERE role = 'founder' LIMIT 1")
+      .get() as { awe_id: string } | undefined;
+    if (existingFounder && existingFounder.awe_id !== req.authUser!.aweId) {
+      res.status(403).json({
+        error: "founder_locked",
+        message: "Founder Admin is already claimed and sealed. Additional admins cannot register."
+      });
+      return;
+    }
+
     const envPasscode = (process.env.AWENET_FOUNDER_PASSCODE || "").trim();
     if (envPasscode) {
-      // If env passcode is configured, verify strictly against it (never allow overriding via claim)
       if (!timingSafeEqualString(parsed.data.passcode, envPasscode)) {
         res.status(403).json({ error: "invalid_passcode", message: "Invalid Founder passcode." });
         return;
       }
-      store.db.prepare("UPDATE identities SET role = 'founder', updated_at = ? WHERE awe_id = ?").run(Date.now(), req.authUser!.aweId);
-      store.audit(req.authUser!.aweId, "founder.verified_env", "identity", req.authUser!.aweId, {});
-      res.json({ ok: true, identity: getPublicIdentity(req.authUser!.aweId) });
+      const now = Date.now();
+      store.withTransaction(() => {
+        store.db.prepare("UPDATE identities SET role = 'founder', updated_at = ? WHERE awe_id = ?").run(now, req.authUser!.aweId);
+        if (!getFounderLock()) {
+          store.setConfig("founder_lock", { founderAweId: req.authUser!.aweId, lockedAt: now, immutable: true }, req.authUser!.aweId);
+        }
+        store.audit(req.authUser!.aweId, "founder.verified_and_locked_env", "identity", req.authUser!.aweId, {});
+      });
+      res.json({ ok: true, founderLocked: true, identity: getPublicIdentity(req.authUser!.aweId) });
       return;
     }
 
     const claimed = store.withTransaction(() => {
+      const lock = getFounderLock();
+      if (lock && lock.founderAweId !== req.authUser!.aweId) {
+        return { ok: false as const, reason: "founder_locked" as const };
+      }
+      const activeFounder = store.db
+        .prepare("SELECT awe_id FROM identities WHERE role = 'founder' LIMIT 1")
+        .get() as { awe_id: string } | undefined;
+      if (activeFounder && activeFounder.awe_id !== req.authUser!.aweId) {
+        return { ok: false as const, reason: "founder_locked" as const };
+      }
+
       const existingHash = getFounderHash();
+      const now = Date.now();
       if (existingHash) {
         if (!verifyPassword(parsed.data.passcode, existingHash)) {
           return { ok: false as const, reason: "invalid_passcode" as const };
         }
-        store.db.prepare("UPDATE identities SET role = 'founder', updated_at = ? WHERE awe_id = ?").run(Date.now(), req.authUser!.aweId);
-        store.audit(req.authUser!.aweId, "founder.unlocked", "identity", req.authUser!.aweId, {});
+        store.db.prepare("UPDATE identities SET role = 'founder', updated_at = ? WHERE awe_id = ?").run(now, req.authUser!.aweId);
+        if (!lock) {
+          store.setConfig("founder_lock", { founderAweId: req.authUser!.aweId, lockedAt: now, immutable: true }, req.authUser!.aweId);
+        }
+        store.audit(req.authUser!.aweId, "founder.unlocked_and_locked", "identity", req.authUser!.aweId, {});
         return { ok: true as const, firstClaim: false };
       }
 
       const hashed = hashPassword(parsed.data.passcode);
       store.setConfig("founder_passcode_hash", hashed, req.authUser!.aweId);
-      store.db.prepare("UPDATE identities SET role = 'founder', updated_at = ? WHERE awe_id = ?").run(Date.now(), req.authUser!.aweId);
-      store.audit(req.authUser!.aweId, "founder.claimed_initial", "identity", req.authUser!.aweId, {});
+      store.setConfig("founder_lock", { founderAweId: req.authUser!.aweId, lockedAt: now, immutable: true }, req.authUser!.aweId);
+      store.db.prepare("UPDATE identities SET role = 'founder', updated_at = ? WHERE awe_id = ?").run(now, req.authUser!.aweId);
+      store.audit(req.authUser!.aweId, "founder.claimed_and_locked", "identity", req.authUser!.aweId, {});
       return { ok: true as const, firstClaim: true };
     });
 
     if (!claimed.ok) {
-      res.status(403).json({ error: claimed.reason, message: "Founder passphrase is incorrect." });
+      res.status(403).json({
+        error: claimed.reason,
+        message:
+          claimed.reason === "founder_locked"
+            ? "Founder Admin is permanently locked. No other identity can become Admin."
+            : "Founder passphrase is incorrect."
+      });
       return;
     }
-    res.json({ ok: true, firstClaim: claimed.firstClaim, identity: getPublicIdentity(req.authUser!.aweId) });
+    res.json({ ok: true, firstClaim: claimed.firstClaim, founderLocked: true, identity: getPublicIdentity(req.authUser!.aweId) });
   });
 
   app.get("/api/admin/overview", requireAuth, requireFounder, (_req, res) => {
@@ -2189,6 +2912,11 @@ export function createAwenetServer(opts?: {
       return;
     }
     const targetId = String(req.params.aweId);
+    const lock = getFounderLock();
+    if (lock && targetId === lock.founderAweId && parsed.data.status === "suspended") {
+      res.status(403).json({ error: "founder_immutable", message: "The permanently locked Founder cannot be suspended." });
+      return;
+    }
     if (targetId === req.authUser!.aweId && parsed.data.status === "suspended") {
       res.status(400).json({ error: "self_suspend", message: "Founder cannot suspend their own account." });
       return;
@@ -2234,9 +2962,11 @@ export function createAwenetServer(opts?: {
     });
   });
 
-  // Extended ecosystem routes (.netskl/passcode/passkey, browser probe, teams, marketplace, bounties, ONEBANK rates, rules, staff, Founder AI)
+  // Extended ecosystem routes (.netskl/passcode/passkey, browser probe, teams, marketplace, bounties, ONEBANK rates, rules, staff)
   registerExtras(app, store, hub, requireAuth, requireFounder);
-  // Turn 7 ecosystem routes (UID, AWENET-only TLDs, file-upload publish, replication/healing, Node->DC->DGroup->Center, Cloud metering, WORKS escrow)
+  // Expanded Admin Command Center & Persistent Founder Private AI
+  registerAdminCommandCenter(app, store, hub, requireAuth, requireFounder);
+  // Ecosystem routes (UID, AWENET-only TLDs, file-upload publish, replication/healing, Node->DC->DGroup->Center, Cloud metering, WORKS escrow)
   registerEcosystem(app, store, hub, requireAuth, requireFounder);
 
   // Unknown API routes return 404 JSON

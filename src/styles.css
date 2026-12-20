@@ -74,6 +74,7 @@ body,
 
 :root[data-theme="light"] .bg-\[\#0D141D\],
 :root[data-theme="light"] .bg-\[\#0D141D\]\/95,
+:root[data-theme="light"] .bg-\[\#0E1520\],
 :root[data-theme="light"] .bg-\[\#0F1722\] {
   background-color: #FAF4F2 !important;
 }
@@ -82,6 +83,7 @@ body,
 :root[data-theme="light"] .bg-\[\#111A26\],
 :root[data-theme="light"] .bg-\[\#121C29\],
 :root[data-theme="light"] .bg-\[\#131C28\],
+:root[data-theme="light"] .bg-\[\#131C28\]\/70,
 :root[data-theme="light"] .bg-\[\#14202F\] {
   background-color: #FFFFFF !important;
 }
@@ -96,6 +98,7 @@ body,
 
 :root[data-theme="light"] .border-\[\#182433\],
 :root[data-theme="light"] .border-\[\#1B2838\],
+:root[data-theme="light"] .border-\[\#1E2C3D\],
 :root[data-theme="light"] .border-\[\#223042\],
 :root[data-theme="light"] .border-\[\#243245\],
 :root[data-theme="light"] .border-\[\#28384D\],
@@ -145,6 +148,7 @@ body,
 }
 
 :root[data-theme="light"] .hover\:bg-\[\#131C28\]:hover,
+:root[data-theme="light"] .hover\:bg-\[\#141E2B\]:hover,
 :root[data-theme="light"] .hover\:bg-\[\#192434\]:hover,
 :root[data-theme="light"] .hover\:bg-\[\#1A2636\]:hover {
   background-color: #F4E9EB !important;

@@ -38,13 +38,13 @@ export default defineConfig({
     tailwindcss(),
     catalogApi,
     VitePWA({
-      registerType: "autoUpdate",
+      registerType: "prompt",
       includeAssets: ["awenet.svg", "apple-touch-icon.png", "pwa-192x192.png", "pwa-512x512.png", "pwa-maskable-512x512.png"],
       manifest: {
         id: "/",
-        name: "AWENET",
+        name: "AWENET 1.0",
         short_name: "AWENET",
-        description: "AWENET — Full decentralized ecosystem in an installable app; minimal browser and chat on web.",
+        description: "AWENET 1.0 — Decentralized ecosystem with multi-server files, built-in docs & slides, private browser, and signed chat.",
         lang: "en",
         start_url: "/",
         scope: "/",

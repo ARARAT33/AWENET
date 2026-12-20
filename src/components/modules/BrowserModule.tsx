@@ -376,21 +376,15 @@ export function BrowserModule() {
           onSubmit={handleNavigate}
           className="mx-auto flex w-full max-w-[600px] items-center gap-2 rounded-full border border-[#223042] bg-[#111924] py-1.5 pl-2.5 pr-2 shadow-[0_6px_24px_-10px_rgba(0,0,0,0.22)] focus-within:border-[#DFC07A]/60 transition-colors"
         >
-          {isStandalone ? (
-            <button
-              type="button"
-              onClick={() => setActiveModule("developer")}
-              title="Publish a site or app"
-              aria-label="Publish site or app"
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#8FA2B7] hover:bg-[#192434] hover:text-[#ECF1F7] transition-colors"
-            >
-              <Plus className="h-5 w-5" />
-            </button>
-          ) : (
-            <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center text-[#8FA2B7]">
-              <Globe className="h-4 w-4" />
-            </span>
-          )}
+          <button
+            type="button"
+            onClick={() => setActiveModule("developer")}
+            title="Publish a site or app"
+            aria-label="Publish site or app"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#8FA2B7] hover:bg-[#192434] hover:text-[#ECF1F7] transition-colors"
+          >
+            <Plus className="h-5 w-5" />
+          </button>
           <input
             value={address}
             onChange={e => {
@@ -416,57 +410,40 @@ export function BrowserModule() {
           </p>
         )}
 
-        {/* Action pills: full ecosystem in installed PWA, single calm Install CTA on Web */}
-        {isStandalone ? (
-          <div className="mx-auto flex w-full max-w-[600px] flex-wrap items-center justify-center gap-3 pt-1">
-            {[
-              { id: "works" as const, label: "WORKS Tasks", icon: Hammer },
-              { id: "cloud" as const, label: "AWENET Cloud", icon: Cloud },
-              { id: "meshnet" as const, label: "Mesh & IPFS", icon: Network }
-            ].map(action => {
-              const Icon = action.icon;
-              return (
-                <button
-                  key={action.id}
-                  type="button"
-                  onClick={() => setActiveModule(action.id)}
-                  className="flex min-w-[152px] flex-1 sm:flex-none items-center justify-center gap-2.5 rounded-2xl bg-[#192434] px-5 py-3 text-[13px] font-medium text-[#ECF1F7] hover:opacity-90 transition-opacity whitespace-nowrap"
-                >
-                  <Icon className="h-4 w-4 text-[#DFC07A] shrink-0" />
-                  <span>{action.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="flex flex-col items-center gap-2 pt-1">
-            <PWAInstallButton
-              label="Install AWENET App (PWA)"
-              className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#192434] px-6 py-3 text-[13px] font-medium text-[#ECF1F7] hover:opacity-90 transition-opacity whitespace-nowrap"
-            />
-            <p className="text-[11.5px] text-[#7E92A8]">
-              Web keeps things minimal. Install the app for the full ecosystem.
-            </p>
-          </div>
-        )}
+        {/* Action buttons: identical across Web, PWA & Desktop */}
+        <div className="mx-auto flex w-full max-w-[640px] flex-wrap items-center justify-center gap-3 pt-1">
+          {[
+            { id: "works" as const, label: "WORKS Tasks", icon: Hammer },
+            { id: "cloud" as const, label: "Decontrol Cloud", icon: Cloud },
+            { id: "meshnet" as const, label: "Mesh & IPFS", icon: Network },
+            { id: "governance" as const, label: "Admin Dash", icon: UserCircle2 }
+          ].map(action => {
+            const Icon = action.icon;
+            return (
+              <button
+                key={action.id}
+                type="button"
+                onClick={() => setActiveModule(action.id)}
+                className="flex min-w-[140px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-2xl bg-[#192434] px-4 py-3 text-[13px] font-medium text-[#ECF1F7] hover:opacity-90 transition-opacity whitespace-nowrap"
+              >
+                <Icon className="h-4 w-4 text-[#DFC07A] shrink-0" />
+                <span>{action.label}</span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Circular icon shortcuts */}
       <div className="flex flex-wrap items-start justify-center gap-6 sm:gap-8 pt-2">
-        {(isStandalone
-          ? [
-              { id: "messenger" as const, label: "Chats", icon: MessageCircle, badge: unread > 0 ? String(unread) : "" },
-              { id: "marketplace" as const, label: "Store", icon: Store, badge: "" },
-              { id: "storage" as const, label: "Vault", icon: FolderLock, badge: "" },
-              { id: "onebank" as const, label: "Wallet", icon: Wallet, badge: "" },
-              { id: "appstore" as const, label: "Apps", icon: ShoppingBag, badge: "" },
-              { id: "developer" as const, label: "Publish", icon: Plus, badge: "" }
-            ]
-          : [
-              { id: "messenger" as const, label: "Chats", icon: MessageCircle, badge: unread > 0 ? String(unread) : "" },
-              { id: "aweid" as const, label: "Profile", icon: UserCircle2, badge: "" }
-            ]
-        ).map(tile => {
+        {[
+          { id: "messenger" as const, label: "Chats", icon: MessageCircle, badge: unread > 0 ? String(unread) : "" },
+          { id: "marketplace" as const, label: "Store", icon: Store, badge: "" },
+          { id: "storage" as const, label: "Vault", icon: FolderLock, badge: "" },
+          { id: "onebank" as const, label: "Wallet", icon: Wallet, badge: "" },
+          { id: "appstore" as const, label: "Apps", icon: ShoppingBag, badge: "" },
+          { id: "developer" as const, label: "Publish", icon: Plus, badge: "" }
+        ].map(tile => {
           const Icon = tile.icon;
           return (
             <button

@@ -8,15 +8,19 @@ import {
   Code2,
   Copy,
   Cpu,
+  Download,
   FolderLock,
   Globe,
   Hammer,
   KeyRound,
+  Lock,
   LogOut,
+  Megaphone,
   Menu,
   MessageCircle,
   Moon,
   Network,
+  RefreshCw,
   Search,
   Shield,
   ShoppingBag,
@@ -28,9 +32,8 @@ import {
   X
 } from "lucide-react";
 import { useAwenet } from "../context/AwenetContext";
-import { shortId } from "../core/crypto";
+import { shortId, triggerFileDownload } from "../core/crypto";
 import { OfflineIndicator, PWAInstallButton } from "./PWAInstallButton";
-import { usePWAInstall } from "../hooks/usePWAInstall";
 import type { ModuleId } from "../types/awenet";
 
 export interface NavItem {
@@ -48,24 +51,22 @@ export const EVERYDAY_NAV: NavItem[] = [
   { id: "cloud", label: "Cloud", group: "main", icon: Cloud, summary: "Compute, DB, buckets & billing" },
   { id: "meshnet", label: "Mesh / IPFS", group: "main", icon: Network, summary: "Replicas, Data Centers & Centers" },
   { id: "marketplace", label: "Store", group: "main", icon: Store, summary: "Buy & sell with ONECOIN" },
-  { id: "storage", label: "Vault", group: "main", icon: FolderLock, summary: "Personal files & storage" },
+  { id: "storage", label: "Files", group: "main", icon: FolderLock, summary: "Multi-server distributed files & vault" },
   { id: "onebank", label: "Wallet", group: "main", icon: Wallet, summary: "Balance & simple transfers" },
   { id: "appstore", label: "Apps", group: "main", icon: ShoppingBag, summary: "Discover & install apps" },
-  { id: "awework", label: "Notes", group: "main", icon: Briefcase, summary: "Documents & tasks" },
-  { id: "aweid", label: "Profile", group: "main", icon: UserCircle2, summary: "UID, .netskl & passkeys" }
+  { id: "awework", label: "Office & Docs", group: "main", icon: Briefcase, summary: "Documents, slides, sheets & tasks" },
+  { id: "aweid", label: "Profile", group: "main", icon: UserCircle2, summary: "UID, .netskl, passcode & passkeys" }
 ];
 
 export const ADVANCED_NAV: NavItem[] = [
+  { id: "governance", label: "Admin Dash", group: "tools", icon: Shield, summary: "Founder Lock, Backups, ONEBANK & AI" },
   { id: "overview", label: "System", group: "tools", icon: Activity, summary: "Backend health & audit trail" },
   { id: "twonode", label: "Node Dash", group: "tools", icon: Cpu, summary: "Network resources & node hosting" },
   { id: "nodesmap", label: "NODESMAP", group: "tools", icon: Network, summary: "Registered topology map" },
-  { id: "developer", label: "Developer Dash", group: "tools", icon: Code2, summary: "Publish sites, apps & teams" },
-  { id: "governance", label: "Admin Dash", group: "tools", icon: Shield, summary: "Bounties, ONEBANK, Rules & AI" }
+  { id: "developer", label: "Developer Dash", group: "tools", icon: Code2, summary: "Publish sites, apps & teams" }
 ];
 
-export const WEB_MINIMAL_IDS: ModuleId[] = ["browser", "messenger", "aweid"];
-const MOBILE_TABS_PWA: ModuleId[] = ["browser", "messenger", "works", "cloud", "aweid"];
-const MOBILE_TABS_WEB: ModuleId[] = ["browser", "messenger", "aweid"];
+const MOBILE_TABS: ModuleId[] = ["browser", "messenger", "works", "cloud", "aweid"];
 
 export function Shell({ children }: { children: React.ReactNode }) {
   const {
@@ -74,8 +75,14 @@ export function Shell({ children }: { children: React.ReactNode }) {
     advancedMode,
     setAdvancedMode,
     identity,
+    adminStatus,
+    founderBroadcasts,
+    dismissBroadcast,
     authFactors,
     channels,
+    appLocked,
+    lockApp,
+    unlockApp,
     logout,
     toast,
     balance,
@@ -88,16 +95,31 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [jumpQuery, setJumpQuery] = useState("");
   const [copiedSecret, setCopiedSecret] = useState(false);
+  const [unlockPasscode, setUnlockPasscode] = useState("");
+  const [unlockError, setUnlockError] = useState("");
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const [swUpdateFn, setSwUpdateFn] = useState<(() => void) | null>(null);
 
-  const { isStandalone } = usePWAInstall();
   const totalUnread = channels.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
-  const isStaff = Boolean(authFactors?.staffRole && authFactors.staffRole.permissions.length > 0);
-  const visibleEverydayNav = isStandalone
-    ? EVERYDAY_NAV
-    : EVERYDAY_NAV.filter(n => WEB_MINIMAL_IDS.includes(n.id));
-  const showTools = isStandalone && (advancedMode || identity?.role === "founder" || isStaff);
-  const allVisibleNav = showTools ? [...visibleEverydayNav, ...ADVANCED_NAV] : visibleEverydayNav;
-  const mobileTabs = isStandalone ? MOBILE_TABS_PWA : MOBILE_TABS_WEB;
+  const canSeeAdminUi = Boolean(adminStatus?.isFounder || !adminStatus?.founderLocked);
+  const visibleEverydayNav = EVERYDAY_NAV;
+  const visibleAdvancedNav = ADVANCED_NAV.map(item =>
+    item.id === "governance" && !canSeeAdminUi
+      ? { ...item, label: "Governance", summary: "Network economy, rules & proposals" }
+      : item
+  );
+  const showTools = advancedMode;
+  const allVisibleNav = [...EVERYDAY_NAV, ...visibleAdvancedNav];
+  const mobileTabs = MOBILE_TABS;
+
+  useEffect(() => {
+    const onSwUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ apply?: () => void }>).detail;
+      if (detail?.apply) setSwUpdateFn(() => detail.apply!);
+    };
+    window.addEventListener("awenet:sw-update", onSwUpdate);
+    return () => window.removeEventListener("awenet:sw-update", onSwUpdate);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -114,7 +136,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const currentNav = [...EVERYDAY_NAV, ...ADVANCED_NAV].find(n => n.id === activeModule) ?? EVERYDAY_NAV[0];
+  const currentNav = allVisibleNav.find(n => n.id === activeModule) ?? EVERYDAY_NAV[0];
   const filteredJump = allVisibleNav.filter(
     n =>
       n.label.toLowerCase().includes(jumpQuery.toLowerCase()) ||
@@ -141,7 +163,10 @@ export function Shell({ children }: { children: React.ReactNode }) {
             referrerPolicy="no-referrer"
             className="h-8 w-8 rounded-lg border border-[#28384D]"
           />
-          <span className="font-display text-base font-bold tracking-[0.14em] text-[#F3F7FC]">AWENET</span>
+          <span className="flex items-baseline gap-1.5">
+            <span className="font-display text-base font-bold tracking-[0.14em] text-[#F3F7FC]">AWENET</span>
+            <span className="font-mono text-[10.5px] font-semibold text-[#DFC07A]">1.0</span>
+          </span>
         </button>
         <button
           type="button"
@@ -190,29 +215,30 @@ export function Shell({ children }: { children: React.ReactNode }) {
               Dashboards &amp; Tools
             </div>
             <nav className="space-y-0.5" aria-label="Advanced tools">
-              {ADVANCED_NAV.map(item => {
-                if (!advancedMode && (identity?.role === "founder" || isStaff) && item.id !== "governance") {
-                  return null;
-                }
+              {visibleAdvancedNav.map(item => {
                 const Icon = item.icon;
                 const active = activeModule === item.id;
-                const label =
-                  item.id === "governance" && identity?.role !== "founder" && !isStaff
-                    ? "Community"
-                    : item.label;
+                const isAdminItem = item.id === "governance" && canSeeAdminUi;
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => selectNav(item.id)}
-                    className={`flex w-full items-center gap-3 rounded-xl px-3 py-2 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                       active
                         ? "bg-[#182433] text-[#DFC07A]"
-                        : "text-[#8FA2B7] hover:bg-[#131C28] hover:text-[#ECF1F7]"
+                        : isAdminItem
+                          ? "border border-[#DFC07A]/25 bg-[#131C28]/70 text-[#DFC07A] hover:bg-[#182433]"
+                          : "text-[#8FA2B7] hover:bg-[#131C28] hover:text-[#ECF1F7]"
                     }`}
                   >
-                    <Icon className="h-4 w-4 shrink-0" />
-                    <span className="truncate">{label}</span>
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {isAdminItem && adminStatus?.founderLocked && (
+                      <Lock className="h-3 w-3 shrink-0 text-[#4EC49F]" />
+                    )}
                   </button>
                 );
               })}
@@ -247,26 +273,32 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </span>
         </button>
 
-        <div className="flex items-center justify-between px-2 text-[11px] text-[#7E92A8]">
-          {isStandalone ? (
-            <button
-              type="button"
-              onClick={() => setAdvancedMode(!advancedMode)}
-              className="inline-flex items-center gap-1 hover:text-[#DFC07A] transition-colors"
-            >
-              <SlidersHorizontal className="h-3 w-3" />
-              <span>{advancedMode ? "Hide tools" : "Tools"}</span>
-            </button>
-          ) : (
-            <span className="text-[10.5px] text-[#7E92A8]">Web · Minimal</span>
-          )}
+        <div className="flex items-center justify-between gap-2 px-2 text-[11px] text-[#7E92A8]">
+          <button
+            type="button"
+            onClick={() => setAdvancedMode(!advancedMode)}
+            className="inline-flex items-center gap-1 hover:text-[#DFC07A] transition-colors"
+            title="Toggle Dashboards section"
+          >
+            <SlidersHorizontal className="h-3 w-3" />
+            <span>{advancedMode ? "Hide" : "Tools"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={lockApp}
+            className="inline-flex items-center gap-1 hover:text-[#DFC07A] transition-colors"
+            title={authFactors?.hasPasscode ? "Lock screen with passcode" : "Set passcode to enable Lock Screen"}
+          >
+            <Lock className="h-3 w-3" />
+            <span>Lock</span>
+          </button>
           <button
             type="button"
             onClick={() => void logout()}
             className="inline-flex items-center gap-1 hover:text-[#ECF1F7] transition-colors"
           >
             <LogOut className="h-3 w-3" />
-            <span>Sign out</span>
+            <span>Exit</span>
           </button>
         </div>
       </div>
@@ -312,7 +344,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         )}
       </AnimatePresence>
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col overflow-x-hidden">
         {!isMessenger && (
           <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-[#182433] bg-[#0A0F16]/90 px-4 backdrop-blur-md lg:px-7">
             <div className="flex items-center gap-3 min-w-0">
@@ -328,6 +360,25 @@ export function Shell({ children }: { children: React.ReactNode }) {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {canSeeAdminUi && (
+                <button
+                  type="button"
+                  onClick={() => selectNav("governance")}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#DFC07A]/40 bg-[#111924] px-3 py-1.5 text-xs font-medium text-[#DFC07A] hover:bg-[#192434] transition-colors whitespace-nowrap"
+                >
+                  <Shield className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Admin</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={lockApp}
+                title="Lock screen"
+                aria-label="Lock screen"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#223042] bg-[#111924] text-[#8FA2B7] hover:text-[#DFC07A] transition-colors"
+              >
+                <Lock className="h-3.5 w-3.5" />
+              </button>
               <button
                 type="button"
                 onClick={toggleTheme}
@@ -353,6 +404,66 @@ export function Shell({ children }: { children: React.ReactNode }) {
               </div>
             </div>
           </header>
+        )}
+
+        {/* Non-destructive Safe PWA Update Banner */}
+        {swUpdateFn && (
+          <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#4EC49F]/40 bg-[#111924] px-4 py-2.5 text-xs lg:mx-8">
+            <div className="flex items-center gap-2 text-[#ECF1F7]">
+              <RefreshCw className="h-4 w-4 text-[#4EC49F] shrink-0" />
+              <span>A new AWENET version is ready. All database records, keys, and settings stay preserved.</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSwUpdateFn(null)}
+                className="rounded-lg px-2.5 py-1 text-[#8FA2B7] hover:text-[#ECF1F7]"
+              >
+                Later
+              </button>
+              <button
+                type="button"
+                onClick={() => swUpdateFn()}
+                className="rounded-lg bg-[#4EC49F] px-3 py-1 font-semibold text-[#081216]"
+              >
+                Update Safely
+              </button>
+            </div>
+          </div>
+        )}
+
+        {founderBroadcasts.length > 0 && !isMessenger && (
+          <div className="mx-4 mt-3 space-y-2 lg:mx-8">
+            {founderBroadcasts.slice(0, 2).map(b => (
+              <div
+                key={b.id}
+                role="status"
+                className={`flex items-start justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs ${
+                  b.severity === "critical"
+                    ? "border-rose-500/45 bg-rose-500/10 text-rose-200"
+                    : b.severity === "warning"
+                      ? "border-amber-500/45 bg-amber-500/10 text-amber-200"
+                      : "border-[#DFC07A]/40 bg-[#111924] text-[#ECF1F7]"
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Megaphone className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#DFC07A]" />
+                  <div className="min-w-0">
+                    <span className="font-semibold">{b.title}:</span>{" "}
+                    <span className="opacity-90">{b.message}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => dismissBroadcast(b.id)}
+                  aria-label="Dismiss broadcast"
+                  className="shrink-0 opacity-70 hover:opacity-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
         )}
 
         <main
@@ -447,16 +558,26 @@ export function Shell({ children }: { children: React.ReactNode }) {
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setCopiedSecret(false);
-                  clearLastNetsklBackup();
-                }}
-                className="w-full rounded-xl bg-[#DFC07A] py-2.5 text-sm font-semibold text-[#111821] hover:bg-[#EBD296]"
-              >
-                I Saved My Keyfile &amp; Secret
-              </button>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={() => triggerFileDownload(lastNetsklBackup.content, lastNetsklBackup.filename, "application/octet-stream")}
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl border border-[#2B3C52] bg-[#0D141D] py-2.5 text-xs font-semibold text-[#ECF1F7] hover:border-[#DFC07A]/60"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download .netskl Again
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCopiedSecret(false);
+                    clearLastNetsklBackup();
+                  }}
+                  className="flex-1 rounded-xl bg-[#DFC07A] py-2.5 text-xs font-semibold text-[#111821] hover:bg-[#EBD296]"
+                >
+                  I Saved File &amp; Secret
+                </button>
+              </div>
             </motion.div>
           </div>
         )}
@@ -510,6 +631,66 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </AnimatePresence>
 
       <OfflineIndicator />
+
+      {/* Passcode Lock Screen Overlay (keeps session & unsaved data intact) */}
+      <AnimatePresence>
+        {appLocked && (
+          <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[#0A0F16]/95 backdrop-blur-md p-4">
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              onSubmit={async e => {
+                e.preventDefault();
+                setUnlockError("");
+                setUnlockBusy(true);
+                try {
+                  await unlockApp(unlockPasscode);
+                  setUnlockPasscode("");
+                } catch (err) {
+                  setUnlockError(err instanceof Error ? err.message : "Incorrect passcode.");
+                } finally {
+                  setUnlockBusy(false);
+                }
+              }}
+              className="w-full max-w-sm rounded-2xl border border-[#2B3C52] bg-[#111924] p-7 text-center space-y-4"
+            >
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#DFC07A]/15 text-[#DFC07A]">
+                <Lock className="h-6 w-6" />
+              </div>
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#F3F7FC]">Screen Locked</h2>
+                <p className="mt-1 text-xs text-[#8FA2B7]">
+                  {identity?.alias || "Operator"} · enter your passcode to resume right where you left off.
+                </p>
+              </div>
+              <input
+                type="password"
+                autoFocus
+                value={unlockPasscode}
+                onChange={e => setUnlockPasscode(e.target.value)}
+                placeholder="Enter passcode"
+                className="w-full rounded-xl border border-[#2A3A4F] bg-[#0A0F16] px-4 py-2.5 text-center text-sm text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
+              />
+              {unlockError && <p className="text-xs text-rose-400">{unlockError}</p>}
+              <button
+                type="submit"
+                disabled={unlockBusy}
+                className="w-full rounded-xl bg-[#DFC07A] py-2.5 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-50"
+              >
+                {unlockBusy ? "Verifying…" : "Unlock AWENET"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void logout()}
+                className="text-[11px] text-[#7E92A8] hover:text-[#ECF1F7]"
+              >
+                Sign out completely instead
+              </button>
+            </motion.form>
+          </div>
+        )}
+      </AnimatePresence>
 
       <AnimatePresence>
         {toast && (

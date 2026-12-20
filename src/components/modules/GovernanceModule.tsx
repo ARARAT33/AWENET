@@ -1,24 +1,39 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Activity,
   Award,
   BookOpen,
   Bot,
   Check,
+  Cloud,
   Coins,
+  Database,
+  Download,
+  FileDown,
+  Globe,
+  HardDrive,
   Lock,
+  Megaphone,
+  MessageSquare,
   Palette,
+  RefreshCw,
   Send,
   Server,
   Shield,
   ShieldCheck,
+  Store,
   Trash2,
   UserCheck,
+  Users,
   Vote,
   X
 } from "lucide-react";
 import { useAwenet, type ServerProposal } from "../../context/AwenetContext";
-import { apiRequest } from "../../core/api";
+import { apiRequest, getSessionToken } from "../../core/api";
 import { shortId } from "../../core/crypto";
+import { AdminFounderChatbot } from "../admin/AdminFounderChatbot";
+import { AdminUserInspector } from "../admin/AdminUserInspector";
+import type { CommandCenterPayload } from "../admin/AdminTypes";
 
 interface BountySubmission {
   id: string;
@@ -76,13 +91,31 @@ interface StaffEntry {
   appointedAt: number;
 }
 
-type DashTab = "bounties" | "economy" | "rules" | "proposals" | "onebank" | "nodes" | "appearance" | "staff" | "ai";
+interface BackupItem {
+  name: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+interface PersistenceInfo {
+  schemaVersion: number;
+  dbEngine: string;
+  integrityOk: boolean;
+  backupCount: number;
+  latestBackupAt: number | null;
+  founderLocked: boolean;
+  zeroLossMigrations: boolean;
+}
+
+type FounderTab = "overview" | "users" | "treasury" | "network" | "moderation" | "broadcasts" | "security" | "ai";
+type CommunityTab = "bounties" | "economy" | "rules" | "proposals" | "nodes" | "backups";
 
 export function GovernanceModule() {
   const {
     adminStatus,
     adminOverview,
     claimOrUnlockFounder,
+    lockFounderForever,
     updateProtocolConfig,
     moderateUser,
     moderateApp,
@@ -92,17 +125,28 @@ export function GovernanceModule() {
     voteProposal,
     nodes,
     refreshNodes,
+    refreshBroadcasts,
     directory,
     appearance,
     builtinApps,
     refreshAppearance,
-    authFactors,
     refreshAuthFactors,
     auditLogs,
+    refreshAll,
     notify
   } = useAwenet();
 
-  const [tab, setTab] = useState<DashTab>("bounties");
+  const isFounder = Boolean(adminStatus?.isFounder);
+  const canBounties = isFounder;
+  const canNodes = isFounder;
+  const canRules = isFounder;
+
+  const [founderTab, setFounderTab] = useState<FounderTab>("overview");
+  const [communityTab, setCommunityTab] = useState<CommunityTab>("bounties");
+
+  const [commandCenter, setCommandCenter] = useState<CommandCenterPayload | null>(null);
+  const [refreshingCC, setRefreshingCC] = useState(false);
+
   const [passcode, setPasscode] = useState("");
   const [unlocking, setUnlocking] = useState(false);
 
@@ -111,16 +155,8 @@ export function GovernanceModule() {
   const [rateDraft, setRateDraft] = useState<Record<string, string>>({});
   const [feeDraft, setFeeDraft] = useState("1.5");
   const [rules, setRules] = useState<NetworkRule[]>([]);
-  const [staffList, setStaffList] = useState<StaffEntry[]>([]);
-  const [availPerms, setAvailPerms] = useState<string[]>([
-    "manage_bounties",
-    "manage_nodes",
-    "manage_rules",
-    "manage_market",
-    "view_economy"
-  ]);
 
-  // Forms
+  // Proposals & Bounties forms
   const [propTitle, setPropTitle] = useState("");
   const [propSummary, setPropSummary] = useState("");
   const [propCat, setPropCat] = useState<ServerProposal["category"]>("Protocol");
@@ -131,9 +167,22 @@ export function GovernanceModule() {
   const [bntMaxWinners, setBntMaxWinners] = useState("1");
   const [proofDraft, setProofDraft] = useState<Record<string, string>>({});
 
+  // Treasury Grant form
+  const [grantRecipient, setGrantRecipient] = useState("");
+  const [grantAmount, setGrantAmount] = useState("5");
+  const [grantMemo, setGrantMemo] = useState("");
+  const [grantBusy, setGrantBusy] = useState(false);
+
+  // Rules & Broadcasts & Appearance forms
   const [ruleTitle, setRuleTitle] = useState("");
   const [ruleBody, setRuleBody] = useState("");
   const [ruleCat, setRuleCat] = useState("General");
+
+  const [brdTitle, setBrdTitle] = useState("");
+  const [brdMessage, setBrdMessage] = useState("");
+  const [brdSeverity, setBrdSeverity] = useState<"info" | "warning" | "critical">("info");
+  const [brdPin, setBrdPin] = useState(true);
+  const [brdBusy, setBrdBusy] = useState(false);
 
   const [themeDraft, setThemeDraft] = useState<"dark" | "light">(appearance.defaultTheme);
   const [taglineDraft, setTaglineDraft] = useState(appearance.tagline);
@@ -142,20 +191,11 @@ export function GovernanceModule() {
   const [biDesc, setBiDesc] = useState("");
   const [biTarget, setBiTarget] = useState("");
 
-  const [staffAweId, setStaffAweId] = useState("");
-  const [staffTitle, setStaffTitle] = useState("Moderator");
-  const [staffPerms, setStaffPerms] = useState<string[]>(["manage_bounties", "manage_rules"]);
-
-  // Founder-only Private AI
-  const [aiPrompt, setAiPrompt] = useState("");
-  const [aiBusy, setAiBusy] = useState(false);
-  const [aiMessages, setAiMessages] = useState<Array<{ role: "founder" | "ai"; text: string }>>([]);
-
-  const isFounder = Boolean(adminStatus?.isFounder);
-  const myStaffPerms = authFactors?.staffRole?.permissions || [];
-  const canBounties = isFounder || myStaffPerms.includes("manage_bounties");
-  const canNodes = isFounder || myStaffPerms.includes("manage_nodes");
-  const canRules = isFounder || myStaffPerms.includes("manage_rules");
+  // Audit Filter & Backups
+  const [auditFilter, setAuditFilter] = useState("");
+  const [persistence, setPersistence] = useState<PersistenceInfo | null>(null);
+  const [backups, setBackups] = useState<BackupItem[]>([]);
+  const [backupBusy, setBackupBusy] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
@@ -176,27 +216,62 @@ export function GovernanceModule() {
     }
   }, []);
 
-  const loadStaff = useCallback(async () => {
+  const loadCommandCenter = useCallback(async () => {
+    if (!isFounder) return;
+    setRefreshingCC(true);
+    try {
+      const cc = await apiRequest<CommandCenterPayload>("GET", "/api/admin/command-center");
+      setCommandCenter(cc);
+    } catch {
+      // ignore
+    } finally {
+      setRefreshingCC(false);
+    }
+  }, [isFounder]);
+
+  const loadBackups = useCallback(async () => {
+    try {
+      const p = await apiRequest<PersistenceInfo>("GET", "/api/system/persistence");
+      setPersistence(p);
+    } catch {
+      // ignore
+    }
     if (!isFounder) return;
     try {
-      const res = await apiRequest<{ availablePermissions: string[]; staff: StaffEntry[] }>("GET", "/api/admin/staff");
-      setStaffList(res.staff);
-      if (res.availablePermissions?.length) setAvailPerms(res.availablePermissions);
+      const b = await apiRequest<{ backups: BackupItem[] }>("GET", "/api/admin/backups");
+      setBackups(b.backups || []);
     } catch {
       // ignore
     }
   }, [isFounder]);
 
+  const refreshFounderAll = useCallback(async () => {
+    await Promise.all([loadData(), loadCommandCenter(), loadBackups(), refreshAll()]);
+  }, [loadBackups, loadCommandCenter, loadData, refreshAll]);
+
   useEffect(() => {
     void loadData();
-    void loadStaff();
-  }, [loadData, loadStaff]);
+    void loadBackups();
+    void loadCommandCenter();
+  }, [loadBackups, loadCommandCenter, loadData]);
 
   useEffect(() => {
     setThemeDraft(appearance.defaultTheme);
     setTaglineDraft(appearance.tagline);
     setAnnounceDraft(appearance.announcement);
   }, [appearance]);
+
+  const filteredAuditLogs = useMemo(() => {
+    const q = auditFilter.trim().toLowerCase();
+    if (!q) return auditLogs;
+    return auditLogs.filter(
+      l =>
+        l.action.toLowerCase().includes(q) ||
+        l.targetType.toLowerCase().includes(q) ||
+        l.targetId.toLowerCase().includes(q) ||
+        l.actorId.toLowerCase().includes(q)
+    );
+  }, [auditFilter, auditLogs]);
 
   const handleFounderAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -205,7 +280,7 @@ export function GovernanceModule() {
     try {
       await claimOrUnlockFounder(passcode.trim());
       setPasscode("");
-      await Promise.all([loadData(), loadStaff(), refreshAuthFactors()]);
+      await Promise.all([loadData(), loadBackups(), loadCommandCenter(), refreshAuthFactors()]);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Founder authorization rejected.");
     } finally {
@@ -225,10 +300,20 @@ export function GovernanceModule() {
       });
       setBntTitle("");
       setBntDesc("");
-      await loadData();
+      await Promise.all([loadData(), loadCommandCenter()]);
       notify("Bounty published.");
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to publish bounty.");
+    }
+  };
+
+  const handleToggleBountyStatus = async (bountyId: string, nextStatus: "open" | "closed") => {
+    try {
+      await apiRequest("PATCH", `/api/admin/bounties/${encodeURIComponent(bountyId)}`, { status: nextStatus });
+      await Promise.all([loadData(), loadCommandCenter()]);
+      notify(`Bounty ${nextStatus}.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to update bounty.");
     }
   };
 
@@ -248,7 +333,7 @@ export function GovernanceModule() {
   const handleReviewSubmission = async (subId: string, decision: "approved" | "rejected") => {
     try {
       await apiRequest("POST", `/api/admin/bounties/submissions/${encodeURIComponent(subId)}/review`, { decision });
-      await loadData();
+      await Promise.all([loadData(), loadCommandCenter()]);
       notify(decision === "approved" ? "Approved & ONECOIN paid from treasury." : "Submission rejected.");
     } catch (err) {
       notify(err instanceof Error ? err.message : "Review failed.");
@@ -263,17 +348,41 @@ export function GovernanceModule() {
       }));
       await apiRequest("PUT", "/api/admin/rates", { rates });
       await updateProtocolConfig({ marketplaceFeePercent: Math.max(0, Math.min(10, Number(feeDraft) || 0)) });
-      await loadData();
+      await Promise.all([loadData(), loadCommandCenter()]);
       notify("ONEBANK reference rates & fee % saved.");
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to update rates.");
     }
   };
 
+  const handleTreasuryGrant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const amt = Number(grantAmount);
+    if (!grantRecipient.trim() || !grantMemo.trim() || !(amt > 0)) {
+      return notify("Recipient, positive ONE amount, and memo are required.");
+    }
+    setGrantBusy(true);
+    try {
+      const res = await apiRequest<{ recipientAlias: string; amount: number }>("POST", "/api/admin/treasury/grant", {
+        toAweId: grantRecipient.trim(),
+        amount: amt,
+        memo: grantMemo.trim()
+      });
+      setGrantRecipient("");
+      setGrantMemo("");
+      await Promise.all([loadData(), loadCommandCenter(), refreshAll()]);
+      notify(`Dispatched ${res.amount} ONE treasury grant to ${res.recipientAlias}.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Treasury grant failed.");
+    } finally {
+      setGrantBusy(false);
+    }
+  };
+
   const handleModerateNode = async (nodeId: string, patch: { tier?: string; status?: "online" | "offline" }) => {
     try {
       await apiRequest("PATCH", `/api/admin/nodes/${encodeURIComponent(nodeId)}`, patch);
-      await refreshNodes();
+      await Promise.all([refreshNodes(), loadCommandCenter()]);
       notify(`Updated node ${nodeId}.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Node moderation failed.");
@@ -283,10 +392,32 @@ export function GovernanceModule() {
   const handleRemoveNode = async (nodeId: string) => {
     try {
       await apiRequest("DELETE", `/api/admin/nodes/${encodeURIComponent(nodeId)}`);
-      await refreshNodes();
+      await Promise.all([refreshNodes(), loadCommandCenter()]);
       notify(`Removed node ${nodeId}.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Could not remove node.");
+    }
+  };
+
+  const handleSendBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!brdTitle.trim() || !brdMessage.trim()) return;
+    setBrdBusy(true);
+    try {
+      await apiRequest("POST", "/api/admin/broadcasts", {
+        title: brdTitle.trim(),
+        message: brdMessage.trim(),
+        severity: brdSeverity,
+        pinBanner: brdPin
+      });
+      setBrdTitle("");
+      setBrdMessage("");
+      await Promise.all([loadCommandCenter(), refreshBroadcasts(), refreshAppearance()]);
+      notify("Global Founder broadcast dispatched.");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to send broadcast.");
+    } finally {
+      setBrdBusy(false);
     }
   };
 
@@ -357,52 +488,7 @@ export function GovernanceModule() {
     }
   };
 
-  const handleAppointStaff = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!staffAweId || staffPerms.length === 0) return notify("Select a user and at least one permission.");
-    try {
-      await apiRequest("POST", "/api/admin/staff", {
-        aweId: staffAweId,
-        title: staffTitle.trim() || "Staff",
-        permissions: staffPerms
-      });
-      setStaffAweId("");
-      await loadStaff();
-      notify("Staff helper appointed.");
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to appoint staff.");
-    }
-  };
-
-  const handleRemoveStaff = async (aweId: string) => {
-    try {
-      await apiRequest("DELETE", `/api/admin/staff/${encodeURIComponent(aweId)}`);
-      await loadStaff();
-      notify("Staff role revoked.");
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to revoke staff.");
-    }
-  };
-
-  const handleAskAi = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const prompt = aiPrompt.trim();
-    if (!prompt || aiBusy) return;
-    setAiPrompt("");
-    setAiMessages(prev => [...prev, { role: "founder", text: prompt }]);
-    setAiBusy(true);
-    try {
-      const res = await apiRequest<{ reply: string }>("POST", "/api/admin/ai", { prompt });
-      setAiMessages(prev => [...prev, { role: "ai", text: res.reply }]);
-    } catch (err) {
-      setAiMessages(prev => [
-        ...prev,
-        { role: "ai", text: err instanceof Error ? err.message : "Private AI service unavailable." }
-      ]);
-    } finally {
-      setAiBusy(false);
-    }
-  };
+  // Delegated staff disabled under Exclusive Single-Admin policy.
 
   const handleCreateProposal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -416,594 +502,1372 @@ export function GovernanceModule() {
     }
   };
 
-  const tabs: Array<{ id: DashTab; label: string; icon: React.ComponentType<{ className?: string }>; show: boolean }> = [
+  const downloadAuditExport = async () => {
+    try {
+      const token = getSessionToken();
+      const res = await fetch("/api/admin/audit/export", {
+        headers: token ? { authorization: `Bearer ${token}` } : undefined
+      });
+      if (!res.ok) throw new Error("Export failed.");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `awenet-audit-${Date.now()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      notify("Audit JSON exported.");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Export failed.");
+    }
+  };
+
+  const founderTabs: Array<{ id: FounderTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: "overview", label: "Command Overview", icon: Activity },
+    { id: "users", label: "Users & Sessions", icon: Users },
+    { id: "treasury", label: "ONEBANK & Bounties", icon: Coins },
+    { id: "network", label: "Nodes, Cloud & Sites", icon: Server },
+    { id: "moderation", label: "Apps, Store & Votes", icon: Store },
+    { id: "broadcasts", label: "Broadcasts & Rules", icon: Megaphone },
+    { id: "security", label: "Security, Audit & Backups", icon: Shield },
+    { id: "ai", label: "Founder AI Chatbot", icon: Bot }
+  ];
+
+  const communityTabs: Array<{ id: CommunityTab; label: string; icon: React.ComponentType<{ className?: string }>; show: boolean }> = [
     { id: "bounties", label: "Bounties", icon: Award, show: true },
     { id: "economy", label: "Economy", icon: Coins, show: true },
     { id: "rules", label: "Rules", icon: BookOpen, show: true },
     { id: "proposals", label: "Proposals", icon: Vote, show: true },
-    { id: "onebank", label: "ONEBANK", icon: Coins, show: isFounder },
-    { id: "nodes", label: "Nodes & Users", icon: Server, show: canNodes || isFounder },
-    { id: "appearance", label: "Appearance & Apps", icon: Palette, show: isFounder },
-    { id: "staff", label: "Staff", icon: UserCheck, show: isFounder },
-    { id: "ai", label: "Private AI", icon: Bot, show: isFounder }
+    { id: "nodes", label: "Nodes Moderation", icon: Server, show: canNodes },
+    { id: "backups", label: "Integrity & Backups", icon: Database, show: true }
   ];
+
+  const m = commandCenter?.metrics || null;
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-display text-2xl font-bold text-[#F3F7FC]">
-          {isFounder ? "Founder ADMIN Dash" : "Community & Governance"}
-        </h1>
-        <p className="mt-1 text-sm text-[#8FA2B7]">
-          Manage bounties, ONEBANK rates, node tiers, network rules, official built-in modules, delegated staff, and your private Founder AI.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-[#F3F7FC]">
+            {isFounder ? "Founder ADMIN Command Center" : "Community & Governance"}
+          </h1>
+          <p className="mt-1 text-sm text-[#8FA2B7]">
+            {isFounder
+              ? "Complete executive control over identities, active sessions, ONEBANK treasury, mesh nodes, Decontrol Cloud, sites, moderation, broadcasts, and private Gemini AI."
+              : "Network bounties, ONEBANK public economy, community rules, governance proposals, and persistence status."}
+          </p>
+        </div>
+        {isFounder && (
+          <button
+            type="button"
+            disabled={refreshingCC}
+            onClick={() => void refreshFounderAll()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3C52] bg-[#111924] px-3.5 py-2 text-xs font-medium text-[#ECF1F7] hover:border-[#DFC07A]/60 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshingCC ? "animate-spin" : ""}`} />
+            Refresh Telemetry
+          </button>
+        )}
       </div>
 
-      {/* Strict User Rights Boundary */}
+      {/* Strict User Rights Guarantee */}
       <div className="flex items-start gap-2.5 rounded-xl border border-[#4EC49F]/35 bg-[#111924] px-4 py-3 text-xs text-[#9EB0C3]">
         <ShieldCheck className="mt-0.5 h-4 w-4 text-[#4EC49F] shrink-0" />
         <span>
-          <strong className="text-[#ECF1F7]">User Rights Guarantee:</strong> Administrators and staff can never confiscate, freeze, deduct, or modify any user&apos;s personal ONECOIN wallet balance. Every fee and bounty payout flows strictly through transparent double-entry ledger entries.
+          <strong className="text-[#ECF1F7]">User Rights &amp; Immutability Guarantee:</strong> Admin access belongs exclusively to the single verified Founder (nobody else can become admin or staff). System IDs (AWE-ID, Fingerprint, Node/File/Account IDs) are permanently immutable — only <span className="font-mono text-[#ECF1F7]">UID</span> is user-editable — and no admin can confiscate any user&apos;s ONECOIN balance.
         </span>
       </div>
 
-      {/* Founder Unlock Bar */}
-      {!isFounder && (
+      {/* Permanent Founder Lock Status */}
+      {isFounder ? (
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#DFC07A]/35 bg-[#111924] px-4 py-3 text-xs">
+          <div className="flex items-center gap-2.5">
+            <Lock className="h-4 w-4 text-[#DFC07A] shrink-0" />
+            <div>
+              <div className="font-semibold text-[#F3F7FC]">
+                {adminStatus?.founderLocked
+                  ? "Founder Admin Permanently Locked · Ադմինը հաստատված է"
+                  : "Founder Lock Not Sealed Yet"}
+              </div>
+              <div className="text-[11px] text-[#8FA2B7] font-mono">
+                {adminStatus?.founderLocked
+                  ? `Immutable owner: ${adminStatus.lockedFounderAlias || "Founder"} (${adminStatus.lockedFounderAweId}) · SQLite trigger protected`
+                  : "Click Lock Forever to seal Admin ownership permanently to this AWE-ID."}
+              </div>
+            </div>
+          </div>
+          {!adminStatus?.founderLocked && (
+            <button
+              type="button"
+              onClick={() => void lockFounderForever()}
+              className="rounded-lg bg-[#DFC07A] px-3.5 py-1.5 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296]"
+            >
+              Lock Forever
+            </button>
+          )}
+        </section>
+      ) : (
         <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
             <Lock className="h-4 w-4 text-[#DFC07A]" />
-            <span>{adminStatus?.needsFounderClaim ? "First-Run Founder Claim" : "Unlock Founder ADMIN Dash"}</span>
+            <span>
+              {adminStatus?.founderLocked || adminStatus?.founderExists
+                ? "Founder Admin Is Permanently Locked"
+                : adminStatus?.needsFounderClaim
+                  ? "First-Run Founder Claim (Permanent)"
+                  : "Unlock Founder ADMIN Dash"}
+            </span>
           </div>
-          <form onSubmit={handleFounderAuth} className="flex flex-wrap gap-2 max-w-md">
-            <input
-              type="password"
-              value={passcode}
-              onChange={e => setPasscode(e.target.value)}
-              placeholder={adminStatus?.needsFounderClaim ? "Create Founder passcode…" : "Founder passcode…"}
-              className="flex-1 min-w-[180px] rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
-            />
-            <button
-              type="submit"
-              disabled={unlocking}
-              className="rounded-lg bg-[#DFC07A] px-4 py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-60"
-            >
-              {unlocking ? "Verifying…" : adminStatus?.needsFounderClaim ? "Claim Founder" : "Verify"}
-            </button>
-          </form>
+          {adminStatus?.founderLocked || adminStatus?.founderExists ? (
+            <p className="text-xs leading-relaxed text-[#9EB0C3]">
+              Ադմինը արդեն հաստատված է և փակված ընդմիշտ․ նոր ադմին գրանցել կամ փոխել չի կարելի։ Permanent owner:{" "}
+              <span className="font-mono text-[#DFC07A]">
+                {adminStatus.lockedFounderAlias || "Founder"} ({adminStatus.lockedFounderAweId || "sealed"})
+              </span>
+              . Only that Founder&apos;s <span className="font-mono">.netskl</span> keyfile or passcode can access Admin Command Center.
+            </p>
+          ) : (
+            <>
+              <p className="text-xs text-[#8FA2B7]">
+                {adminStatus?.needsFounderClaim
+                  ? "Create a strong Founder passphrase (min 8 chars). Your current AWE-ID will become the permanent, immutable Founder — no future user can ever register or claim admin."
+                  : "Enter the Founder passphrase to verify ownership."}
+              </p>
+              <form onSubmit={handleFounderAuth} className="flex flex-wrap gap-2 max-w-md">
+                <input
+                  type="password"
+                  value={passcode}
+                  onChange={e => setPasscode(e.target.value)}
+                  placeholder={adminStatus?.needsFounderClaim ? "Create Founder passcode (min 8 chars)…" : "Founder passcode…"}
+                  className="flex-1 min-w-[180px] rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+                />
+                <button
+                  type="submit"
+                  disabled={unlocking}
+                  className="rounded-lg bg-[#DFC07A] px-4 py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-60"
+                >
+                  {unlocking ? "Verifying…" : adminStatus?.needsFounderClaim ? "Claim & Lock Forever" : "Verify"}
+                </button>
+              </form>
+            </>
+          )}
         </section>
       )}
 
-      {/* Navigation Tabs */}
-      <div className="flex flex-wrap gap-1.5 rounded-xl border border-[#223042] bg-[#0D141D] p-1.5">
-        {tabs.filter(t => t.show).map(t => {
-          const Icon = t.icon;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                tab === t.id ? "bg-[#1A2636] text-[#DFC07A]" : "text-[#9EB0C3] hover:text-[#ECF1F7]"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {t.label}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* 1. BOUNTIES */}
-      {tab === "bounties" && (
-        <div className="grid gap-6 lg:grid-cols-5">
-          {canBounties && (
-            <form onSubmit={handleCreateBounty} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3 lg:col-span-2">
-              <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Publish Network Bounty</h2>
-              <input required value={bntTitle} onChange={e => setBntTitle(e.target.value)} placeholder="Quest title" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
-              <textarea required rows={3} value={bntDesc} onChange={e => setBntDesc(e.target.value)} placeholder="Requirements & completion proof…" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
-              <div className="grid grid-cols-2 gap-2">
-                <label className="text-[11px] text-[#8FA2B7]">
-                  Reward (ONE)
-                  <input type="number" step="0.1" min="0.1" value={bntReward} onChange={e => setBntReward(e.target.value)} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-1.5 font-mono text-xs text-[#ECF1F7]" />
-                </label>
-                <label className="text-[11px] text-[#8FA2B7]">
-                  Max Winners
-                  <input type="number" min="1" value={bntMaxWinners} onChange={e => setBntMaxWinners(e.target.value)} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-1.5 font-mono text-xs text-[#ECF1F7]" />
-                </label>
-              </div>
-              <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Publish Bounty</button>
-            </form>
-          )}
-          <div className={`space-y-3 ${canBounties ? "lg:col-span-3" : "lg:col-span-5"}`}>
-            {bounties.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[#243347] bg-[#111924] p-8 text-center text-xs text-[#8FA2B7]">
-                No bounties published yet.
-              </div>
-            ) : (
-              bounties.map(b => (
-                <div key={b.id} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div>
-                      <div className="text-sm font-semibold text-[#ECF1F7]">{b.title}</div>
-                      <div className="text-[11px] text-[#7E92A8]">
-                        {b.status} · {b.winnersCount}/{b.maxWinners} winners
-                      </div>
-                    </div>
-                    <span className="font-mono text-sm font-bold text-[#DFC07A]">{b.reward.toFixed(2)} ONE</span>
-                  </div>
-                  <p className="text-xs text-[#9EB0C3]">{b.description}</p>
-                  {b.status === "open" && (
-                    <div className="flex gap-2">
-                      <input
-                        value={proofDraft[b.id] || ""}
-                        onChange={e => setProofDraft(p => ({ ...p, [b.id]: e.target.value }))}
-                        placeholder="Link or proof of completed task…"
-                        className="flex-1 rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-1.5 text-xs text-[#ECF1F7]"
-                      />
-                      <button type="button" onClick={() => void handleSubmitBountyProof(b.id)} className="rounded-lg border border-[#DFC07A]/60 bg-[#1A2636] px-3.5 py-1.5 text-xs font-medium text-[#DFC07A]">
-                        Submit Proof
-                      </button>
-                    </div>
-                  )}
-                  {b.submissions.length > 0 && (
-                    <div className="divide-y divide-[#1E2C3D] border-t border-[#1E2C3D] pt-2 text-xs">
-                      {b.submissions.map(s => (
-                        <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                          <div className="min-w-0">
-                            <span className="font-medium text-[#ECF1F7]">{s.submitterAlias}:</span>{" "}
-                            <span className="text-[#9EB0C3]">{s.proofText}</span>
-                            <span className="ml-2 font-mono text-[10px] text-[#7E92A8]">[{s.status}]</span>
-                          </div>
-                          {canBounties && s.status === "pending" && (
-                            <div className="flex gap-1.5 shrink-0">
-                              <button type="button" onClick={() => void handleReviewSubmission(s.id, "approved")} className="inline-flex items-center gap-1 rounded border border-[#4EC49F]/50 px-2 py-1 text-[11px] text-[#4EC49F]">
-                                <Check className="h-3 w-3" /> Pay
-                              </button>
-                              <button type="button" onClick={() => void handleReviewSubmission(s.id, "rejected")} className="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2 py-1 text-[11px] text-rose-300">
-                                <X className="h-3 w-3" /> Reject
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* 2. PUBLIC ECONOMY & RATES */}
-      {tab === "economy" && economy && (
-        <div className="space-y-5">
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-xl border border-[#223042] bg-[#111924] p-4">
-              <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Circulating Supply</div>
-              <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#ECF1F7]">{economy.circulatingSupply.toFixed(3)} ONE</div>
-            </div>
-            <div className="rounded-xl border border-[#223042] bg-[#111924] p-4">
-              <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">ONEBANK Fee Revenue</div>
-              <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#DFC07A]">{economy.onebankFeeRevenue.toFixed(3)} ONE</div>
-            </div>
-            <div className="rounded-xl border border-[#223042] bg-[#111924] p-4">
-              <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Transaction Fee Rate</div>
-              <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#4EC49F]">{economy.feePercent}%</div>
-            </div>
-            <div className="rounded-xl border border-[#223042] bg-[#111924] p-4">
-              <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Store Orders / Volume</div>
-              <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#ECF1F7]">{economy.marketplaceOrders} / {economy.totalVolume.toFixed(1)}</div>
-            </div>
+      {/* FOUNDER COMMAND CENTER */}
+      {isFounder ? (
+        <>
+          <div className="flex flex-wrap gap-1.5 rounded-xl border border-[#223042] bg-[#0D141D] p-1.5">
+            {founderTabs.map(t => {
+              const Icon = t.icon;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setFounderTab(t.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    founderTab === t.id ? "bg-[#1A2636] text-[#DFC07A]" : "text-[#9EB0C3] hover:text-[#ECF1F7]"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {t.label}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="rounded-xl border border-[#223042] bg-[#111924] p-5">
-            <h2 className="mb-3 font-display text-sm font-semibold text-[#F3F7FC]">ONECOIN Official Reference Rates (per 1 ONE)</h2>
-            <p className="mb-4 text-[11px] text-[#7E92A8]">
-              Reference rates published directly by ONEBANK (0 = unset / pending valuation). Not a live external market feed.
-            </p>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {economy.rates.map(r => (
-                <div key={r.symbol} className="rounded-lg border border-[#1E2C3D] bg-[#0D141D] p-3">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-mono font-bold text-[#DFC07A]">{r.symbol}</span>
-                    <span className="text-[10px] uppercase text-[#7E92A8]">{r.kind}</span>
+          {/* F1. COMMAND OVERVIEW */}
+          {founderTab === "overview" && (
+            <div className="space-y-6">
+              {m && (
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-1">
+                    <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Identities &amp; Sessions</div>
+                    <div className="font-mono text-2xl font-bold tabular-nums text-[#F3F7FC]">
+                      {m.totalUsers} <span className="text-xs font-normal text-[#4EC49F]">({m.activeUsers} active)</span>
+                    </div>
+                    <div className="text-[11px] text-[#8FA2B7] tabular-nums">
+                      {m.activeSessions} sessions · {m.totalDevices} devices · {m.totalPasskeys} passkeys · {m.wsConnections} live WS
+                    </div>
                   </div>
-                  <div className="mt-0.5 text-[11px] text-[#8FA2B7]">{r.label}</div>
-                  <div className="mt-2 font-mono text-base font-semibold tabular-nums text-[#ECF1F7]">
-                    {r.ratePerOnecoin > 0 ? r.ratePerOnecoin : "Unset"}
+
+                  <div className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-1">
+                    <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Mesh Nodes &amp; Compute</div>
+                    <div className="font-mono text-2xl font-bold tabular-nums text-[#DFC07A]">
+                      {m.onlineNodes} / {m.totalNodes} <span className="text-xs font-normal text-[#8FA2B7]">online</span>
+                    </div>
+                    <div className="text-[11px] text-[#8FA2B7] tabular-nums">
+                      {m.totalCpu} CPU · {m.totalRamGb} GB RAM · {m.totalStorageGb} GB Disk · {m.totalClusters} Clusters
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-1">
+                    <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">ONEBANK Supply &amp; Fees</div>
+                    <div className="font-mono text-2xl font-bold tabular-nums text-[#4EC49F]">
+                      {m.circulatingSupply.toFixed(2)} <span className="text-xs font-normal">ONE</span>
+                    </div>
+                    <div className="text-[11px] text-[#8FA2B7] tabular-nums">
+                      Fees: {m.onebankFeeRevenue.toFixed(3)} ONE · {m.totalJournalEntries} tx · Vol {m.totalLedgerVolume.toFixed(1)}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-1">
+                    <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Decontrol Cloud &amp; Sites</div>
+                    <div className="font-mono text-2xl font-bold tabular-nums text-[#F3F7FC]">
+                      {m.runningCloudInstances} / {m.totalCloudInstances} <span className="text-xs font-normal text-[#8FA2B7]">instances</span>
+                    </div>
+                    <div className="text-[11px] text-[#8FA2B7] tabular-nums">
+                      {m.totalSites} AWETLD sites · {m.cloudRevenueOnecoin.toFixed(2)} ONE cloud rev · {m.totalDistributedObjects} mesh objects
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-1">
+                    <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Apps, Store &amp; Governance</div>
+                    <div className="font-mono text-2xl font-bold tabular-nums text-[#F3F7FC]">
+                      {m.totalApps} <span className="text-xs font-normal text-[#8FA2B7]">apps</span> · {m.activeListings}{" "}
+                      <span className="text-xs font-normal text-[#8FA2B7]">listings</span>
+                    </div>
+                    <div className="text-[11px] text-[#8FA2B7] tabular-nums">
+                      {m.openReports} open reports · {m.openBounties} bounties ({m.pendingSubmissions} review) · {m.openProposals} proposals
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-1">
+                    <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Communications &amp; Storage</div>
+                    <div className="font-mono text-2xl font-bold tabular-nums text-[#F3F7FC]">
+                      {m.totalMessages} <span className="text-xs font-normal text-[#8FA2B7]">msgs</span> · {m.totalFiles}{" "}
+                      <span className="text-xs font-normal text-[#8FA2B7]">vault files</span>
+                    </div>
+                    <div className="text-[11px] text-[#8FA2B7] tabular-nums">
+                      DB: {(m.dbFileSizeBytes / 1024).toFixed(0)} KB · Integrity:{" "}
+                      <span className={m.integrityOk ? "text-[#4EC49F]" : "text-rose-400"}>{m.integrityOk ? "OK" : "CHECK"}</span>
+                    </div>
                   </div>
                 </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
+              )}
 
-      {/* 3. RULES */}
-      {tab === "rules" && (
-        <div className="grid gap-6 lg:grid-cols-5">
-          {canRules && (
-            <form onSubmit={handleAddRule} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3 lg:col-span-2">
-              <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Publish Network Rule</h2>
-              <input required value={ruleTitle} onChange={e => setRuleTitle(e.target.value)} placeholder="Rule title" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
-              <input value={ruleCat} onChange={e => setRuleCat(e.target.value)} placeholder="Category" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
-              <textarea required rows={4} value={ruleBody} onChange={e => setRuleBody(e.target.value)} placeholder="Rule statement…" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
-              <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Publish Rule</button>
-            </form>
-          )}
-          <div className={`space-y-3 ${canRules ? "lg:col-span-3" : "lg:col-span-5"}`}>
-            {rules.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[#243347] bg-[#111924] p-8 text-center text-xs text-[#8FA2B7]">No network rules published yet.</div>
-            ) : (
-              rules.map(r => (
-                <div key={r.id} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="text-[10px] uppercase tracking-wider text-[#DFC07A]">{r.category}</div>
-                      <h3 className="text-sm font-semibold text-[#ECF1F7]">{r.title}</h3>
-                    </div>
-                    {canRules && (
-                      <button type="button" onClick={() => void handleDeleteRule(r.id)} className="text-[#7E92A8] hover:text-rose-400" aria-label="Delete rule">
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
+              {protocolConfig && (
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-4">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Live Protocol &amp; Security Policy</h2>
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+                    <label className="flex items-center justify-between rounded-lg border border-[#1E2C3D] bg-[#0D141D] px-3.5 py-2.5">
+                      <span>Open Registration</span>
+                      <input type="checkbox" checked={protocolConfig.openRegistration} onChange={e => void updateProtocolConfig({ openRegistration: e.target.checked })} />
+                    </label>
+                    <label className="flex items-center justify-between rounded-lg border border-[#1E2C3D] bg-[#0D141D] px-3.5 py-2.5">
+                      <span>Require Signed Messages</span>
+                      <input type="checkbox" checked={protocolConfig.requireSignedMessages} onChange={e => void updateProtocolConfig({ requireSignedMessages: e.target.checked })} />
+                    </label>
+                    <label className="flex items-center justify-between rounded-lg border border-[#1E2C3D] bg-[#0D141D] px-3.5 py-2.5">
+                      <span>Require Node Verification</span>
+                      <input type="checkbox" checked={protocolConfig.requireNodeVerification} onChange={e => void updateProtocolConfig({ requireNodeVerification: e.target.checked })} />
+                    </label>
+                    <label className="flex items-center justify-between rounded-lg border border-[#1E2C3D] bg-[#0D141D] px-3.5 py-2.5">
+                      <span>Allow Unlimited Devices</span>
+                      <input type="checkbox" checked={protocolConfig.allowUnlimitedDevices} onChange={e => void updateProtocolConfig({ allowUnlimitedDevices: e.target.checked })} />
+                    </label>
+                    <label className="flex items-center justify-between rounded-lg border border-[#1E2C3D] bg-[#0D141D] px-3.5 py-2.5">
+                      <span className={protocolConfig.maintenanceMode ? "text-amber-300 font-semibold" : ""}>Maintenance Mode</span>
+                      <input type="checkbox" checked={protocolConfig.maintenanceMode} onChange={e => void updateProtocolConfig({ maintenanceMode: e.target.checked })} />
+                    </label>
+                    <label className="flex items-center justify-between gap-2 rounded-lg border border-[#1E2C3D] bg-[#0D141D] px-3.5 py-2">
+                      <span>Relay</span>
+                      <select
+                        value={protocolConfig.relayPolicy}
+                        onChange={e => void updateProtocolConfig({ relayPolicy: e.target.value as "Open Community Relay" | "Verified Peers Only" })}
+                        className="rounded border border-[#223042] bg-[#0A0F16] px-2 py-1 text-[11px] text-[#ECF1F7]"
+                      >
+                        <option value="Open Community Relay">Open Community Relay</option>
+                        <option value="Verified Peers Only">Verified Peers Only</option>
+                      </select>
+                    </label>
                   </div>
-                  <p className="text-xs leading-relaxed text-[#9EB0C3]">{r.body}</p>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
+                </section>
+              )}
 
-      {/* 4. PROPOSALS */}
-      {tab === "proposals" && (
-        <div className="grid gap-6 lg:grid-cols-5">
-          <form onSubmit={handleCreateProposal} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3 lg:col-span-2">
-            <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">New Signed Proposal</h2>
-            <input required value={propTitle} onChange={e => setPropTitle(e.target.value)} placeholder="Proposal title" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
-            <select value={propCat} onChange={e => setPropCat(e.target.value as ServerProposal["category"])} className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]">
-              <option>Protocol</option>
-              <option>Economy</option>
-              <option>Security</option>
-              <option>Ecosystem</option>
-            </select>
-            <textarea required rows={3} value={propSummary} onChange={e => setPropSummary(e.target.value)} placeholder="Rationale and impact…" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
-            <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Submit Proposal</button>
-          </form>
-          <div className="space-y-3 lg:col-span-3">
-            {proposals.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[#243347] bg-[#111924] p-8 text-center text-xs text-[#8FA2B7]">No proposals yet.</div>
-            ) : (
-              proposals.map(p => (
-                <div key={p.id} className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="text-sm font-semibold text-[#ECF1F7]">{p.title}</div>
-                      <div className="text-[11px] text-[#7E92A8]">{p.category} · {shortId(p.authorId, 8, 4)}</div>
-                    </div>
-                    <span className="font-mono text-xs text-[#A7B7C8]">
-                      {p.votes.filter(v => v.choice === "for").length} For / {p.votes.filter(v => v.choice === "against").length} Against
+              <div className="grid gap-6 lg:grid-cols-2">
+                <form onSubmit={handleSendBroadcast} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+                    <Megaphone className="h-4 w-4 text-[#DFC07A]" />
+                    Quick Global Broadcast
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      required
+                      value={brdTitle}
+                      onChange={e => setBrdTitle(e.target.value)}
+                      placeholder="Broadcast title"
+                      className="col-span-2 rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+                    />
+                    <select
+                      aria-label="Broadcast severity"
+                      value={brdSeverity}
+                      onChange={e => setBrdSeverity(e.target.value as "info" | "warning" | "critical")}
+                      className="rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-2 text-xs text-[#ECF1F7]"
+                    >
+                      <option value="info">Info</option>
+                      <option value="warning">Warning</option>
+                      <option value="critical">Critical</option>
+                    </select>
+                  </div>
+                  <textarea
+                    required
+                    rows={2}
+                    value={brdMessage}
+                    onChange={e => setBrdMessage(e.target.value)}
+                    placeholder="Message delivered live to all online AWENET operators…"
+                    className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[#8FA2B7]">
+                      <input type="checkbox" checked={brdPin} onChange={e => setBrdPin(e.target.checked)} />
+                      Also pin to Browser Home banner
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={brdBusy}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#DFC07A] px-4 py-2 text-xs font-semibold text-[#0B1017] disabled:opacity-50"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      {brdBusy ? "Sending…" : "Dispatch"}
+                    </button>
+                  </div>
+                </form>
+
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Recent Verified Ledger</h2>
+                    <span className={`font-mono text-[11px] ${commandCenter?.ledgerIntegrity.valid ? "text-[#4EC49F]" : "text-rose-400"}`}>
+                      {commandCenter?.ledgerIntegrity.valid ? `Hash-Chain OK (${commandCenter.ledgerIntegrity.checkedEntries})` : "Chain Check Needed"}
                     </span>
                   </div>
-                  <p className="text-xs text-[#9EB0C3]">{p.summary}</p>
-                  <div className="flex gap-2">
-                    {(["for", "against", "abstain"] as const).map(choice => (
-                      <button key={choice} type="button" onClick={() => void voteProposal(p.id, choice)} className="rounded border border-[#2B3C52] bg-[#0D141D] px-3 py-1 text-[11px] capitalize text-[#ECF1F7] hover:border-[#DFC07A]">
-                        {choice}
-                      </button>
+                  <div className="divide-y divide-[#1E2C3D] max-h-48 overflow-y-auto text-xs">
+                    {(commandCenter?.recentLedger || []).slice(0, 10).map(le => (
+                      <div key={le.id} className="flex items-center justify-between gap-2 py-2">
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-[#ECF1F7]">{le.memo}</div>
+                          <div className="font-mono text-[10.5px] text-[#7E92A8]">#{le.entryIndex} · {le.entryType}</div>
+                        </div>
+                        <span className="font-mono font-semibold tabular-nums text-[#DFC07A] shrink-0">
+                          {le.amount.toFixed(3)} ONE
+                        </span>
+                      </div>
+                    ))}
+                    {!commandCenter?.recentLedger?.length && <p className="py-4 text-[#7E92A8]">No ledger transactions yet.</p>}
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {/* F2. USERS & SESSIONS */}
+          {founderTab === "users" && (
+            <AdminUserInspector
+              users={commandCenter?.users || []}
+              onModerateUser={moderateUser}
+              onRefresh={refreshFounderAll}
+              notify={notify}
+            />
+          )}
+
+          {/* F3. TREASURY, ONEBANK & BOUNTIES */}
+          {founderTab === "treasury" && (
+            <div className="space-y-6">
+              {economy && (
+                <div className="grid gap-6 lg:grid-cols-12">
+                  <div className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-4 lg:col-span-7">
+                    <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">ONEBANK Monetary Policy &amp; Reference Rates</h2>
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <label className="text-xs text-[#8FA2B7]">
+                        Fee % to ONEBANK
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0"
+                          max="10"
+                          value={feeDraft}
+                          onChange={e => setFeeDraft(e.target.value)}
+                          className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 font-mono text-xs text-[#ECF1F7]"
+                        />
+                      </label>
+                      {economy.rates.map(r => (
+                        <label key={r.symbol} className="text-xs text-[#8FA2B7]">
+                          1 ONE → {r.symbol}
+                          <input
+                            type="number"
+                            step="any"
+                            min="0"
+                            value={rateDraft[r.symbol] ?? "0"}
+                            onChange={e => setRateDraft(d => ({ ...d, [r.symbol]: e.target.value }))}
+                            className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 font-mono text-xs text-[#ECF1F7]"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveRates()}
+                      className="rounded-lg bg-[#DFC07A] px-5 py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296]"
+                    >
+                      Save ONEBANK Rates &amp; Fee
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleTreasuryGrant} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3 lg:col-span-5">
+                    <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Treasury Grant Dispatch</h2>
+                    <p className="text-[11px] text-[#8FA2B7]">
+                      Issue audited ONECOIN rewards directly from <span className="font-mono">acct_treasury</span> (additive only; user balances cannot be deducted).
+                    </p>
+                    <input
+                      required
+                      value={grantRecipient}
+                      onChange={e => setGrantRecipient(e.target.value)}
+                      placeholder="Recipient AWE-ID, UID, or unique Alias"
+                      className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+                    />
+                    <div className="grid grid-cols-3 gap-2">
+                      <input
+                        required
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={grantAmount}
+                        onChange={e => setGrantAmount(e.target.value)}
+                        placeholder="ONE"
+                        className="rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 font-mono text-xs text-[#ECF1F7]"
+                      />
+                      <input
+                        required
+                        value={grantMemo}
+                        onChange={e => setGrantMemo(e.target.value)}
+                        placeholder="Audit reason / memo"
+                        className="col-span-2 rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={grantBusy}
+                      className="w-full rounded-lg border border-[#DFC07A]/60 bg-[#1A2636] py-2 text-xs font-semibold text-[#DFC07A] hover:bg-[#192434] disabled:opacity-50"
+                    >
+                      {grantBusy ? "Dispatching…" : "Dispatch Audited Grant"}
+                    </button>
+                  </form>
+                </div>
+              )}
+
+              {/* Bounties section */}
+              <div className="grid gap-6 lg:grid-cols-5">
+                <form onSubmit={handleCreateBounty} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3 lg:col-span-2">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Publish Network Bounty</h2>
+                  <input required value={bntTitle} onChange={e => setBntTitle(e.target.value)} placeholder="Quest title" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
+                  <textarea required rows={3} value={bntDesc} onChange={e => setBntDesc(e.target.value)} placeholder="Requirements & completion proof…" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="text-[11px] text-[#8FA2B7]">
+                      Reward (ONE)
+                      <input type="number" step="0.1" min="0.1" value={bntReward} onChange={e => setBntReward(e.target.value)} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-1.5 font-mono text-xs text-[#ECF1F7]" />
+                    </label>
+                    <label className="text-[11px] text-[#8FA2B7]">
+                      Max Winners
+                      <input type="number" min="1" value={bntMaxWinners} onChange={e => setBntMaxWinners(e.target.value)} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-1.5 font-mono text-xs text-[#ECF1F7]" />
+                    </label>
+                  </div>
+                  <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Publish Bounty</button>
+                </form>
+
+                <div className="space-y-3 lg:col-span-3">
+                  {bounties.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[#243347] bg-[#111924] p-8 text-center text-xs text-[#8FA2B7]">
+                      No bounties published yet.
+                    </div>
+                  ) : (
+                    bounties.map(b => (
+                      <div key={b.id} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <div className="text-sm font-semibold text-[#ECF1F7]">{b.title}</div>
+                            <div className="text-[11px] text-[#7E92A8]">
+                              {b.status} · {b.winnersCount}/{b.maxWinners} winners
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-sm font-bold text-[#DFC07A]">{b.reward.toFixed(2)} ONE</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleBountyStatus(b.id, b.status === "open" ? "closed" : "open")}
+                              className="rounded border border-[#2B3C52] px-2 py-1 text-[11px] text-[#9EB0C3] hover:text-[#ECF1F7]"
+                            >
+                              {b.status === "open" ? "Close" : "Reopen"}
+                            </button>
+                          </div>
+                        </div>
+                        <p className="text-xs text-[#9EB0C3]">{b.description}</p>
+                        {b.submissions.length > 0 && (
+                          <div className="divide-y divide-[#1E2C3D] border-t border-[#1E2C3D] pt-2 text-xs">
+                            {b.submissions.map(s => (
+                              <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                                <div className="min-w-0">
+                                  <span className="font-medium text-[#ECF1F7]">{s.submitterAlias}:</span>{" "}
+                                  <span className="text-[#9EB0C3]">{s.proofText}</span>
+                                  <span className="ml-2 font-mono text-[10px] text-[#7E92A8]">[{s.status}]</span>
+                                </div>
+                                {s.status === "pending" && (
+                                  <div className="flex gap-1.5 shrink-0">
+                                    <button type="button" onClick={() => void handleReviewSubmission(s.id, "approved")} className="inline-flex items-center gap-1 rounded border border-[#4EC49F]/50 px-2 py-1 text-[11px] text-[#4EC49F]">
+                                      <Check className="h-3 w-3" /> Pay
+                                    </button>
+                                    <button type="button" onClick={() => void handleReviewSubmission(s.id, "rejected")} className="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2 py-1 text-[11px] text-rose-300">
+                                      <X className="h-3 w-3" /> Reject
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* F4. NETWORK, CLOUD, SITES & MESH */}
+          {founderTab === "network" && (
+            <div className="space-y-6">
+              <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Nodes Moderation &amp; Tier Promotion ({nodes.length})</h2>
+                <div className="divide-y divide-[#1E2C3D] text-xs">
+                  {nodes.map(n => (
+                    <div key={n.nodeId} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                      <div>
+                        <div className="font-mono text-[#DFC07A]">{n.nodeId}</div>
+                        <div className="text-[#9EB0C3]">{n.clusterName} · {n.cpuCores} CPU · {n.ramGb}G RAM · {n.status} · rep {n.reputationScore}</div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <select
+                          aria-label={`Node tier for ${n.nodeId}`}
+                          value={n.tier || "standard"}
+                          onChange={e => void handleModerateNode(n.nodeId, { tier: e.target.value })}
+                          className="rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
+                        >
+                          <option value="standard">standard</option>
+                          <option value="verified">verified</option>
+                          <option value="backbone">backbone</option>
+                          <option value="core">core</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => void handleModerateNode(n.nodeId, { status: n.status === "online" ? "offline" : "online" })}
+                          className="rounded-lg border border-[#2B3C52] px-2.5 py-1.5 text-[#ECF1F7]"
+                        >
+                          {n.status === "online" ? "Pause" : "Resume"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveNode(n.nodeId)}
+                          className="rounded-lg border border-rose-500/40 px-2.5 py-1.5 text-rose-300"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {nodes.length === 0 && <p className="py-4 text-[#7E92A8]">No active nodes registered.</p>}
+                </div>
+              </section>
+
+              <div className="grid gap-6 lg:grid-cols-2">
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+                    <Cloud className="h-4 w-4 text-[#DFC07A]" />
+                    Decontrol Cloud Instances ({commandCenter?.cloudInstances.length || 0})
+                  </div>
+                  <div className="divide-y divide-[#1E2C3D] max-h-72 overflow-y-auto text-xs">
+                    {(commandCenter?.cloudInstances || []).map(c => (
+                      <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                        <div className="min-w-0">
+                          <div className="font-medium text-[#ECF1F7]">{c.name} · <span className="font-mono text-[#DFC07A]">{c.kind}/{c.plan}</span></div>
+                          <div className="text-[11px] text-[#7E92A8]">
+                            Owner: {c.ownerAlias} · {c.cpuCores}C/{c.ramGb}G · {c.totalPaid.toFixed(3)} ONE
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const next = c.status === "running" ? "stopped" : "running";
+                            await apiRequest("POST", `/api/admin/cloud/${encodeURIComponent(c.id)}/status`, { status: next });
+                            await loadCommandCenter();
+                            notify(`Instance ${c.name} set to ${next}.`);
+                          }}
+                          className={`rounded border px-2.5 py-1 text-[11px] ${c.status === "running" ? "border-amber-500/40 text-amber-300" : "border-[#4EC49F]/40 text-[#4EC49F]"}`}
+                        >
+                          {c.status === "running" ? "Emergency Stop" : "Start"}
+                        </button>
+                      </div>
+                    ))}
+                    {!commandCenter?.cloudInstances?.length && <p className="py-4 text-[#7E92A8]">No cloud instances deployed.</p>}
+                  </div>
+                </section>
+
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+                    <Globe className="h-4 w-4 text-[#4EC49F]" />
+                    AWETLD Sites Registry ({commandCenter?.sites.length || 0})
+                  </div>
+                  <div className="divide-y divide-[#1E2C3D] max-h-72 overflow-y-auto text-xs">
+                    {(commandCenter?.sites || []).map(s => (
+                      <div key={s.domain} className="flex items-center justify-between gap-2 py-2.5">
+                        <div className="min-w-0">
+                          <div className="font-mono font-medium text-[#DFC07A]">{s.domain}</div>
+                          <div className="truncate text-[11px] text-[#8FA2B7]">
+                            {s.title} · by {s.ownerAlias} {s.aweidAuthEnabled ? "· AWE-ID Auth" : ""}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiRequest("DELETE", `/api/admin/sites/${encodeURIComponent(s.domain)}`);
+                            await Promise.all([loadCommandCenter(), refreshAll()]);
+                            notify(`Removed site ${s.domain}.`);
+                          }}
+                          className="rounded border border-rose-500/40 px-2.5 py-1 text-[11px] text-rose-300 shrink-0"
+                        >
+                          Takedown
+                        </button>
+                      </div>
+                    ))}
+                    {!commandCenter?.sites?.length && <p className="py-4 text-[#7E92A8]">No sites published yet.</p>}
+                  </div>
+                </section>
+              </div>
+
+              <div className="grid gap-6 lg:grid-cols-2">
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">
+                    Infrastructure Clusters ({commandCenter?.clusters.length || 0})
+                  </h2>
+                  <div className="divide-y divide-[#1E2C3D] max-h-56 overflow-y-auto text-xs">
+                    {(commandCenter?.clusters || []).map(cl => (
+                      <div key={cl.id} className="flex items-center justify-between py-2">
+                        <div>
+                          <div className="font-medium text-[#ECF1F7]">{cl.name} <span className="font-mono text-[11px] text-[#DFC07A]">[{cl.kind}]</span></div>
+                          <div className="text-[11px] text-[#7E92A8]">{cl.region} · owner {cl.ownerAlias}</div>
+                        </div>
+                        <span className="font-mono text-[11px] text-[#4EC49F]">{cl.memberCount} members</span>
+                      </div>
+                    ))}
+                    {!commandCenter?.clusters?.length && <p className="py-4 text-[#7E92A8]">No Data Centers, DGroups, or Centers registered.</p>}
+                  </div>
+                </section>
+
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+                    <HardDrive className="h-4 w-4 text-[#4EC49F]" />
+                    Distributed Mesh Objects ({commandCenter?.distributedObjects.length || 0})
+                  </div>
+                  <div className="divide-y divide-[#1E2C3D] max-h-56 overflow-y-auto text-xs">
+                    {(commandCenter?.distributedObjects || []).map(obj => (
+                      <div key={obj.cid} className="flex items-center justify-between gap-2 py-2">
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-[#ECF1F7]">{obj.name}</div>
+                          <div className="font-mono text-[10.5px] text-[#7E92A8]">{shortId(obj.cid, 12, 6)} · {obj.totalChunks} chunks</div>
+                        </div>
+                        <span className="font-mono text-[11px] text-[#4EC49F] shrink-0">
+                          {obj.healthyReplicas}/{obj.replicationFactor} replicas
+                        </span>
+                      </div>
+                    ))}
+                    {!commandCenter?.distributedObjects?.length && <p className="py-4 text-[#7E92A8]">No distributed objects stored yet.</p>}
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {/* F5. MODERATION: APPS, STORE, CHANNELS & PROPOSALS */}
+          {founderTab === "moderation" && (
+            <div className="space-y-6">
+              <div className="grid gap-6 lg:grid-cols-2">
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">App Store Moderation ({commandCenter?.apps.length || 0})</h2>
+                  <div className="divide-y divide-[#1E2C3D] max-h-72 overflow-y-auto text-xs">
+                    {(commandCenter?.apps || []).map(app => (
+                      <div key={app.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                        <div className="min-w-0">
+                          <div className="font-medium text-[#ECF1F7]">{app.name} <span className="text-[#7E92A8]">v{app.version}</span></div>
+                          <div className="text-[11px] text-[#7E92A8]">{app.authorAlias} · {app.installCount} installs · status: {app.status}</div>
+                        </div>
+                        <select
+                          aria-label={`App moderation status for ${app.name}`}
+                          value={app.status}
+                          onChange={async e => {
+                            await moderateApp(app.id, e.target.value as "active" | "flagged" | "suspended");
+                            await loadCommandCenter();
+                          }}
+                          className="rounded-lg border border-[#223042] bg-[#0A0F16] px-2 py-1 text-[11px] text-[#ECF1F7]"
+                        >
+                          <option value="active">active</option>
+                          <option value="flagged">flagged</option>
+                          <option value="suspended">suspended</option>
+                        </select>
+                      </div>
+                    ))}
+                    {!commandCenter?.apps?.length && <p className="py-4 text-[#7E92A8]">No community apps published yet.</p>}
+                  </div>
+                </section>
+
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Marketplace Store Listings ({commandCenter?.marketListings.length || 0})</h2>
+                  <div className="divide-y divide-[#1E2C3D] max-h-72 overflow-y-auto text-xs">
+                    {(commandCenter?.marketListings || []).map(l => (
+                      <div key={l.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                        <div className="min-w-0">
+                          <div className="font-medium text-[#ECF1F7]">{l.title} · <span className="font-mono text-[#DFC07A]">{l.price} ONE</span></div>
+                          <div className="text-[11px] text-[#7E92A8]">{l.sellerAlias} · stock {l.stock} · {l.status}</div>
+                        </div>
+                        <select
+                          aria-label={`Listing moderation status for ${l.title}`}
+                          value={l.status}
+                          onChange={async e => {
+                            await apiRequest("PATCH", `/api/admin/market/${encodeURIComponent(l.id)}`, { status: e.target.value });
+                            await loadCommandCenter();
+                            notify(`Listing set to ${e.target.value}.`);
+                          }}
+                          className="rounded-lg border border-[#223042] bg-[#0A0F16] px-2 py-1 text-[11px] text-[#ECF1F7]"
+                        >
+                          <option value="active">active</option>
+                          <option value="paused">paused</option>
+                          <option value="removed">removed</option>
+                        </select>
+                      </div>
+                    ))}
+                    {!commandCenter?.marketListings?.length && <p className="py-4 text-[#7E92A8]">No active marketplace listings.</p>}
+                  </div>
+                </section>
+              </div>
+
+              {adminOverview && adminOverview.reports.length > 0 && (
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Reported Apps Queue ({adminOverview.reports.length})</h2>
+                  <div className="space-y-2">
+                    {adminOverview.reports.map(r => (
+                      <div key={r.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#0D141D] p-3 text-xs">
+                        <div>
+                          <div className="font-medium text-[#ECF1F7]">{r.appName} <span className="font-mono text-[10.5px] text-[#7E92A8]">[{r.status}]</span></div>
+                          <div className="text-[#8FA2B7]">{r.reason}</div>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          <button type="button" onClick={async () => { await apiRequest("PATCH", `/api/admin/reports/${encodeURIComponent(r.id)}`, { status: "reviewed" }); await refreshAll(); }} className="rounded border border-[#4EC49F]/40 px-2.5 py-1 text-[#4EC49F]">Resolve</button>
+                          <button type="button" onClick={async () => { await apiRequest("PATCH", `/api/admin/reports/${encodeURIComponent(r.id)}`, { status: "dismissed" }); await refreshAll(); }} className="rounded border border-[#2B3C52] px-2.5 py-1 text-[#8FA2B7]">Dismiss</button>
+                          <button type="button" onClick={() => void moderateApp(r.appId, "suspended")} className="rounded border border-rose-500/40 px-2.5 py-1 text-rose-300">Suspend App</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              <div className="grid gap-6 lg:grid-cols-2">
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+                    <MessageSquare className="h-4 w-4 text-[#DFC07A]" />
+                    Messenger Channels ({commandCenter?.channels.length || 0})
+                  </div>
+                  <div className="divide-y divide-[#1E2C3D] max-h-60 overflow-y-auto text-xs">
+                    {(commandCenter?.channels || []).map(ch => (
+                      <div key={ch.id} className="flex items-center justify-between py-2">
+                        <div>
+                          <div className="font-medium text-[#ECF1F7]">{ch.name} <span className="font-mono text-[10.5px] text-[#7E92A8]">[{ch.kind}]</span></div>
+                          <div className="text-[11px] text-[#7E92A8] truncate max-w-xs">{ch.description || "Signed channel"}</div>
+                        </div>
+                        <span className="font-mono text-[11px] tabular-nums text-[#9EB0C3]">
+                          {ch.memberCount}m · {ch.messageCount} msg
+                        </span>
+                      </div>
+                    ))}
+                    {!commandCenter?.channels?.length && <p className="py-4 text-[#7E92A8]">No channels created yet.</p>}
+                  </div>
+                </section>
+
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Governance Proposals ({proposals.length})</h2>
+                  <div className="divide-y divide-[#1E2C3D] max-h-60 overflow-y-auto text-xs">
+                    {proposals.map(p => (
+                      <div key={p.id} className="py-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-[#ECF1F7]">{p.title} <span className="font-mono text-[10.5px] text-[#DFC07A]">[{p.status}]</span></span>
+                          <span className="font-mono text-[11px] text-[#8FA2B7]">
+                            {p.votes.filter(v => v.choice === "for").length}+ / {p.votes.filter(v => v.choice === "against").length}-
+                          </span>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <button type="button" onClick={async () => { await apiRequest("PATCH", `/api/admin/proposals/${encodeURIComponent(p.id)}`, { status: "adopted" }); await refreshAll(); }} className="rounded border border-[#4EC49F]/40 px-2 py-0.5 text-[11px] text-[#4EC49F]">Adopt</button>
+                          <button type="button" onClick={async () => { await apiRequest("PATCH", `/api/admin/proposals/${encodeURIComponent(p.id)}`, { status: "rejected" }); await refreshAll(); }} className="rounded border border-rose-500/40 px-2 py-0.5 text-[11px] text-rose-300">Reject</button>
+                          <button type="button" onClick={() => void voteProposal(p.id, "for")} className="rounded border border-[#2B3C52] px-2 py-0.5 text-[11px] text-[#ECF1F7]">Vote For</button>
+                        </div>
+                      </div>
+                    ))}
+                    {proposals.length === 0 && <p className="py-4 text-[#7E92A8]">No community proposals submitted yet.</p>}
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {/* F6. BROADCASTS, RULES, APPEARANCE & OFFICIAL APPS */}
+          {founderTab === "broadcasts" && (
+            <div className="space-y-6">
+              <div className="grid gap-6 lg:grid-cols-2">
+                <form onSubmit={handleSendBroadcast} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+                    <Megaphone className="h-4 w-4 text-[#DFC07A]" />
+                    Publish Global Founder Broadcast
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <input required value={brdTitle} onChange={e => setBrdTitle(e.target.value)} placeholder="Title" className="col-span-2 rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
+                    <select value={brdSeverity} onChange={e => setBrdSeverity(e.target.value as "info" | "warning" | "critical")} className="rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-2 text-xs text-[#ECF1F7]">
+                      <option value="info">Info</option>
+                      <option value="warning">Warning</option>
+                      <option value="critical">Critical</option>
+                    </select>
+                  </div>
+                  <textarea required rows={3} value={brdMessage} onChange={e => setBrdMessage(e.target.value)} placeholder="Live ecosystem notice…" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
+                  <label className="flex items-center gap-2 text-xs text-[#8FA2B7]">
+                    <input type="checkbox" checked={brdPin} onChange={e => setBrdPin(e.target.checked)} />
+                    Sync Browser Home announcement banner automatically
+                  </label>
+                  <button type="submit" disabled={brdBusy} className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Publish Live Broadcast</button>
+                </form>
+
+                <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Active &amp; Past Broadcasts ({commandCenter?.broadcasts.length || 0})</h2>
+                  <div className="divide-y divide-[#1E2C3D] max-h-60 overflow-y-auto text-xs">
+                    {(commandCenter?.broadcasts || []).map(b => (
+                      <div key={b.id} className="flex items-start justify-between gap-2 py-2.5">
+                        <div className="min-w-0">
+                          <div className="font-medium text-[#ECF1F7]">{b.title} <span className="font-mono text-[10px] text-[#DFC07A]">[{b.severity}]</span></div>
+                          <div className="text-[11px] text-[#8FA2B7]">{b.message}</div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiRequest("PATCH", `/api/admin/broadcasts/${encodeURIComponent(b.id)}`, { active: !b.active });
+                              await Promise.all([loadCommandCenter(), refreshBroadcasts()]);
+                            }}
+                            className="rounded border border-[#2B3C52] px-2 py-0.5 text-[11px] text-[#ECF1F7]"
+                          >
+                            {b.active ? "Hide" : "Show"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiRequest("DELETE", `/api/admin/broadcasts/${encodeURIComponent(b.id)}`);
+                              await Promise.all([loadCommandCenter(), refreshBroadcasts()]);
+                            }}
+                            className="text-[#7E92A8] hover:text-rose-400"
+                            aria-label="Delete broadcast"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                    {!commandCenter?.broadcasts?.length && <p className="py-4 text-[#7E92A8]">No broadcasts sent yet.</p>}
+                  </div>
+                </section>
+              </div>
+
+              <div className="grid gap-6 lg:grid-cols-2">
+                <form onSubmit={handleSaveAppearance} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+                    <Palette className="h-4 w-4 text-[#DFC07A]" />
+                    Global Appearance &amp; Announcement
+                  </div>
+                  <label className="block text-xs text-[#8FA2B7]">
+                    Default Theme (for new users)
+                    <select value={themeDraft} onChange={e => setThemeDraft(e.target.value as "dark" | "light")} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]">
+                      <option value="dark">Dark Obsidian</option>
+                      <option value="light">Light Ivory</option>
+                    </select>
+                  </label>
+                  <label className="block text-xs text-[#8FA2B7]">
+                    Tagline
+                    <input value={taglineDraft} onChange={e => setTaglineDraft(e.target.value)} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
+                  </label>
+                  <label className="block text-xs text-[#8FA2B7]">
+                    Browser Home Announcement Banner
+                    <textarea rows={2} value={announceDraft} onChange={e => setAnnounceDraft(e.target.value)} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
+                  </label>
+                  <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Save Global Appearance</button>
+                </form>
+
+                <div className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Official Built-in Modules ({builtinApps.length})</h2>
+                  <form onSubmit={handleAddBuiltinApp} className="space-y-2">
+                    <input required value={biName} onChange={e => setBiName(e.target.value)} placeholder="Module name" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-1.5 text-xs text-[#ECF1F7]" />
+                    <input value={biDesc} onChange={e => setBiDesc(e.target.value)} placeholder="Short description" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-1.5 text-xs text-[#ECF1F7]" />
+                    <input required value={biTarget} onChange={e => setBiTarget(e.target.value)} placeholder="Target (.awe domain or https:// URL)" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-1.5 font-mono text-xs text-[#ECF1F7]" />
+                    <button type="submit" className="w-full rounded-lg border border-[#DFC07A]/60 bg-[#1A2636] py-1.5 text-xs font-semibold text-[#DFC07A]">Add Built-in Module</button>
+                  </form>
+                  <div className="divide-y divide-[#1E2C3D] text-xs max-h-36 overflow-y-auto">
+                    {builtinApps.map(b => (
+                      <div key={b.id} className="flex items-center justify-between py-1.5">
+                        <div className="min-w-0">
+                          <div className="font-medium text-[#ECF1F7]">{b.name}</div>
+                          <div className="truncate font-mono text-[11px] text-[#7E92A8]">{b.launchTarget}</div>
+                        </div>
+                        <button type="button" onClick={() => void handleDeleteBuiltinApp(b.id)} className="text-[#7E92A8] hover:text-rose-400">
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     ))}
                   </div>
                 </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
+              </div>
 
-      {/* 5. FOUNDER ONEBANK CONTROLS */}
-      {tab === "onebank" && isFounder && economy && (
-        <div className="space-y-5">
-          <div className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-4">
-            <h2 className="font-display text-base font-semibold text-[#F3F7FC]">ONEBANK Monetary Controls &amp; Reference Rates</h2>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <label className="text-xs text-[#8FA2B7]">
-                Fee % routed to ONEBANK
-                <input type="number" step="0.1" min="0" max="10" value={feeDraft} onChange={e => setFeeDraft(e.target.value)} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 font-mono text-xs text-[#ECF1F7]" />
-              </label>
-              {economy.rates.map(r => (
-                <label key={r.symbol} className="text-xs text-[#8FA2B7]">
-                  1 ONE → {r.symbol} ({r.label})
-                  <input
-                    type="number"
-                    step="any"
-                    min="0"
-                    value={rateDraft[r.symbol] ?? "0"}
-                    onChange={e => setRateDraft(d => ({ ...d, [r.symbol]: e.target.value }))}
-                    className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 font-mono text-xs text-[#ECF1F7]"
-                  />
-                </label>
-              ))}
-            </div>
-            <button type="button" onClick={() => void handleSaveRates()} className="rounded-lg bg-[#DFC07A] px-5 py-2.5 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296]">
-              Save ONEBANK Rates &amp; Fee
-            </button>
-          </div>
-
-          {protocolConfig && (
-            <div className="grid gap-3 sm:grid-cols-3 text-xs">
-              <label className="flex items-center justify-between rounded-xl border border-[#223042] bg-[#111924] p-4">
-                <span>Open Registration</span>
-                <input type="checkbox" checked={protocolConfig.openRegistration} onChange={e => void updateProtocolConfig({ openRegistration: e.target.checked })} />
-              </label>
-              <label className="flex items-center justify-between rounded-xl border border-[#223042] bg-[#111924] p-4">
-                <span>Require Signed Messages</span>
-                <input type="checkbox" checked={protocolConfig.requireSignedMessages} onChange={e => void updateProtocolConfig({ requireSignedMessages: e.target.checked })} />
-              </label>
-              <label className="flex items-center justify-between rounded-xl border border-[#223042] bg-[#111924] p-4">
-                <span>Maintenance Mode</span>
-                <input type="checkbox" checked={protocolConfig.maintenanceMode} onChange={e => void updateProtocolConfig({ maintenanceMode: e.target.checked })} />
-              </label>
+              <div className="grid gap-6 lg:grid-cols-5">
+                <form onSubmit={handleAddRule} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3 lg:col-span-2">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Publish Network Rule</h2>
+                  <input required value={ruleTitle} onChange={e => setRuleTitle(e.target.value)} placeholder="Rule title" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
+                  <input value={ruleCat} onChange={e => setRuleCat(e.target.value)} placeholder="Category" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
+                  <textarea required rows={3} value={ruleBody} onChange={e => setRuleBody(e.target.value)} placeholder="Rule statement…" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
+                  <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Publish Rule</button>
+                </form>
+                <div className="space-y-2.5 lg:col-span-3">
+                  {rules.map(r => (
+                    <div key={r.id} className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-[10px] uppercase tracking-wider text-[#DFC07A]">{r.category}</div>
+                          <div className="text-sm font-semibold text-[#ECF1F7]">{r.title}</div>
+                        </div>
+                        <button type="button" onClick={() => void handleDeleteRule(r.id)} className="text-[#7E92A8] hover:text-rose-400" aria-label="Delete rule">
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <p className="text-xs text-[#9EB0C3]">{r.body}</p>
+                    </div>
+                  ))}
+                  {rules.length === 0 && <div className="rounded-xl border border-dashed border-[#243347] bg-[#111924] p-6 text-center text-xs text-[#7E92A8]">No network rules published yet.</div>}
+                </div>
+              </div>
             </div>
           )}
-        </div>
-      )}
 
-      {/* 6. NODES & USERS MODERATION */}
-      {tab === "nodes" && (canNodes || isFounder) && (
-        <div className="space-y-6">
-          <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
-            <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Nodes Moderation &amp; Tier Promotion ({nodes.length})</h2>
-            <div className="divide-y divide-[#1E2C3D] text-xs">
-              {nodes.map(n => (
-                <div key={n.nodeId} className="flex flex-wrap items-center justify-between gap-3 py-3">
+          {/* F7. EXCLUSIVE SINGLE-ADMIN LOCK, AUDIT EXPLORER & SQLITE BACKUPS */}
+          {founderTab === "security" && (
+            <div className="space-y-6">
+              <div className="rounded-xl border border-[#DFC07A]/35 bg-[#111924] p-5 space-y-2.5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+                  <UserCheck className="h-4 w-4 text-[#DFC07A]" />
+                  Exclusive Single-Admin Lock (Միակ ադմինը դուք եք)
+                </div>
+                <p className="text-xs leading-relaxed text-[#9EB0C3]">
+                  Only your single Founder <span className="font-mono text-[#DFC07A]">{adminStatus?.lockedFounderAweId || "AWE-ID"}</span> holds Admin access across the entire AWENET network. Secondary admins, delegated staff roles, and role promotions are permanently disabled by server middleware and SQLite database triggers.
+                </p>
+              </div>
+
+              {/* Backups */}
+              <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <div className="font-mono text-[#DFC07A]">{n.nodeId}</div>
-                    <div className="text-[#9EB0C3]">{n.clusterName} · {n.cpuCores} CPU · {n.ramGb}G RAM · {n.status}</div>
+                    <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Zero-Loss Persistence &amp; SQLite Snapshots</h2>
+                    <p className="text-[11px] text-[#8FA2B7]">Safe additive migrations &amp; live SQLite backup files.</p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={backupBusy}
+                    onClick={async () => {
+                      setBackupBusy(true);
+                      try {
+                        await apiRequest("POST", "/api/admin/backups", { label: "manual" });
+                        await loadBackups();
+                        notify("SQLite snapshot created cleanly.");
+                      } catch (err) {
+                        notify(err instanceof Error ? err.message : "Backup failed.");
+                      } finally {
+                        setBackupBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#DFC07A] px-3.5 py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-50"
+                  >
+                    <Database className="h-3.5 w-3.5" />
+                    {backupBusy ? "Creating…" : "Create Backup Now"}
+                  </button>
+                </div>
+
+                {persistence && (
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+                    <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                      <div className="text-[#7E92A8]">Engine &amp; Schema</div>
+                      <div className="mt-1 font-mono font-semibold text-[#ECF1F7]">{persistence.dbEngine} · v{persistence.schemaVersion}</div>
+                    </div>
+                    <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                      <div className="text-[#7E92A8]">DB Integrity</div>
+                      <div className={`mt-1 font-semibold ${persistence.integrityOk ? "text-[#4EC49F]" : "text-rose-400"}`}>{persistence.integrityOk ? "Verified OK" : "Check Needed"}</div>
+                    </div>
+                    <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                      <div className="text-[#7E92A8]">Saved Snapshots</div>
+                      <div className="mt-1 font-mono font-semibold text-[#DFC07A]">{persistence.backupCount} / 10 max</div>
+                    </div>
+                    <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                      <div className="text-[#7E92A8]">Last Snapshot</div>
+                      <div className="mt-1 font-mono text-[11px] text-[#ECF1F7]">
+                        {persistence.latestBackupAt ? new Date(persistence.latestBackupAt).toLocaleString() : "Auto on boot"}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="divide-y divide-[#1E2C3D] rounded-xl border border-[#223042] bg-[#0D141D] max-h-52 overflow-y-auto">
+                  {backups.map(b => (
+                    <div key={b.name} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+                      <div>
+                        <div className="font-mono text-[#ECF1F7]">{b.name}</div>
+                        <div className="text-[11px] text-[#7E92A8]">{(b.sizeBytes / 1024).toFixed(1)} KB · {new Date(b.createdAt).toLocaleString()}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const token = getSessionToken();
+                            const res = await fetch(`/api/admin/backups/${encodeURIComponent(b.name)}/download`, {
+                              headers: token ? { authorization: `Bearer ${token}` } : undefined
+                            });
+                            if (!res.ok) throw new Error("Download failed.");
+                            const blob = await res.blob();
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement("a");
+                            a.href = url;
+                            a.download = b.name;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            URL.revokeObjectURL(url);
+                            notify(`Downloaded ${b.name}`);
+                          } catch (err) {
+                            notify(err instanceof Error ? err.message : "Download failed.");
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#2B3C52] px-2.5 py-1.5 text-[11px] text-[#DFC07A]"
+                      >
+                        <Download className="h-3 w-3" />
+                        Download
+                      </button>
+                    </div>
+                  ))}
+                  {backups.length === 0 && <p className="p-4 text-xs text-[#7E92A8]">No snapshots created yet.</p>}
+                </div>
+              </section>
+
+              {/* Searchable Audit Log + JSON Export */}
+              <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+                    <Shield className="h-4 w-4 text-[#DFC07A]" />
+                    Security Audit Explorer ({filteredAuditLogs.length})
                   </div>
                   <div className="flex items-center gap-2">
-                    <select
-                      value={n.tier || "standard"}
-                      onChange={e => void handleModerateNode(n.nodeId, { tier: e.target.value })}
-                      className="rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
-                    >
-                      <option value="standard">standard</option>
-                      <option value="verified">verified</option>
-                      <option value="backbone">backbone</option>
-                      <option value="core">core</option>
-                    </select>
+                    <input
+                      value={auditFilter}
+                      onChange={e => setAuditFilter(e.target.value)}
+                      placeholder="Filter action or target…"
+                      className="rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-1.5 text-xs text-[#ECF1F7]"
+                    />
                     <button
                       type="button"
-                      onClick={() => void handleModerateNode(n.nodeId, { status: n.status === "online" ? "offline" : "online" })}
-                      className="rounded-lg border border-[#2B3C52] px-2.5 py-1.5 text-[#ECF1F7]"
+                      onClick={() => void downloadAuditExport()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3C52] bg-[#0D141D] px-3 py-1.5 text-xs text-[#DFC07A] hover:border-[#DFC07A]"
                     >
-                      {n.status === "online" ? "Pause" : "Resume"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveNode(n.nodeId)}
-                      className="rounded-lg border border-rose-500/40 px-2.5 py-1.5 text-rose-300"
-                    >
-                      Remove
+                      <FileDown className="h-3.5 w-3.5" />
+                      Export JSON
                     </button>
                   </div>
                 </div>
-              ))}
-              {nodes.length === 0 && <p className="py-4 text-[#7E92A8]">No active nodes registered.</p>}
-            </div>
-          </section>
-
-          {isFounder && adminOverview && (
-            <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
-              <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Registered Identities ({adminOverview.users.length})</h2>
-              <div className="divide-y divide-[#1E2C3D] text-xs">
-                {adminOverview.users.map(u => (
-                  <div key={u.aweId} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
-                    <div>
-                      <span className="font-medium text-[#ECF1F7]">{u.alias}</span>
-                      <span className="ml-2 font-mono text-[#7E92A8]">{shortId(u.aweId, 8, 5)}</span>
-                      <span className="ml-2 text-[#DFC07A]">{u.role}</span>
+                <div className="divide-y divide-[#1E2C3D] text-xs max-h-64 overflow-y-auto">
+                  {filteredAuditLogs.slice(0, 60).map(log => (
+                    <div key={log.id} className="flex items-center justify-between gap-4 py-2">
+                      <span className="font-mono text-[#ECF1F7]">{log.action}</span>
+                      <span className="truncate text-[#7E92A8]">{log.targetType}:{log.targetId}</span>
+                      <span className="font-mono text-[#7E92A8] shrink-0">{new Date(log.createdAt).toLocaleTimeString()}</span>
                     </div>
-                    {u.role !== "founder" && (
-                      <button
-                        type="button"
-                        onClick={() => void moderateUser(u.aweId, u.status === "active" ? "suspended" : "active")}
-                        className={`rounded border px-2.5 py-1 text-[11px] ${u.status === "active" ? "border-rose-500/40 text-rose-300" : "border-[#4EC49F]/40 text-[#4EC49F]"}`}
-                      >
-                        {u.status === "active" ? "Suspend" : "Restore"}
-                      </button>
-                    )}
+                  ))}
+                  {filteredAuditLogs.length === 0 && <p className="py-4 text-[#7E92A8]">No matching audit entries.</p>}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* F8. PERSISTENT FOUNDER AI CHATBOT */}
+          {founderTab === "ai" && <AdminFounderChatbot metrics={m} notify={notify} />}
+        </>
+      ) : (
+        /* COMMUNITY / DELEGATED STAFF VIEW */
+        <>
+          <div className="flex flex-wrap gap-1.5 rounded-xl border border-[#223042] bg-[#0D141D] p-1.5">
+            {communityTabs
+              .filter(t => t.show)
+              .map(t => {
+                const Icon = t.icon;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setCommunityTab(t.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      communityTab === t.id ? "bg-[#1A2636] text-[#DFC07A]" : "text-[#9EB0C3] hover:text-[#ECF1F7]"
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {t.label}
+                  </button>
+                );
+              })}
+          </div>
+
+          {communityTab === "bounties" && (
+            <div className="grid gap-6 lg:grid-cols-5">
+              {canBounties && (
+                <form onSubmit={handleCreateBounty} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3 lg:col-span-2">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Publish Network Bounty</h2>
+                  <input required value={bntTitle} onChange={e => setBntTitle(e.target.value)} placeholder="Quest title" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
+                  <textarea required rows={3} value={bntDesc} onChange={e => setBntDesc(e.target.value)} placeholder="Requirements & completion proof…" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="text-[11px] text-[#8FA2B7]">
+                      Reward (ONE)
+                      <input type="number" step="0.1" min="0.1" value={bntReward} onChange={e => setBntReward(e.target.value)} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-1.5 font-mono text-xs text-[#ECF1F7]" />
+                    </label>
+                    <label className="text-[11px] text-[#8FA2B7]">
+                      Max Winners
+                      <input type="number" min="1" value={bntMaxWinners} onChange={e => setBntMaxWinners(e.target.value)} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-1.5 font-mono text-xs text-[#ECF1F7]" />
+                    </label>
                   </div>
-                ))}
-              </div>
-              {adminOverview.reports.length > 0 && (
-                <div className="border-t border-[#1E2C3D] pt-4 space-y-2">
-                  <div className="text-xs font-semibold text-[#A7B7C8]">Reported Apps Queue</div>
-                  {adminOverview.reports.map(r => (
-                    <div key={r.id} className="flex items-center justify-between gap-3 rounded-lg bg-[#0D141D] p-3 text-xs">
-                      <div>
-                        <div className="font-medium text-[#ECF1F7]">{r.appName}</div>
-                        <div className="text-[#8FA2B7]">{r.reason}</div>
+                  <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Publish Bounty</button>
+                </form>
+              )}
+              <div className={`space-y-3 ${canBounties ? "lg:col-span-3" : "lg:col-span-5"}`}>
+                {bounties.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[#243347] bg-[#111924] p-8 text-center text-xs text-[#8FA2B7]">
+                    No bounties published yet.
+                  </div>
+                ) : (
+                  bounties.map(b => (
+                    <div key={b.id} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-semibold text-[#ECF1F7]">{b.title}</div>
+                          <div className="text-[11px] text-[#7E92A8]">{b.status} · {b.winnersCount}/{b.maxWinners} winners</div>
+                        </div>
+                        <span className="font-mono text-sm font-bold text-[#DFC07A]">{b.reward.toFixed(2)} ONE</span>
                       </div>
-                      <div className="flex gap-2">
-                        <button type="button" onClick={() => void moderateApp(r.appId, "active")} className="rounded border border-[#2B3C52] px-2.5 py-1 text-[#4EC49F]">Keep</button>
-                        <button type="button" onClick={() => void moderateApp(r.appId, "suspended")} className="rounded border border-rose-500/40 px-2.5 py-1 text-rose-300">Suspend</button>
+                      <p className="text-xs text-[#9EB0C3]">{b.description}</p>
+                      {b.status === "open" && (
+                        <div className="flex gap-2">
+                          <input
+                            value={proofDraft[b.id] || ""}
+                            onChange={e => setProofDraft(p => ({ ...p, [b.id]: e.target.value }))}
+                            placeholder="Link or proof of completed task…"
+                            className="flex-1 rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-1.5 text-xs text-[#ECF1F7]"
+                          />
+                          <button type="button" onClick={() => void handleSubmitBountyProof(b.id)} className="rounded-lg border border-[#DFC07A]/60 bg-[#1A2636] px-3.5 py-1.5 text-xs font-medium text-[#DFC07A]">
+                            Submit Proof
+                          </button>
+                        </div>
+                      )}
+                      {b.submissions.length > 0 && (
+                        <div className="divide-y divide-[#1E2C3D] border-t border-[#1E2C3D] pt-2 text-xs">
+                          {b.submissions.map(s => (
+                            <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                              <div>
+                                <span className="font-medium text-[#ECF1F7]">{s.submitterAlias}:</span>{" "}
+                                <span className="text-[#9EB0C3]">{s.proofText}</span>
+                                <span className="ml-2 font-mono text-[10px] text-[#7E92A8]">[{s.status}]</span>
+                              </div>
+                              {canBounties && s.status === "pending" && (
+                                <div className="flex gap-1.5 shrink-0">
+                                  <button type="button" onClick={() => void handleReviewSubmission(s.id, "approved")} className="inline-flex items-center gap-1 rounded border border-[#4EC49F]/50 px-2 py-1 text-[11px] text-[#4EC49F]"><Check className="h-3 w-3" /> Pay</button>
+                                  <button type="button" onClick={() => void handleReviewSubmission(s.id, "rejected")} className="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2 py-1 text-[11px] text-rose-300"><X className="h-3 w-3" /> Reject</button>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {communityTab === "economy" && economy && (
+            <div className="space-y-5">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="rounded-xl border border-[#223042] bg-[#111924] p-4">
+                  <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Circulating Supply</div>
+                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#ECF1F7]">{economy.circulatingSupply.toFixed(3)} ONE</div>
+                </div>
+                <div className="rounded-xl border border-[#223042] bg-[#111924] p-4">
+                  <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">ONEBANK Fee Revenue</div>
+                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#DFC07A]">{economy.onebankFeeRevenue.toFixed(3)} ONE</div>
+                </div>
+                <div className="rounded-xl border border-[#223042] bg-[#111924] p-4">
+                  <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Transaction Fee Rate</div>
+                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#4EC49F]">{economy.feePercent}%</div>
+                </div>
+                <div className="rounded-xl border border-[#223042] bg-[#111924] p-4">
+                  <div className="text-[11px] uppercase tracking-wider text-[#7E92A8]">Store Orders / Volume</div>
+                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#ECF1F7]">{economy.marketplaceOrders} / {economy.totalVolume.toFixed(1)}</div>
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#223042] bg-[#111924] p-5">
+                <h2 className="mb-3 font-display text-sm font-semibold text-[#F3F7FC]">ONECOIN Official Reference Rates (per 1 ONE)</h2>
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  {economy.rates.map(r => (
+                    <div key={r.symbol} className="rounded-lg border border-[#1E2C3D] bg-[#0D141D] p-3">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-mono font-bold text-[#DFC07A]">{r.symbol}</span>
+                        <span className="text-[10px] uppercase text-[#7E92A8]">{r.kind}</span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#8FA2B7]">{r.label}</div>
+                      <div className="mt-2 font-mono text-base font-semibold tabular-nums text-[#ECF1F7]">
+                        {r.ratePerOnecoin > 0 ? r.ratePerOnecoin : "Unset"}
                       </div>
                     </div>
                   ))}
                 </div>
+              </div>
+            </div>
+          )}
+
+          {communityTab === "rules" && (
+            <div className="grid gap-6 lg:grid-cols-5">
+              {canRules && (
+                <form onSubmit={handleAddRule} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3 lg:col-span-2">
+                  <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Publish Network Rule</h2>
+                  <input required value={ruleTitle} onChange={e => setRuleTitle(e.target.value)} placeholder="Rule title" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
+                  <input value={ruleCat} onChange={e => setRuleCat(e.target.value)} placeholder="Category" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
+                  <textarea required rows={4} value={ruleBody} onChange={e => setRuleBody(e.target.value)} placeholder="Rule statement…" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
+                  <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Publish Rule</button>
+                </form>
               )}
+              <div className={`space-y-3 ${canRules ? "lg:col-span-3" : "lg:col-span-5"}`}>
+                {rules.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[#243347] bg-[#111924] p-8 text-center text-xs text-[#8FA2B7]">No network rules published yet.</div>
+                ) : (
+                  rules.map(r => (
+                    <div key={r.id} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-[10px] uppercase tracking-wider text-[#DFC07A]">{r.category}</div>
+                          <h3 className="text-sm font-semibold text-[#ECF1F7]">{r.title}</h3>
+                        </div>
+                        {canRules && (
+                          <button type="button" onClick={() => void handleDeleteRule(r.id)} className="text-[#7E92A8] hover:text-rose-400" aria-label="Delete rule">
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      <p className="text-xs leading-relaxed text-[#9EB0C3]">{r.body}</p>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {communityTab === "proposals" && (
+            <div className="grid gap-6 lg:grid-cols-5">
+              <form onSubmit={handleCreateProposal} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3 lg:col-span-2">
+                <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">New Signed Proposal</h2>
+                <input required value={propTitle} onChange={e => setPropTitle(e.target.value)} placeholder="Proposal title" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
+                <select value={propCat} onChange={e => setPropCat(e.target.value as ServerProposal["category"])} className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]">
+                  <option>Protocol</option>
+                  <option>Economy</option>
+                  <option>Security</option>
+                  <option>Ecosystem</option>
+                </select>
+                <textarea required rows={3} value={propSummary} onChange={e => setPropSummary(e.target.value)} placeholder="Rationale and impact…" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
+                <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Submit Proposal</button>
+              </form>
+              <div className="space-y-3 lg:col-span-3">
+                {proposals.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[#243347] bg-[#111924] p-8 text-center text-xs text-[#8FA2B7]">No proposals yet.</div>
+                ) : (
+                  proposals.map(p => (
+                    <div key={p.id} className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-semibold text-[#ECF1F7]">{p.title}</div>
+                          <div className="text-[11px] text-[#7E92A8]">{p.category} · {p.status} · {shortId(p.authorId, 8, 4)}</div>
+                        </div>
+                        <span className="font-mono text-xs text-[#A7B7C8]">
+                          {p.votes.filter(v => v.choice === "for").length} For / {p.votes.filter(v => v.choice === "against").length} Against
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#9EB0C3]">{p.summary}</p>
+                      <div className="flex gap-2">
+                        {(["for", "against", "abstain"] as const).map(choice => (
+                          <button key={choice} type="button" onClick={() => void voteProposal(p.id, choice)} className="rounded border border-[#2B3C52] bg-[#0D141D] px-3 py-1 text-[11px] capitalize text-[#ECF1F7] hover:border-[#DFC07A]">
+                            {choice}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {communityTab === "nodes" && canNodes && (
+            <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
+              <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Nodes Moderation ({nodes.length})</h2>
+              <div className="divide-y divide-[#1E2C3D] text-xs">
+                {nodes.map(n => (
+                  <div key={n.nodeId} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                    <div>
+                      <div className="font-mono text-[#DFC07A]">{n.nodeId}</div>
+                      <div className="text-[#9EB0C3]">{n.clusterName} · {n.cpuCores} CPU · {n.ramGb}G RAM · {n.status}</div>
+                    </div>
+                    <button type="button" onClick={() => void handleModerateNode(n.nodeId, { status: n.status === "online" ? "offline" : "online" })} className="rounded-lg border border-[#2B3C52] px-2.5 py-1.5 text-[#ECF1F7]">
+                      {n.status === "online" ? "Pause" : "Resume"}
+                    </button>
+                  </div>
+                ))}
+              </div>
             </section>
           )}
-        </div>
-      )}
 
-      {/* 7. GLOBAL APPEARANCE & BUILT-IN APPS */}
-      {tab === "appearance" && isFounder && (
-        <div className="grid gap-6 lg:grid-cols-2">
-          <form onSubmit={handleSaveAppearance} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
-            <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Global Appearance &amp; Announcement</h2>
-            <label className="block text-xs text-[#8FA2B7]">
-              Default Theme (for new users)
-              <select value={themeDraft} onChange={e => setThemeDraft(e.target.value as "dark" | "light")} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]">
-                <option value="dark">Dark Obsidian</option>
-                <option value="light">Light Ivory</option>
-              </select>
-            </label>
-            <label className="block text-xs text-[#8FA2B7]">
-              Tagline
-              <input value={taglineDraft} onChange={e => setTaglineDraft(e.target.value)} className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
-            </label>
-            <label className="block text-xs text-[#8FA2B7]">
-              Global Announcement Banner (Browser Home)
-              <textarea rows={3} value={announceDraft} onChange={e => setAnnounceDraft(e.target.value)} placeholder="Leave blank to hide banner" className="mt-1 w-full rounded-lg border border-[#223042] bg-[#0A0F16] p-3 text-xs text-[#ECF1F7]" />
-            </label>
-            <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Save Global Appearance</button>
-          </form>
-
-          <div className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-4">
-            <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Official Built-in Modules</h2>
-            <form onSubmit={handleAddBuiltinApp} className="space-y-2.5">
-              <input required value={biName} onChange={e => setBiName(e.target.value)} placeholder="Module name" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
-              <input value={biDesc} onChange={e => setBiDesc(e.target.value)} placeholder="Short description" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
-              <input required value={biTarget} onChange={e => setBiTarget(e.target.value)} placeholder="Target (.awe domain or https:// URL)" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 font-mono text-xs text-[#ECF1F7]" />
-              <button type="submit" className="w-full rounded-lg border border-[#DFC07A]/60 bg-[#1A2636] py-2 text-xs font-semibold text-[#DFC07A]">Add Built-in Module</button>
-            </form>
-            <div className="divide-y divide-[#1E2C3D] text-xs">
-              {builtinApps.map(b => (
-                <div key={b.id} className="flex items-center justify-between py-2">
-                  <div className="min-w-0">
-                    <div className="font-medium text-[#ECF1F7]">{b.name}</div>
-                    <div className="truncate font-mono text-[11px] text-[#7E92A8]">{b.launchTarget}</div>
-                  </div>
-                  <button type="button" onClick={() => void handleDeleteBuiltinApp(b.id)} className="text-[#7E92A8] hover:text-rose-400">
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+          {communityTab === "backups" && persistence && (
+            <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-4">
+              <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">SQLite Engine &amp; Integrity</h2>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+                <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                  <div className="text-[#7E92A8]">Engine &amp; Schema</div>
+                  <div className="mt-1 font-mono font-semibold text-[#ECF1F7]">{persistence.dbEngine} · v{persistence.schemaVersion}</div>
                 </div>
-              ))}
-              {builtinApps.length === 0 && <p className="py-2 text-[#7E92A8]">No built-in modules configured.</p>}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 8. DELEGATED STAFF ROLES */}
-      {tab === "staff" && isFounder && (
-        <div className="grid gap-6 lg:grid-cols-2">
-          <form onSubmit={handleAppointStaff} className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
-            <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Appoint Delegated Staff Helper</h2>
-            <p className="text-[11px] text-[#8FA2B7]">Staff receive only the checked permissions below. They cannot appoint other staff or access ONEBANK rates / AI.</p>
-            <select value={staffAweId} onChange={e => setStaffAweId(e.target.value)} className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]">
-              <option value="">Select identity…</option>
-              {directory.map(u => (
-                <option key={u.aweId} value={u.aweId}>{u.alias} ({shortId(u.aweId, 6, 4)})</option>
-              ))}
-            </select>
-            <input value={staffTitle} onChange={e => setStaffTitle(e.target.value)} placeholder="Role title (e.g. Node Steward)" className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]" />
-            <div className="flex flex-wrap gap-2">
-              {availPerms.map(perm => (
-                <button
-                  key={perm}
-                  type="button"
-                  onClick={() => setStaffPerms(p => (p.includes(perm) ? p.filter(x => x !== perm) : [...p, perm]))}
-                  className={`rounded border px-2.5 py-1 font-mono text-[11px] ${staffPerms.includes(perm) ? "border-[#DFC07A] bg-[#1A2636] text-[#DFC07A]" : "border-[#223042] text-[#7E92A8]"}`}
-                >
-                  {perm}
-                </button>
-              ))}
-            </div>
-            <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017]">Appoint Staff</button>
-          </form>
-          <div className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
-            <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Active Staff ({staffList.length})</h2>
-            <div className="divide-y divide-[#1E2C3D] text-xs">
-              {staffList.map(s => (
-                <div key={s.aweId} className="flex items-start justify-between gap-2 py-2.5">
-                  <div>
-                    <div className="font-medium text-[#ECF1F7]">{s.alias} · <span className="text-[#DFC07A]">{s.title}</span></div>
-                    <div className="mt-0.5 font-mono text-[11px] text-[#7E92A8]">{s.permissions.join(", ")}</div>
-                  </div>
-                  <button type="button" onClick={() => void handleRemoveStaff(s.aweId)} className="text-[#7E92A8] hover:text-rose-400">
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                  <div className="text-[#7E92A8]">DB Integrity</div>
+                  <div className={`mt-1 font-semibold ${persistence.integrityOk ? "text-[#4EC49F]" : "text-rose-400"}`}>{persistence.integrityOk ? "Verified OK" : "Check Needed"}</div>
                 </div>
-              ))}
-              {staffList.length === 0 && <p className="py-2 text-[#7E92A8]">No delegated staff appointed yet.</p>}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 9. FOUNDER-ONLY PRIVATE AI */}
-      {tab === "ai" && isFounder && (
-        <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
-              <Bot className="h-4 w-4 text-[#DFC07A]" />
-              Founder Private AI Assistant
-            </div>
-            <span className="text-[11px] font-mono text-[#4EC49F]">Strictly Founder-Only (403 for others)</span>
-          </div>
-          <div className="h-80 overflow-y-auto rounded-xl border border-[#1E2C3D] bg-[#0D141D] p-4 space-y-3">
-            {aiMessages.length === 0 ? (
-              <p className="text-xs text-[#7E92A8]">
-                Ask your private executive assistant about network strategy, rules, bounties, or live economy metrics (Armenian or English). Requires <span className="font-mono text-[#ECF1F7]">GEMINI_API_KEY</span> set in Settings &gt; Secrets.
-              </p>
-            ) : (
-              aiMessages.map((m, i) => (
-                <div
-                  key={i}
-                  className={`max-w-[85%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
-                    m.role === "founder"
-                      ? "ml-auto bg-[#DFC07A] text-[#0B1017] font-medium"
-                      : "bg-[#16202E] text-[#ECF1F7] border border-[#223042]"
-                  }`}
-                >
-                  {m.text}
+                <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                  <div className="text-[#7E92A8]">Saved Snapshots</div>
+                  <div className="mt-1 font-mono font-semibold text-[#DFC07A]">{persistence.backupCount} / 10 max</div>
                 </div>
-              ))
-            )}
-          </div>
-          <form onSubmit={handleAskAi} className="flex gap-2">
-            <input
-              value={aiPrompt}
-              onChange={e => setAiPrompt(e.target.value)}
-              placeholder="Write a command or question in Armenian or English…"
-              className="flex-1 rounded-xl border border-[#223042] bg-[#0A0F16] px-3.5 py-2.5 text-xs text-[#ECF1F7]"
-            />
-            <button
-              type="submit"
-              disabled={aiBusy}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#DFC07A] px-4 py-2.5 text-xs font-semibold text-[#0B1017] disabled:opacity-50"
-            >
-              <Send className="h-3.5 w-3.5" />
-              {aiBusy ? "Thinking…" : "Send"}
-            </button>
-          </form>
-        </section>
-      )}
-
-      {/* Audit Log */}
-      <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3">
-        <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
-          <Shield className="h-4 w-4 text-[#DFC07A]" />
-          Security Audit Log ({auditLogs.length})
-        </div>
-        {auditLogs.length === 0 ? (
-          <p className="text-xs text-[#8FA2B7]">No events recorded yet.</p>
-        ) : (
-          <div className="divide-y divide-[#1E2C3D] text-xs max-h-56 overflow-y-auto">
-            {auditLogs.slice(0, 20).map(log => (
-              <div key={log.id} className="flex items-center justify-between gap-4 py-2">
-                <span className="font-mono text-[#ECF1F7]">{log.action}</span>
-                <span className="truncate text-[#7E92A8]">{log.targetType}:{log.targetId}</span>
-                <span className="font-mono text-[#7E92A8] shrink-0">{new Date(log.createdAt).toLocaleTimeString()}</span>
+                <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                  <div className="text-[#7E92A8]">Founder Lock</div>
+                  <div className="mt-1 font-semibold text-[#4EC49F]">{persistence.founderLocked ? "Sealed Forever" : "Unclaimed"}</div>
+                </div>
               </div>
-            ))}
-          </div>
-        )}
-      </section>
+            </section>
+          )}
+        </>
+      )}
     </div>
   );
 }

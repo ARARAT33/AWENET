@@ -131,13 +131,41 @@ export interface ServerMessage {
   attachment: { fileId: string; name: string; size: number; cid: string; mimeType?: string } | null;
 }
 
+export interface FileServerReplica {
+  serverId: string;
+  serverLabel: string;
+  region: string;
+  role: string;
+  chunkIndices: number[];
+  totalBytes: number;
+  status: "healthy" | "degraded" | "missing";
+  verifiedAt: number;
+}
+
+export interface StorageServerPool {
+  serverId: string;
+  label: string;
+  region: string;
+  role: string;
+  kind: "pool" | "node";
+  status: "online";
+  storedFiles: number;
+  totalShards: number;
+  totalBytes: number;
+}
+
 export interface ServerFile {
   id: string;
   cid: string;
   name: string;
   mimeType: string;
   sizeBytes: number;
+  totalChunks?: number;
   pinned: boolean;
+  replicationFactor?: number;
+  healthyServers?: number;
+  totalServers?: number;
+  serverReplicas?: FileServerReplica[];
   createdAt: number;
 }
 
@@ -181,6 +209,8 @@ export interface ServerDoc {
   id: string;
   title: string;
   content: string;
+  docType?: "document" | "slides" | "sheet";
+  meta?: Record<string, unknown>;
   updatedAt: number;
   createdAt?: number;
 }
@@ -244,7 +274,20 @@ export interface ServerContribution {
 export interface AdminStatus {
   isFounder: boolean;
   needsFounderClaim: boolean;
+  founderLocked: boolean;
+  founderExists?: boolean;
+  lockedFounderAweId: string | null;
+  lockedFounderAlias: string | null;
+  lockedAt: number | null;
   envPasscodeConfigured: boolean;
+}
+
+export interface FounderBroadcast {
+  id: string;
+  title: string;
+  message: string;
+  severity: "info" | "warning" | "critical";
+  createdAt: number;
 }
 
 export interface AdminOverview {
@@ -258,6 +301,8 @@ export interface AdminOverview {
 
 export interface HealthInfo {
   status: string;
+  version?: string;
+  release?: string;
   runtime: string;
   database: string;
   nativeRustP2P: string;
@@ -324,10 +369,15 @@ interface AwenetContextValue {
     bio?: string,
     opts?: { netsklPassphrase?: string; optionalPasscode?: string }
   ) => Promise<{ netsklSecret: string; filename: string }>;
-  lastNetsklBackup: { filename: string; secret: string; aweId: string } | null;
+  lastNetsklBackup: { filename: string; secret: string; content: string; aweId: string } | null;
   clearLastNetsklBackup: () => void;
   signInWithStoredKey: () => Promise<void>;
+  signInWithPasscode: (identifier: string, passcode: string) => Promise<void>;
+  forgetLocalKey: () => Promise<void>;
   importVaultAndLogin: (vaultJson: string, passphrase: string, aliasFallback?: string) => Promise<void>;
+  appLocked: boolean;
+  lockApp: () => void;
+  unlockApp: (passcode: string) => Promise<void>;
   logout: () => Promise<void>;
 
   updateProfile: (alias: string, bio: string) => Promise<void>;
@@ -392,10 +442,34 @@ interface AwenetContextValue {
   uploadVoiceNote: (blob: Blob, durationSec: number) => Promise<ServerFile>;
 
   files: ServerFile[];
+  storageServers: StorageServerPool[];
   refreshFiles: () => Promise<void>;
-  uploadFiles: (list: FileList | null) => Promise<ServerFile[]>;
+  uploadFiles: (list: FileList | null, replicationFactor?: number) => Promise<ServerFile[]>;
+  uploadTextAsFile: (name: string, text: string, mimeType?: string, replicationFactor?: number) => Promise<ServerFile>;
   deleteFile: (id: string) => Promise<void>;
-  verifyFile: (id: string) => Promise<{ valid: boolean; storedCid: string; computedCid: string }>;
+  verifyFile: (id: string) => Promise<{
+    valid: boolean;
+    storedCid: string;
+    computedCid: string;
+    allChunksRecoverable?: boolean;
+    fullyReplicated?: boolean;
+    healthyServers?: number;
+    totalServers?: number;
+    perServer?: Array<{
+      serverId: string;
+      serverLabel: string;
+      region: string;
+      status: "healthy" | "degraded" | "missing";
+      verifiedChunks: number;
+      expectedChunks: number;
+      bytesOnDisk: number;
+    }>;
+  }>;
+  replicateFile: (id: string, replicationFactor?: number) => Promise<void>;
+  dropFileServerReplica: (id: string, serverId: string) => Promise<void>;
+  openFileInEditor: (file: ServerFile) => Promise<void>;
+  pendingEditorDocId: string | null;
+  clearPendingEditorDocId: () => void;
   downloadFile: (id: string, name: string) => Promise<void>;
 
   sites: ServerSite[];
@@ -422,7 +496,13 @@ interface AwenetContextValue {
 
   docs: ServerDoc[];
   tasks: ServerTask[];
-  saveDoc: (id: string, title: string, content: string) => Promise<void>;
+  saveDoc: (
+    id: string,
+    title: string,
+    content: string,
+    docType?: "document" | "slides" | "sheet",
+    meta?: Record<string, unknown>
+  ) => Promise<void>;
   deleteDoc: (id: string) => Promise<void>;
   saveTask: (task: Omit<ServerTask, "updatedAt" | "assigneeId">) => Promise<void>;
   deleteTask: (id: string) => Promise<void>;
@@ -434,7 +514,11 @@ interface AwenetContextValue {
 
   adminStatus: AdminStatus | null;
   adminOverview: AdminOverview | null;
+  founderBroadcasts: FounderBroadcast[];
+  refreshBroadcasts: () => Promise<void>;
+  dismissBroadcast: (id: string) => void;
   claimOrUnlockFounder: (passcode: string) => Promise<void>;
+  lockFounderForever: () => Promise<void>;
   refreshAdminOverview: () => Promise<void>;
   updateProtocolConfig: (patch: Partial<ServerProtocolConfig>) => Promise<void>;
   moderateUser: (aweId: string, status: "active" | "suspended") => Promise<void>;
@@ -476,10 +560,26 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   });
   const [builtinApps, setBuiltinApps] = useState<BuiltinApp[]>([]);
   const [authFactors, setAuthFactors] = useState<AuthFactorsInfo | null>(null);
-  const [lastNetsklBackup, setLastNetsklBackup] = useState<{ filename: string; secret: string; aweId: string } | null>(null);
+  const [lastNetsklBackup, setLastNetsklBackup] = useState<{ filename: string; secret: string; content: string; aweId: string } | null>(null);
 
-  const [activeModule, setActiveModule] = useState<ModuleId>("browser");
-  const [advancedMode, setAdvancedModeState] = useState(false);
+  const [activeModule, setActiveModuleState] = useState<ModuleId>(() => {
+    try {
+      const saved = window.localStorage.getItem("awenet.activeModule") as ModuleId | null;
+      return saved || "browser";
+    } catch {
+      return "browser";
+    }
+  });
+  const setActiveModule = useCallback((id: ModuleId) => {
+    setActiveModuleState(id);
+    try {
+      window.localStorage.setItem("awenet.activeModule", id);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+  const [advancedMode, setAdvancedModeState] = useState(true);
+  const [appLocked, setAppLocked] = useState(false);
   const [pendingBrowserTarget, setPendingBrowserTarget] = useState<string | null>(null);
 
   const [balanceMinor, setBalanceMinor] = useState(0);
@@ -501,6 +601,8 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   const [typingUsers, setTypingUsers] = useState<Record<string, Array<{ aweId: string; alias: string }>>>({});
 
   const [files, setFiles] = useState<ServerFile[]>([]);
+  const [storageServers, setStorageServers] = useState<StorageServerPool[]>([]);
+  const [pendingEditorDocId, setPendingEditorDocId] = useState<string | null>(null);
   const [sites, setSites] = useState<ServerSite[]>([]);
   const [apps, setApps] = useState<ServerApp[]>([]);
   const [docs, setDocs] = useState<ServerDoc[]>([]);
@@ -509,6 +611,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   const [proposals, setProposals] = useState<ServerProposal[]>([]);
   const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
   const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
+  const [founderBroadcasts, setFounderBroadcasts] = useState<FounderBroadcast[]>([]);
   const [auditLogs, setAuditLogs] = useState<ServerAuditLog[]>([]);
 
   const [rtcState, setRtcState] = useState<WebRtcSessionState>({ status: "idle", localSdp: "", remoteNodeId: "", error: "" });
@@ -577,8 +680,12 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshFiles = useCallback(async () => {
-    const res = await apiRequest<{ files: ServerFile[] }>("GET", "/api/files");
-    setFiles(res.files);
+    const [fRes, sRes] = await Promise.all([
+      apiRequest<{ files: ServerFile[] }>("GET", "/api/files"),
+      apiRequest<{ servers: StorageServerPool[] }>("GET", "/api/files/servers")
+    ]);
+    setFiles(fRes.files);
+    setStorageServers(sRes.servers);
   }, []);
 
   const refreshSites = useCallback(async (q = "") => {
@@ -661,11 +768,25 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     setTheme(theme === "dark" ? "light" : "dark");
   }, [setTheme, theme]);
 
+  const refreshBroadcasts = useCallback(async () => {
+    try {
+      const res = await apiRequest<{ broadcasts: FounderBroadcast[] }>("GET", "/api/broadcasts/active");
+      setFounderBroadcasts(res.broadcasts || []);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const dismissBroadcast = useCallback((id: string) => {
+    setFounderBroadcasts(prev => prev.filter(b => b.id !== id));
+  }, []);
+
   const refreshAll = useCallback(async () => {
     await Promise.all([
       refreshHealth(),
       refreshAppearance(),
       refreshAuthFactors(),
+      refreshBroadcasts(),
       refreshWallet(),
       refreshNodes(),
       refreshChannels(),
@@ -688,6 +809,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     refreshApps,
     refreshAudit,
     refreshAuthFactors,
+    refreshBroadcasts,
     refreshChannels,
     refreshDirectory,
     refreshFiles,
@@ -813,6 +935,10 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
           void refreshApps();
         } else if (packet.event === "governance:changed") {
           void refreshGovernance();
+        } else if (packet.event === "founder:broadcast") {
+          void refreshBroadcasts();
+        } else if (packet.event === "appearance:changed") {
+          void refreshAppearance();
         }
       } catch {
         // ignore malformed packet
@@ -822,7 +948,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     ws.onclose = () => {
       setWsConnected(false);
     };
-  }, [refreshApps, refreshGovernance, refreshNodes, refreshSites, refreshWallet]);
+  }, [refreshAppearance, refreshApps, refreshBroadcasts, refreshGovernance, refreshNodes, refreshSites, refreshWallet]);
 
   const identityRef = useRef<string | null>(null);
   useEffect(() => {
@@ -833,11 +959,18 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     setAdvancedModeState(enabled);
     void dbSetKv("ui:advanced-mode", enabled);
     if (!enabled) {
-      setActiveModule(curr =>
-        curr === "overview" || curr === "twonode" || curr === "nodesmap" || curr === "developer" || curr === "governance"
-          ? "browser"
-          : curr
-      );
+      setActiveModuleState(curr => {
+        const next =
+          curr === "overview" || curr === "twonode" || curr === "nodesmap" || curr === "developer" || curr === "governance"
+            ? "browser"
+            : curr;
+        try {
+          window.localStorage.setItem("awenet.activeModule", next);
+        } catch {
+          // ignore
+        }
+        return next;
+      });
     }
   }, []);
 
@@ -863,12 +996,12 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       setThemeState(initialTheme);
       document.documentElement.dataset.theme = initialTheme;
 
-      // Resume existing opaque server session if still valid and matching local keypair
+      // Resume existing opaque server session if still valid (supports both Keyfile & Passcode logins)
       const existingToken = getSessionToken();
-      if (existingToken && storedKey) {
+      if (existingToken) {
         try {
           const me = await apiRequest<{ identity: ServerIdentity }>("GET", "/api/auth/me");
-          if (mounted && me?.identity?.aweId === storedKey.aweId) {
+          if (mounted && me?.identity?.aweId) {
             tokenRef.current = existingToken;
             setIdentity(me.identity);
             connectWebSocket(existingToken);
@@ -945,12 +1078,12 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
         signature
       });
 
-      // Mandatory encrypted .netskl keyfile generated and downloaded immediately
+      // Mandatory encrypted .netskl keyfile generated and downloaded with binary MIME so Chrome preserves exact .netskl extension
       const netsklSecret = opts?.netsklPassphrase?.trim() || (await generateNetsklSecret());
       const keyfileContent = await buildNetsklKeyfile(kp, netsklSecret);
       const safeAlias = cleanAlias.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "user";
       const filename = `${safeAlias}-${kp.aweId.slice(-6)}.netskl`;
-      triggerFileDownload(keyfileContent, filename, "application/json");
+      triggerFileDownload(keyfileContent, filename, "application/octet-stream");
 
       await establishSession(kp, reg.token, reg.identity);
       await apiRequest("POST", "/api/auth/netskl-issued", {});
@@ -958,7 +1091,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
         await apiRequest("PUT", "/api/auth/passcode", { passcode: opts.optionalPasscode.trim() });
       }
       await refreshAuthFactors();
-      setLastNetsklBackup({ filename, secret: netsklSecret, aweId: kp.aweId });
+      setLastNetsklBackup({ filename, secret: netsklSecret, content: keyfileContent, aweId: kp.aweId });
       notify(`AWE-ID created & encrypted ${filename} keyfile downloaded.`);
       return { netsklSecret, filename };
     },
@@ -1014,14 +1147,16 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     }
   }, [establishSession, localKeypair, loginWithKey, notify]);
 
+  const forgetLocalKey = useCallback(async () => {
+    setLocalKeypair(null);
+    setSessionToken(null);
+    await dbSetKv("keystore-v2", null);
+    notify("Removed stored local key from this browser.");
+  }, [notify]);
+
   const importVaultAndLogin = useCallback(
     async (vaultJson: string, passphrase: string, aliasFallback = "Operator") => {
-      let restored: AweIdentity;
-      try {
-        restored = await parseNetsklKeyfile(vaultJson, passphrase);
-      } catch {
-        restored = await decryptVault(vaultJson, passphrase);
-      }
+      const restored = await parseNetsklKeyfile(vaultJson, passphrase);
       try {
         await loginWithKey(restored, true);
       } catch (err) {
@@ -1052,6 +1187,49 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     [establishSession, loginWithKey, notify]
   );
 
+  const signInWithPasscode = useCallback(
+    async (identifier: string, passcode: string) => {
+      const res = await apiRequest<{ token: string; identity: ServerIdentity }>("POST", "/api/auth/passcode/login", {
+        identifier: identifier.trim(),
+        passcode,
+        deviceLabel: `${detectPlatformLabel()} Passcode`,
+        devicePlatform: detectPlatformLabel()
+      });
+      tokenRef.current = res.token;
+      setSessionToken(res.token);
+      setIdentity(res.identity);
+      setAppLocked(false);
+      connectWebSocket(res.token);
+      if (!meshRef.current) {
+        meshRef.current = new ZeroServerMesh(
+          `node_${res.identity.aweId.slice(4, 16)}`,
+          () => {},
+          state => setRtcState(prev => ({ ...prev, ...state }))
+        );
+      } else {
+        meshRef.current.updateNodeId(`node_${res.identity.aweId.slice(4, 16)}`);
+      }
+      await refreshAll();
+      notify(`Welcome back, ${res.identity.alias}!`);
+    },
+    [connectWebSocket, notify, refreshAll]
+  );
+
+  const lockApp = useCallback(() => {
+    if (!authFactors?.hasPasscode) {
+      notify("Set a passcode in Profile first to enable quick Screen Lock.");
+      setActiveModule("aweid");
+      return;
+    }
+    setAppLocked(true);
+  }, [authFactors?.hasPasscode, notify, setActiveModule]);
+
+  const unlockApp = useCallback(async (passcode: string) => {
+    await apiRequest("POST", "/api/auth/passcode/verify", { passcode });
+    setAppLocked(false);
+    notify("Unlocked.");
+  }, [notify]);
+
   const logout = useCallback(async () => {
     try {
       await apiRequest("POST", "/api/auth/logout");
@@ -1060,6 +1238,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     }
     tokenRef.current = null;
     setSessionToken(null);
+    setAppLocked(false);
     wsRef.current?.close();
     wsRef.current = null;
     setWsConnected(false);
@@ -1068,7 +1247,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     setAdminStatus(null);
     setActiveModule("browser");
     notify("Signed out. Your local AWE-ID key remains safe on this device.");
-  }, [notify]);
+  }, [notify, setActiveModule]);
 
   const updateProfile = useCallback(async (alias: string, bio: string) => {
     const res = await apiRequest<{ identity: ServerIdentity }>("PATCH", "/api/identities/me", { alias, bio });
@@ -1285,7 +1464,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     return res.file;
   }, [refreshFiles]);
 
-  const uploadFiles = useCallback(async (list: FileList | null) => {
+  const uploadFiles = useCallback(async (list: FileList | null, replicationFactor = 3) => {
     if (!list || !list.length) return [];
     const created: ServerFile[] = [];
     for (const f of Array.from(list)) {
@@ -1293,24 +1472,126 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       const res = await apiRequest<{ file: ServerFile }>("POST", "/api/files", {
         name: f.name,
         mimeType: f.type || "application/octet-stream",
-        contentBase64
+        contentBase64,
+        replicationFactor
       });
       created.push(res.file);
     }
     await refreshFiles();
-    notify(`Uploaded ${created.length} file(s) to persistent server vault.`);
+    notify(`Uploaded & replicated ${created.length} file(s) across ${replicationFactor} network servers.`);
     return created;
   }, [notify, refreshFiles]);
+
+  const uploadTextAsFile = useCallback(
+    async (name: string, text: string, mimeType = "text/plain;charset=utf-8", replicationFactor = 3) => {
+      const bytes = new TextEncoder().encode(text);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      const contentBase64 = btoa(bin);
+      const res = await apiRequest<{ file: ServerFile }>("POST", "/api/files", {
+        name,
+        mimeType,
+        contentBase64,
+        replicationFactor
+      });
+      await refreshFiles();
+      notify(`Saved "${name}" across ${res.file.healthyServers || replicationFactor} network servers.`);
+      return res.file;
+    },
+    [notify, refreshFiles]
+  );
 
   const deleteFile = useCallback(async (id: string) => {
     await apiRequest("DELETE", `/api/files/${encodeURIComponent(id)}`);
     await refreshFiles();
-    notify("File deleted.");
+    notify("File & server shards removed.");
   }, [notify, refreshFiles]);
 
   const verifyFile = useCallback(async (id: string) => {
-    return apiRequest<{ valid: boolean; storedCid: string; computedCid: string }>("GET", `/api/files/${encodeURIComponent(id)}/verify`);
-  }, []);
+    const res = await apiRequest<{
+      valid: boolean;
+      storedCid: string;
+      computedCid: string;
+      allChunksRecoverable?: boolean;
+      fullyReplicated?: boolean;
+      healthyServers?: number;
+      totalServers?: number;
+      perServer?: Array<{
+        serverId: string;
+        serverLabel: string;
+        region: string;
+        status: "healthy" | "degraded" | "missing";
+        verifiedChunks: number;
+        expectedChunks: number;
+        bytesOnDisk: number;
+      }>;
+    }>("GET", `/api/files/${encodeURIComponent(id)}/verify`);
+    await refreshFiles();
+    return res;
+  }, [refreshFiles]);
+
+  const replicateFile = useCallback(
+    async (id: string, replicationFactor?: number) => {
+      await apiRequest("POST", `/api/files/${encodeURIComponent(id)}/replicate`, {
+        ...(replicationFactor ? { replicationFactor } : {})
+      });
+      await refreshFiles();
+      notify("All server replicas verified & healed.");
+    },
+    [notify, refreshFiles]
+  );
+
+  const dropFileServerReplica = useCallback(
+    async (id: string, serverId: string) => {
+      await apiRequest("DELETE", `/api/files/${encodeURIComponent(id)}/servers/${encodeURIComponent(serverId)}`);
+      await refreshFiles();
+      notify(`Simulated outage: removed shard replica from ${serverId}. File remains downloadable from surviving servers.`);
+    },
+    [notify, refreshFiles]
+  );
+
+  const saveDoc = useCallback(
+    async (
+      id: string,
+      title: string,
+      content: string,
+      docType: "document" | "slides" | "sheet" = "document",
+      meta: Record<string, unknown> = {}
+    ) => {
+      await apiRequest("PUT", `/api/work/docs/${encodeURIComponent(id)}`, { title, content, docType, meta });
+      await refreshWork();
+      notify("Saved to AWENET Workspace.");
+    },
+    [notify, refreshWork]
+  );
+
+  const openFileInEditor = useCallback(
+    async (file: ServerFile) => {
+      const res = await apiRequest<{ textContent: string }>("GET", `/api/files/${encodeURIComponent(file.id)}/content`);
+      const lower = file.name.toLowerCase();
+      let docType: "document" | "slides" | "sheet" = "document";
+      if (lower.endsWith(".aweslide.json") || res.textContent.includes('"awenet-slides-v1"')) {
+        docType = "slides";
+      } else if (lower.endsWith(".csv") || lower.endsWith(".awesheet.json") || res.textContent.includes('"awenet-sheet-v1"')) {
+        docType = "sheet";
+      }
+      const docId = `doc_file_${file.id}`;
+      const cleanTitle = file.name.replace(/\.(awedoc\.html|aweslide\.json|awesheet\.json|html|txt|md|csv)$/i, "") || file.name;
+      await apiRequest("PUT", `/api/work/docs/${encodeURIComponent(docId)}`, {
+        title: cleanTitle,
+        content: res.textContent,
+        docType,
+        meta: { sourceFileId: file.id, sourceFileName: file.name }
+      });
+      await refreshWork();
+      setPendingEditorDocId(docId);
+      setActiveModule("awework");
+      notify(`Opened "${file.name}" in AWENET ${docType === "slides" ? "Slide Studio" : docType === "sheet" ? "Spreadsheet" : "Document Editor"}.`);
+    },
+    [notify, refreshWork, setActiveModule]
+  );
+
+  const clearPendingEditorDocId = useCallback(() => setPendingEditorDocId(null), []);
 
   const publishSite = useCallback(async (siteInput: { domain: string; title: string; description: string; category: string; html: string }) => {
     const res = await apiRequest<{ site: ServerSite }>("POST", "/api/sites", siteInput);
@@ -1354,12 +1635,6 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     notify("Report sent to Founder moderation queue.");
   }, [notify]);
 
-  const saveDoc = useCallback(async (id: string, title: string, content: string) => {
-    await apiRequest("PUT", `/api/work/docs/${encodeURIComponent(id)}`, { title, content });
-    await refreshWork();
-    notify("Document saved to database.");
-  }, [notify, refreshWork]);
-
   const deleteDoc = useCallback(async (id: string) => {
     await apiRequest("DELETE", `/api/work/docs/${encodeURIComponent(id)}`);
     await refreshWork();
@@ -1400,7 +1675,14 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     setIdentity(res.identity);
     await refreshAdminStatus();
     await refreshAdminOverview();
-    notify("Founder authorization verified server-side.");
+    notify("Founder access verified and permanently locked to your AWE-ID.");
+  }, [notify, refreshAdminOverview, refreshAdminStatus]);
+
+  const lockFounderForever = useCallback(async () => {
+    await apiRequest("POST", "/api/admin/lock-founder", {});
+    await refreshAdminStatus();
+    await refreshAdminOverview();
+    notify("Founder Admin is now permanently locked to your AWE-ID.");
   }, [notify, refreshAdminOverview, refreshAdminStatus]);
 
   const updateProtocolConfig = useCallback(async (patch: Partial<ServerProtocolConfig>) => {
@@ -1457,7 +1739,12 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     lastNetsklBackup,
     clearLastNetsklBackup: () => setLastNetsklBackup(null),
     signInWithStoredKey,
+    signInWithPasscode,
+    forgetLocalKey,
     importVaultAndLogin,
+    appLocked,
+    lockApp,
+    unlockApp,
     logout,
     updateProfile,
     updateUid,
@@ -1503,10 +1790,17 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     sendTyping,
     uploadVoiceNote,
     files,
+    storageServers,
     refreshFiles,
     uploadFiles,
+    uploadTextAsFile,
     deleteFile,
     verifyFile,
+    replicateFile,
+    dropFileServerReplica,
+    openFileInEditor,
+    pendingEditorDocId,
+    clearPendingEditorDocId,
     downloadFile: downloadProtectedFile,
     sites,
     refreshSites,
@@ -1531,7 +1825,11 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     voteProposal,
     adminStatus,
     adminOverview,
+    founderBroadcasts,
+    refreshBroadcasts,
+    dismissBroadcast,
     claimOrUnlockFounder,
+    lockFounderForever,
     refreshAdminOverview,
     updateProtocolConfig,
     moderateUser,

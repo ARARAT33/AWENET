@@ -4,8 +4,14 @@ import { registerSW } from "virtual:pwa-register";
 import App from "./App";
 import "./styles.css";
 
-registerSW({
-  immediate: true
+const updateSW = registerSW({
+  immediate: true,
+  onNeedRefresh() {
+    window.dispatchEvent(new CustomEvent("awenet:sw-update", { detail: { apply: () => void updateSW(true) } }));
+  },
+  onOfflineReady() {
+    window.dispatchEvent(new CustomEvent("awenet:sw-offline-ready"));
+  }
 });
 
 ReactDOM.createRoot(document.getElementById("root")!).render(

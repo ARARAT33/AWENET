@@ -276,7 +276,54 @@ export async function buildNetsklKeyfile(identity: AweIdentity, secretPassphrase
   );
 }
 
+export function inspectKeyfile(fileContent: string): {
+  kind: "netskl" | "vault" | "plain" | "invalid";
+  aweId?: string;
+  algorithm?: string;
+  encrypted: boolean;
+} {
+  try {
+    const parsed = JSON.parse(fileContent) as Record<string, unknown>;
+    if (parsed.format === "AWENET-NETSKL-V1" && parsed.salt && parsed.iv && parsed.payload) {
+      return {
+        kind: "netskl",
+        aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
+        algorithm: typeof parsed.algorithm === "string" ? parsed.algorithm : undefined,
+        encrypted: true
+      };
+    }
+    if (parsed.format === "awenet-encrypted-identity-v1" && parsed.salt && parsed.iv && parsed.ciphertext) {
+      return {
+        kind: "vault",
+        aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
+        encrypted: true
+      };
+    }
+    if (parsed.aweId && parsed.publicKeyJwk && parsed.privateKeyJwk) {
+      return {
+        kind: "plain",
+        aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
+        algorithm: typeof parsed.algorithm === "string" ? parsed.algorithm : undefined,
+        encrypted: false
+      };
+    }
+    return { kind: "invalid", encrypted: false };
+  } catch {
+    return { kind: "invalid", encrypted: false };
+  }
+}
+
 export async function parseNetsklKeyfile(fileContent: string, secretPassphrase: string): Promise<AweIdentity> {
+  const info = inspectKeyfile(fileContent);
+  if (info.kind === "invalid") {
+    throw new Error("This file is not a valid AWENET .netskl or JSON keyfile.");
+  }
+  if (info.kind === "plain") {
+    return decryptVault(fileContent, "");
+  }
+  if (!secretPassphrase.trim()) {
+    throw new Error("Enter the secret passphrase used to encrypt this keyfile.");
+  }
   const parsed = JSON.parse(fileContent) as {
     format?: string;
     salt?: string;
@@ -284,25 +331,29 @@ export async function parseNetsklKeyfile(fileContent: string, secretPassphrase: 
     payload?: string;
     ciphertext?: string;
   };
-  if (parsed.format === "AWENET-NETSKL-V1" && parsed.salt && parsed.iv && parsed.payload) {
-    const baseKey = await crypto.subtle.importKey("raw", toArrayBuffer(enc.encode(secretPassphrase)), "PBKDF2", false, [
-      "deriveKey"
-    ]);
-    const aesKey = await crypto.subtle.deriveKey(
-      { name: "PBKDF2", salt: toArrayBuffer(fromBase64(parsed.salt)), iterations: 150000, hash: "SHA-256" },
-      baseKey,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["decrypt"]
-    );
-    const plain = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: toArrayBuffer(fromBase64(parsed.iv)) },
-      aesKey,
-      toArrayBuffer(fromBase64(parsed.payload))
-    );
-    return JSON.parse(dec.decode(plain)) as AweIdentity;
+  try {
+    if (parsed.format === "AWENET-NETSKL-V1" && parsed.salt && parsed.iv && parsed.payload) {
+      const baseKey = await crypto.subtle.importKey("raw", toArrayBuffer(enc.encode(secretPassphrase)), "PBKDF2", false, [
+        "deriveKey"
+      ]);
+      const aesKey = await crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt: toArrayBuffer(fromBase64(parsed.salt)), iterations: 150000, hash: "SHA-256" },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["decrypt"]
+      );
+      const plain = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: toArrayBuffer(fromBase64(parsed.iv)) },
+        aesKey,
+        toArrayBuffer(fromBase64(parsed.payload))
+      );
+      return JSON.parse(dec.decode(plain)) as AweIdentity;
+    }
+    return await decryptVault(fileContent, secretPassphrase);
+  } catch {
+    throw new Error("Wrong decryption secret for this keyfile. Double-check the passphrase and try again.");
   }
-  return decryptVault(fileContent, secretPassphrase);
 }
 
 export function triggerFileDownload(content: string, filename: string, mime = "application/octet-stream") {
