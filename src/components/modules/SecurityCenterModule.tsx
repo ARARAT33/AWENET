@@ -71,7 +71,7 @@ interface SelfTestReport {
 
 export function SecurityCenterModule() {
   const { adminStatus, notify } = useAwenet();
-  const [lang, setLang] = useState<UiLang>("hy");
+  const [lang, setLang] = useState<UiLang>("en");
   const t = SECURITY_STRINGS[lang];
 
   const [overview, setOverview] = useState<SecurityOverview | null>(null);

@@ -66,7 +66,7 @@ interface WebhookLog {
 
 export function PaymentsModule() {
   const { adminStatus, notify, refreshWallet } = useAwenet();
-  const [lang, setLang] = useState<UiLang>("hy");
+  const [lang, setLang] = useState<UiLang>("en");
   const t = PAYMENT_STRINGS[lang];
 
   const [fees, setFees] = useState<FeeSchedule>({ checkoutBps: 200, subscriptionBps: 150, invoiceBps: 250, qrBps: 100 });

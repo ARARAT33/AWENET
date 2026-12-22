@@ -1,4 +1,4 @@
-name: AWENET frontend
+name: AWENET Frontend CI
 on:
   push:
     branches: [main]
@@ -15,10 +15,16 @@ jobs:
     steps:
       # This repository uses SHA-256 Git objects. Download the source archive
       # instead of using checkout versions that initialize SHA-1 repositories.
-      - name: Download source
+      - name: Download source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fL "https://codeload.github.com/ARARAT33/AWENET/tar.gz/refs/heads/main" -o source.tar.gz
-          mkdir source
+          REF="${{ github.ref_name || 'main' }}"
+          curl -fL -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/${REF}" \
+            -o source.tar.gz || \
+          curl -fL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/main" -o source.tar.gz
+          mkdir -p source
           tar -xzf source.tar.gz --strip-components=1 -C source
       - uses: actions/setup-node@v4
         with:
@@ -26,9 +32,18 @@ jobs:
       - name: Install dependencies
         working-directory: source
         run: npm install --no-audit --no-fund
+      - name: TypeScript typecheck
+        working-directory: source
+        run: npx tsc --noEmit
+      - name: Run automated tests
+        working-directory: source
+        run: npx --yes tsx --test tests/*.test.ts
       - name: Build web app
         working-directory: source
         run: npm run build
+      - name: Generate SHA256SUMS.txt
+        working-directory: source/dist
+        run: find . -type f ! -name "SHA256SUMS.txt" | sort | xargs sha256sum > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: awenet-web-dist

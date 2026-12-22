@@ -283,7 +283,7 @@ export function AuthGate() {
                 <span>
                   {publicAdmin?.founderLocked || publicAdmin?.founderExists ? (
                     <>
-                      <strong>Single-Admin Permanently Locked:</strong> Ադմինը միայն հիմնադիրն է · Ուրիշ ոչ մեկ չի կարող դառնալ ադմին։ Sign in using only the locked Founder&apos;s Passcode or <span className="font-mono">.netskl</span> keyfile.
+                      <strong>Single-Admin Permanently Locked:</strong> Only the verified Founder has admin authority. No additional admins can register. Sign in using only the locked Founder&apos;s Passcode or <span className="font-mono">.netskl</span> keyfile.
                     </>
                   ) : (
                     <>

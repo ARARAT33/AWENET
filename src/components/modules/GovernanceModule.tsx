@@ -143,6 +143,8 @@ export function GovernanceModule() {
 
   const [founderTab, setFounderTab] = useState<FounderTab>("overview");
   const [communityTab, setCommunityTab] = useState<CommunityTab>("bounties");
+  const [adminLang, setAdminLang] = useState<"en" | "hy">("en");
+  const isHy = adminLang === "hy";
 
   const [commandCenter, setCommandCenter] = useState<CommandCenterPayload | null>(null);
   const [refreshingCC, setRefreshingCC] = useState(false);
@@ -525,23 +527,23 @@ export function GovernanceModule() {
   };
 
   const founderTabs: Array<{ id: FounderTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-    { id: "overview", label: "Command Overview", icon: Activity },
-    { id: "users", label: "Users & Sessions", icon: Users },
-    { id: "treasury", label: "ONEBANK & Bounties", icon: Coins },
-    { id: "network", label: "Nodes, Cloud & Sites", icon: Server },
-    { id: "moderation", label: "Apps, Store & Votes", icon: Store },
-    { id: "broadcasts", label: "Broadcasts & Rules", icon: Megaphone },
-    { id: "security", label: "Security, Audit & Backups", icon: Shield },
-    { id: "ai", label: "Founder AI Chatbot", icon: Bot }
+    { id: "overview", label: isHy ? "Կառավարման վահանակ" : "Command Overview", icon: Activity },
+    { id: "users", label: isHy ? "Օգտատերեր և սեսիաներ" : "Users & Sessions", icon: Users },
+    { id: "treasury", label: isHy ? "ONEBANK և Bounty" : "ONEBANK & Bounties", icon: Coins },
+    { id: "network", label: isHy ? "Հանգույցներ, Cloud, Կայքեր" : "Nodes, Cloud & Sites", icon: Server },
+    { id: "moderation", label: isHy ? "Հավելվածներ և քվեարկություն" : "Apps, Store & Votes", icon: Store },
+    { id: "broadcasts", label: isHy ? "Հայտարարություններ և կանոններ" : "Broadcasts & Rules", icon: Megaphone },
+    { id: "security", label: isHy ? "Անվտանգություն, աուդիտ, backup" : "Security, Audit & Backups", icon: Shield },
+    { id: "ai", label: isHy ? "Հիմնադրի AI չաթբոթ" : "Founder AI Chatbot", icon: Bot }
   ];
 
   const communityTabs: Array<{ id: CommunityTab; label: string; icon: React.ComponentType<{ className?: string }>; show: boolean }> = [
-    { id: "bounties", label: "Bounties", icon: Award, show: true },
-    { id: "economy", label: "Economy", icon: Coins, show: true },
-    { id: "rules", label: "Rules", icon: BookOpen, show: true },
-    { id: "proposals", label: "Proposals", icon: Vote, show: true },
-    { id: "nodes", label: "Nodes Moderation", icon: Server, show: canNodes },
-    { id: "backups", label: "Integrity & Backups", icon: Database, show: true }
+    { id: "bounties", label: isHy ? "Bounty-ներ" : "Bounties", icon: Award, show: true },
+    { id: "economy", label: isHy ? "Տնտեսություն" : "Economy", icon: Coins, show: true },
+    { id: "rules", label: isHy ? "Կանոններ" : "Rules", icon: BookOpen, show: true },
+    { id: "proposals", label: isHy ? "Առաջարկներ" : "Proposals", icon: Vote, show: true },
+    { id: "nodes", label: isHy ? "Հանգույցների մոդերացիա" : "Nodes Moderation", icon: Server, show: canNodes },
+    { id: "backups", label: isHy ? "Ամբողջականություն և Backup" : "Integrity & Backups", icon: Database, show: true }
   ];
 
   const m = commandCenter?.metrics || null;
@@ -551,32 +553,71 @@ export function GovernanceModule() {
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold text-[#F3F7FC]">
-            {isFounder ? "Founder ADMIN Command Center" : "Community & Governance"}
+            {isFounder
+              ? isHy
+                ? "Հիմնադրի ADMIN կառավարման կենտրոն"
+                : "Founder ADMIN Command Center"
+              : isHy
+                ? "Համայնք և կառավարում"
+                : "Community & Governance"}
           </h1>
           <p className="mt-1 text-sm text-[#8FA2B7]">
             {isFounder
-              ? "Complete executive control over identities, active sessions, ONEBANK treasury, mesh nodes, Decontrol Cloud, sites, moderation, broadcasts, and private Gemini AI."
-              : "Network bounties, ONEBANK public economy, community rules, governance proposals, and persistence status."}
+              ? isHy
+                ? "Լիարժեք վերահսկողություն օգտատերերի, սեսիաների, ONEBANK-ի, հանգույցների, Cloud-ի, կայքերի, մոդերացիայի, հայտարարությունների և անձնական AI-ի վրա։"
+                : "Complete executive control over identities, active sessions, ONEBANK treasury, mesh nodes, Decontrol Cloud, sites, moderation, broadcasts, and private Gemini AI."
+              : isHy
+                ? "Ցանցային bounty-ներ, ONEBANK հանրային տնտեսություն, համայնքի կանոններ, առաջարկներ և պահեստավորման վիճակ։"
+                : "Network bounties, ONEBANK public economy, community rules, governance proposals, and persistence status."}
           </p>
         </div>
-        {isFounder && (
-          <button
-            type="button"
-            disabled={refreshingCC}
-            onClick={() => void refreshFounderAll()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3C52] bg-[#111924] px-3.5 py-2 text-xs font-medium text-[#ECF1F7] hover:border-[#DFC07A]/60 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshingCC ? "animate-spin" : ""}`} />
-            Refresh Telemetry
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-[#223042] bg-[#111924] p-0.5 text-[11px] font-semibold">
+            <button
+              type="button"
+              onClick={() => setAdminLang("en")}
+              className={`rounded-md px-2.5 py-1 transition-colors ${!isHy ? "bg-[#DFC07A] text-[#0D141D]" : "text-[#8FA2B7] hover:text-[#ECF1F7]"}`}
+            >
+              EN
+            </button>
+            <button
+              type="button"
+              onClick={() => setAdminLang("hy")}
+              className={`rounded-md px-2.5 py-1 transition-colors ${isHy ? "bg-[#DFC07A] text-[#0D141D]" : "text-[#8FA2B7] hover:text-[#ECF1F7]"}`}
+            >
+              HY
+            </button>
+          </div>
+          {isFounder && (
+            <button
+              type="button"
+              disabled={refreshingCC}
+              onClick={() => void refreshFounderAll()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A3A4F] bg-[#111924] px-3.5 py-2 text-xs font-medium text-[#ECF1F7] hover:border-[#DFC07A]/60 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshingCC ? "animate-spin" : ""}`} />
+              {isHy ? "Թարմացնել տվյալները" : "Refresh Telemetry"}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Strict User Rights Guarantee */}
-      <div className="flex items-start gap-2.5 rounded-xl border border-[#4EC49F]/35 bg-[#111924] px-4 py-3 text-xs text-[#9EB0C3]">
+      <div className="flex items-start gap-2.5 rounded-xl border border-[#4EC49F]/35 bg-[#111924] px-4 py-3 text-xs text-[#8FA2B7]">
         <ShieldCheck className="mt-0.5 h-4 w-4 text-[#4EC49F] shrink-0" />
         <span>
-          <strong className="text-[#ECF1F7]">User Rights &amp; Immutability Guarantee:</strong> Admin access belongs exclusively to the single verified Founder (nobody else can become admin or staff). System IDs (AWE-ID, Fingerprint, Node/File/Account IDs) are permanently immutable — only <span className="font-mono text-[#ECF1F7]">UID</span> is user-editable — and no admin can confiscate any user&apos;s ONECOIN balance.
+          <strong className="text-[#ECF1F7]">
+            {isHy ? "Օգտատերերի իրավունքների և անփոփոխության երաշխիք․" : "User Rights & Immutability Guarantee:"}
+          </strong>{" "}
+          {isHy ? (
+            <>
+              Ադմինի իրավունքը պատկանում է միայն մեկ հաստատված հիմնադրին (ուրիշ ոչ մեկ չի կարող դառնալ ադմին)։ Համակարգային ID-ները (AWE-ID, Fingerprint, Node/File/Account ID) ընդմիշտ անփոփոխ են — միայն <span className="font-mono text-[#ECF1F7]">UID</span>-ն է փոփոխելի օգտատիրոջ կողմից, և ոչ մի ադմին չի կարող առգրավել օգտատիրոջ ONECOIN մնացորդը։
+            </>
+          ) : (
+            <>
+              Admin access belongs exclusively to the single verified Founder (nobody else can become admin or staff). System IDs (AWE-ID, Fingerprint, Node/File/Account IDs) are permanently immutable — only <span className="font-mono text-[#ECF1F7]">UID</span> is user-editable — and no admin can confiscate any user&apos;s ONECOIN balance.
+            </>
+          )}
         </span>
       </div>
 
@@ -588,13 +629,19 @@ export function GovernanceModule() {
             <div>
               <div className="font-semibold text-[#F3F7FC]">
                 {adminStatus?.founderLocked
-                  ? "Founder Admin Permanently Locked · Ադմինը հաստատված է"
-                  : "Founder Lock Not Sealed Yet"}
+                  ? isHy
+                    ? "Հիմնադրի ադմին իրավունքը փակված է ընդմիշտ"
+                    : "Founder Admin Permanently Locked"
+                  : isHy
+                    ? "Հիմնադրի կողպումը դեռ հաստատված չէ"
+                    : "Founder Lock Not Sealed Yet"}
               </div>
               <div className="text-[11px] text-[#8FA2B7] font-mono">
                 {adminStatus?.founderLocked
-                  ? `Immutable owner: ${adminStatus.lockedFounderAlias || "Founder"} (${adminStatus.lockedFounderAweId}) · SQLite trigger protected`
-                  : "Click Lock Forever to seal Admin ownership permanently to this AWE-ID."}
+                  ? `${isHy ? "Անփոփոխ սեփականատեր" : "Immutable owner"}: ${adminStatus.lockedFounderAlias || "Founder"} (${adminStatus.lockedFounderAweId}) · SQLite trigger protected`
+                  : isHy
+                    ? "Սեղմեք «Փակել ընդմիշտ», որպեսզի կապեք ադմին իրավունքը միայն այս AWE-ID-ին։"
+                    : "Click Lock Forever to seal Admin ownership permanently to this AWE-ID."}
               </div>
             </div>
           </div>
@@ -602,9 +649,9 @@ export function GovernanceModule() {
             <button
               type="button"
               onClick={() => void lockFounderForever()}
-              className="rounded-lg bg-[#DFC07A] px-3.5 py-1.5 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296]"
+              className="rounded-lg bg-[#DFC07A] px-3.5 py-1.5 text-xs font-semibold text-[#0D141D]"
             >
-              Lock Forever
+              {isHy ? "Փակել ընդմիշտ" : "Lock Forever"}
             </button>
           )}
         </section>
@@ -614,41 +661,76 @@ export function GovernanceModule() {
             <Lock className="h-4 w-4 text-[#DFC07A]" />
             <span>
               {adminStatus?.founderLocked || adminStatus?.founderExists
-                ? "Founder Admin Is Permanently Locked"
+                ? isHy
+                  ? "Հիմնադրի ադմինը փակված է ընդմիշտ"
+                  : "Founder Admin Is Permanently Locked"
                 : adminStatus?.needsFounderClaim
-                  ? "First-Run Founder Claim (Permanent)"
-                  : "Unlock Founder ADMIN Dash"}
+                  ? isHy
+                    ? "Առաջին մուտքի հիմնադրի հաստատում (ընդմիշտ)"
+                    : "First-Run Founder Claim (Permanent)"
+                  : isHy
+                    ? "Բացել հիմնադրի ADMIN վահանակը"
+                    : "Unlock Founder ADMIN Dash"}
             </span>
           </div>
           {adminStatus?.founderLocked || adminStatus?.founderExists ? (
-            <p className="text-xs leading-relaxed text-[#9EB0C3]">
-              Ադմինը արդեն հաստատված է և փակված ընդմիշտ․ նոր ադմին գրանցել կամ փոխել չի կարելի։ Permanent owner:{" "}
+            <p className="text-xs leading-relaxed text-[#8FA2B7]">
+              {isHy
+                ? "Ադմինը արդեն հաստատված է և փակված ընդմիշտ․ նոր ադմին գրանցել կամ փոխել չի կարելի։ Անփոփոխ սեփականատեր՝ "
+                : "Admin ownership is permanently verified and locked; no new admin can register or replace the Founder. Permanent owner: "}
               <span className="font-mono text-[#DFC07A]">
                 {adminStatus.lockedFounderAlias || "Founder"} ({adminStatus.lockedFounderAweId || "sealed"})
               </span>
-              . Only that Founder&apos;s <span className="font-mono">.netskl</span> keyfile or passcode can access Admin Command Center.
+              .{" "}
+              {isHy ? (
+                <>Միայն հիմնադրի <span className="font-mono">.netskl</span> ֆայլը կամ գաղտնաբառը կարող է մտնել վահանակ։</>
+              ) : (
+                <>Only that Founder&apos;s <span className="font-mono">.netskl</span> keyfile or passcode can access Admin Command Center.</>
+              )}
             </p>
           ) : (
             <>
               <p className="text-xs text-[#8FA2B7]">
                 {adminStatus?.needsFounderClaim
-                  ? "Create a strong Founder passphrase (min 8 chars). Your current AWE-ID will become the permanent, immutable Founder — no future user can ever register or claim admin."
-                  : "Enter the Founder passphrase to verify ownership."}
+                  ? isHy
+                    ? "Ստեղծեք ուժեղ հիմնադրի գաղտնաբառ (առնվազն 8 նիշ)։ Ձեր ընթացիկ AWE-ID-ն կդառնա մշտական և անփոփոխ հիմնադիր — ոչ ոք այլևս չի կարող գրանցվել կամ դառնալ ադմին։"
+                    : "Create a strong Founder passphrase (min 8 chars). Your current AWE-ID will become the permanent, immutable Founder — no future user can ever register or claim admin."
+                  : isHy
+                    ? "Մուտքագրեք հիմնադրի գաղտնաբառը սեփականությունը հաստատելու համար։"
+                    : "Enter the Founder passphrase to verify ownership."}
               </p>
               <form onSubmit={handleFounderAuth} className="flex flex-wrap gap-2 max-w-md">
                 <input
                   type="password"
                   value={passcode}
                   onChange={e => setPasscode(e.target.value)}
-                  placeholder={adminStatus?.needsFounderClaim ? "Create Founder passcode (min 8 chars)…" : "Founder passcode…"}
-                  className="flex-1 min-w-[180px] rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+                  placeholder={
+                    adminStatus?.needsFounderClaim
+                      ? isHy
+                        ? "Ստեղծել հիմնադրի գաղտնաբառ (8+ նիշ)…"
+                        : "Create Founder passcode (min 8 chars)…"
+                      : isHy
+                        ? "Հիմնադրի գաղտնաբառ…"
+                        : "Founder passcode…"
+                  }
+                  className="flex-1 min-w-[180px] rounded-lg border border-[#223042] bg-[#0D141D] px-3 py-2 text-xs text-[#ECF1F7]"
                 />
                 <button
                   type="submit"
                   disabled={unlocking}
-                  className="rounded-lg bg-[#DFC07A] px-4 py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-60"
+                  className="rounded-lg bg-[#DFC07A] px-4 py-2 text-xs font-semibold text-[#0D141D] disabled:opacity-60"
                 >
-                  {unlocking ? "Verifying…" : adminStatus?.needsFounderClaim ? "Claim & Lock Forever" : "Verify"}
+                  {unlocking
+                    ? isHy
+                      ? "Ստուգվում է…"
+                      : "Verifying…"
+                    : adminStatus?.needsFounderClaim
+                      ? isHy
+                        ? "Հաստատել և փակել ընդմիշտ"
+                        : "Claim & Lock Forever"
+                      : isHy
+                        ? "Հաստատել"
+                        : "Verify"}
                 </button>
               </form>
             </>
@@ -1464,7 +1546,7 @@ export function GovernanceModule() {
               <div className="rounded-xl border border-[#DFC07A]/35 bg-[#111924] p-5 space-y-2.5">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
                   <UserCheck className="h-4 w-4 text-[#DFC07A]" />
-                  Exclusive Single-Admin Lock (Միակ ադմինը դուք եք)
+                  {isHy ? "Բացառիկ միակ ադմինի կողպում (Միակ ադմինը դուք եք)" : "Exclusive Single-Admin Lock"}
                 </div>
                 <p className="text-xs leading-relaxed text-[#9EB0C3]">
                   Only your single Founder <span className="font-mono text-[#DFC07A]">{adminStatus?.lockedFounderAweId || "AWE-ID"}</span> holds Admin access across the entire AWENET network. Secondary admins, delegated staff roles, and role promotions are permanently disabled by server middleware and SQLite database triggers.
@@ -1603,7 +1685,7 @@ export function GovernanceModule() {
           )}
 
           {/* F8. PERSISTENT FOUNDER AI CHATBOT */}
-          {founderTab === "ai" && <AdminFounderChatbot metrics={m} notify={notify} />}
+          {founderTab === "ai" && <AdminFounderChatbot metrics={m} notify={notify} lang={adminLang} />}
         </>
       ) : (
         /* COMMUNITY / DELEGATED STAFF VIEW */
@@ -1651,8 +1733,8 @@ export function GovernanceModule() {
               )}
               <div className={`space-y-3 ${canBounties ? "lg:col-span-3" : "lg:col-span-5"}`}>
                 {bounties.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[#243347] bg-[#111924] p-8 text-center text-xs text-[#8FA2B7]">
-                    No bounties published yet.
+                  <div className="rounded-xl border border-dashed border-[#223042] bg-[#111924] p-8 text-center text-xs text-[#8FA2B7]">
+                    {isHy ? "Դեռևս հրապարակված bounty-ներ չկան։" : "No bounties published yet."}
                   </div>
                 ) : (
                   bounties.map(b => (

@@ -36,6 +36,8 @@ import { registerComputeJobs } from "./server/computeJobs.ts";
 import { registerWebOps } from "./server/webops.ts";
 import { registerSecurityCenter } from "./server/securityCenter.ts";
 import { registerPaymentsModule } from "./server/payments.ts";
+import { registerMessengerExtensions } from "./server/messenger.ts";
+import { registerDeveloperEcosystem } from "./server/developer.ts";
 import {
   BUILTIN_STORAGE_SERVERS,
   getServerStorageInventory,
@@ -2989,6 +2991,10 @@ export function createAwenetServer(opts?: {
   registerSecurityCenter(app, store, requireAuth, requireFounder, issueSession);
   // Reusable ONECOIN Payment Module, Merchant API, Transparent 1-5% ONEBANK Fees, Refunds, Disputes & HMAC Webhooks
   registerPaymentsModule(app, store, hub, requireAuth, requireFounder);
+  // Full Messenger Extensions (Channels, Roles, Invites, Polls, Bookmarks, Blocklist, Replicas, WebRTC Calls, Bots & Share Links)
+  registerMessengerExtensions(app, store, hub, requireAuth);
+  // Developer Ecosystem (Projects, Hashed API Keys, OpenAPI 3.1 Spec, CI/CD Workflows Inventory)
+  registerDeveloperEcosystem(app, store, requireAuth);
 
   // Unknown API routes return 404 JSON
   app.all("/api/{*splat}", (_req, res) => {

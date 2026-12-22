@@ -8,20 +8,21 @@ type AiMode = "executive" | "security" | "economy" | "strategy";
 interface AdminFounderChatbotProps {
   metrics: CommandCenterMetrics | null;
   notify: (msg: string) => void;
+  lang?: "en" | "hy";
 }
 
-const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
+const QUICK_PROMPTS_EN: Array<{ label: string; prompt: string }> = [
   {
-    label: "Ցանցի վիճակ / Network Pulse",
-    prompt: "Տուր AWENET ցանցի ներկայիս վիճակի կարճ վերլուծություն՝ օգտատերեր, հանգույցներ, ONEBANK և հնարավոր ռիսկեր։"
+    label: "Network Pulse",
+    prompt: "Give a concise analysis of AWENET's current status: users, nodes, ONEBANK, and potential risks."
   },
   {
-    label: "Անվտանգություն / Security Audit",
+    label: "Security Audit",
     prompt: "Review our current protocol settings, session activity, and node reputation risks. What immediate security hardening should I apply?"
   },
   {
-    label: "ONEBANK ռազմավարություն",
-    prompt: "Առաջարկիր ONEBANK միջնորդավճարների, bounty առաջադրանքների և Cloud եկամուտների օպտիմալացման 3 կոնկրետ քայլ։"
+    label: "ONEBANK Strategy",
+    prompt: "Suggest 3 concrete steps to optimize ONEBANK fees, bounty tasks, and Cloud revenue."
   },
   {
     label: "Growth & Bounties",
@@ -29,7 +30,27 @@ const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
   }
 ];
 
-export function AdminFounderChatbot({ metrics, notify }: AdminFounderChatbotProps) {
+const QUICK_PROMPTS_HY: Array<{ label: string; prompt: string }> = [
+  {
+    label: "Ցանցի վիճակ",
+    prompt: "Տուր AWENET ցանցի ներկայիս վիճակի կարճ վերլուծություն՝ օգտատերեր, հանգույցներ, ONEBANK և հնարավոր ռիսկեր։"
+  },
+  {
+    label: "Անվտանգության աուդիտ",
+    prompt: "Վերլուծիր մեր ընթացիկ պրոտոկոլի կարգավորումները, սեսիաների ակտիվությունը և հանգույցների ռիսկերը։"
+  },
+  {
+    label: "ONEBANK ռազմավարություն",
+    prompt: "Առաջարկիր ONEBANK միջնորդավճարների, bounty առաջադրանքների և Cloud եկամուտների օպտիմալացման 3 կոնկրետ քայլ։"
+  },
+  {
+    label: "Զարգացում և Bounty",
+    prompt: "Առաջարկիր 3 օգտակար էկոհամակարգային bounty գաղափար AWENET ծրագրավորողների համար։"
+  }
+];
+
+export function AdminFounderChatbot({ metrics, notify, lang = "en" }: AdminFounderChatbotProps) {
+  const quickPrompts = lang === "hy" ? QUICK_PROMPTS_HY : QUICK_PROMPTS_EN;
   const [messages, setMessages] = useState<FounderAiMessage[]>([]);
   const [mode, setMode] = useState<AiMode>("executive");
   const [prompt, setPrompt] = useState("");
@@ -192,7 +213,7 @@ export function AdminFounderChatbot({ metrics, notify }: AdminFounderChatbotProp
       )}
 
       <div className="flex flex-wrap gap-2">
-        {QUICK_PROMPTS.map(qp => (
+        {quickPrompts.map(qp => (
           <button
             key={qp.label}
             type="button"
@@ -207,14 +228,15 @@ export function AdminFounderChatbot({ metrics, notify }: AdminFounderChatbotProp
 
       <div ref={listRef} className="h-96 overflow-y-auto rounded-xl border border-[#1E2C3D] bg-[#0D141D] p-4 space-y-3">
         {loadingHistory ? (
-          <p className="text-xs text-[#7E92A8]">Loading persisted Founder AI conversation…</p>
+          <p className="text-xs text-[#7E92A8]">
+            {lang === "hy" ? "Բեռնվում է հիմնադրի AI զրույցը…" : "Loading persisted Founder AI conversation…"}
+          </p>
         ) : messages.length === 0 && !localDigest ? (
           <div className="space-y-2 text-xs text-[#8FA2B7]">
             <p>
-              Գրեք հարց կամ հրաման հայերենով կամ անգլերենով․ AI-ն ավտոմատ տեսնում է AWENET-ի իրական SQLite տվյալները (օգտատերեր, հանգույցներ, ONEBANK, Cloud, աուդիտ) և հիշում է նախորդ խոսակցությունը։
-            </p>
-            <p className="text-[11px] text-[#7E92A8]">
-              Write any executive question or command in Armenian or English — replies are saved privately to your Founder account.
+              {lang === "hy"
+                ? "Գրեք հարց կամ հրաման հայերենով կամ անգլերենով․ AI-ն ավտոմատ տեսնում է AWENET-ի իրական SQLite տվյալները (օգտատերեր, հանգույցներ, ONEBANK, Cloud, աուդիտ) և հիշում է նախորդ խոսակցությունը։"
+                : "Write any executive question or command in English or Armenian. The AI reads live SQLite telemetry (users, nodes, ONEBANK, Cloud, audit logs) and saves your conversation privately."}
             </p>
           </div>
         ) : (

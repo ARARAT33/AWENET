@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 
 export interface AwenetDatabase {
   db: DatabaseSync;
@@ -1447,6 +1447,178 @@ export function createDatabase(
       http_status INTEGER,
       created_at INTEGER NOT NULL,
       FOREIGN KEY(merchant_id) REFERENCES merchant_accounts(id) ON DELETE CASCADE
+    );
+
+    -- =====================================================================
+    -- SCHEMA v11: Full Messenger (Channels, Roles, Invites, Polls, Saved,
+    --             Calls/WebRTC, Bots, Node Replication) & Developer Ecosystem
+    -- =====================================================================
+    CREATE TABLE IF NOT EXISTS channel_settings (
+      channel_id TEXT PRIMARY KEY NOT NULL,
+      visibility TEXT NOT NULL DEFAULT 'public' CHECK(visibility IN ('public', 'private')),
+      channel_type TEXT NOT NULL DEFAULT 'group' CHECK(channel_type IN ('dm', 'group', 'channel', 'community')),
+      topic TEXT NOT NULL DEFAULT '' CHECK(length(topic) <= 160),
+      parent_channel_id TEXT,
+      pinned_message_id TEXT,
+      invite_code TEXT UNIQUE,
+      slow_mode_sec INTEGER NOT NULL DEFAULT 0 CHECK(slow_mode_sec BETWEEN 0 AND 300),
+      archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)),
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY(channel_id) REFERENCES channels(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS channel_member_roles (
+      channel_id TEXT NOT NULL,
+      awe_id TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('owner', 'admin', 'moderator', 'member')),
+      muted INTEGER NOT NULL DEFAULT 0 CHECK(muted IN (0, 1)),
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY(channel_id, awe_id),
+      FOREIGN KEY(channel_id) REFERENCES channels(id) ON DELETE CASCADE,
+      FOREIGN KEY(awe_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS channel_replicas (
+      channel_id TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'replica' CHECK(role IN ('primary', 'replica')),
+      digest_sha256 TEXT NOT NULL DEFAULT '',
+      message_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'synced' CHECK(status IN ('synced', 'pending', 'degraded')),
+      synced_at INTEGER NOT NULL,
+      PRIMARY KEY(channel_id, node_id),
+      FOREIGN KEY(channel_id) REFERENCES channels(id) ON DELETE CASCADE,
+      FOREIGN KEY(node_id) REFERENCES nodes(node_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS message_bookmarks (
+      awe_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '' CHECK(length(note) <= 240),
+      remind_at INTEGER,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(awe_id, message_id),
+      FOREIGN KEY(awe_id) REFERENCES identities(awe_id) ON DELETE CASCADE,
+      FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS user_blocks (
+      blocker_id TEXT NOT NULL,
+      blocked_id TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '' CHECK(length(reason) <= 200),
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(blocker_id, blocked_id),
+      FOREIGN KEY(blocker_id) REFERENCES identities(awe_id) ON DELETE CASCADE,
+      FOREIGN KEY(blocked_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_polls (
+      id TEXT PRIMARY KEY NOT NULL,
+      channel_id TEXT NOT NULL,
+      message_id TEXT,
+      created_by TEXT NOT NULL,
+      question TEXT NOT NULL CHECK(length(question) BETWEEN 2 AND 240),
+      options_json TEXT NOT NULL,
+      multi_select INTEGER NOT NULL DEFAULT 0 CHECK(multi_select IN (0, 1)),
+      closed INTEGER NOT NULL DEFAULT 0 CHECK(closed IN (0, 1)),
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(channel_id) REFERENCES channels(id) ON DELETE CASCADE,
+      FOREIGN KEY(created_by) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_poll_votes (
+      poll_id TEXT NOT NULL,
+      option_index INTEGER NOT NULL CHECK(option_index >= 0),
+      voter_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(poll_id, option_index, voter_id),
+      FOREIGN KEY(poll_id) REFERENCES chat_polls(id) ON DELETE CASCADE,
+      FOREIGN KEY(voter_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS call_sessions (
+      id TEXT PRIMARY KEY NOT NULL,
+      channel_id TEXT NOT NULL,
+      join_code TEXT UNIQUE NOT NULL,
+      call_type TEXT NOT NULL CHECK(call_type IN ('audio', 'video', 'room', 'screen')),
+      started_by TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'ended')),
+      participants_json TEXT NOT NULL DEFAULT '[]',
+      started_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      FOREIGN KEY(channel_id) REFERENCES channels(id) ON DELETE CASCADE,
+      FOREIGN KEY(started_by) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_call_sessions_channel ON call_sessions(channel_id, started_at DESC);
+
+    CREATE TABLE IF NOT EXISTS chat_bots (
+      id TEXT PRIMARY KEY NOT NULL,
+      owner_id TEXT NOT NULL,
+      name TEXT NOT NULL CHECK(length(name) BETWEEN 2 AND 60),
+      handle TEXT UNIQUE NOT NULL CHECK(length(handle) BETWEEN 3 AND 40),
+      description TEXT NOT NULL DEFAULT '' CHECK(length(description) <= 300),
+      token_prefix TEXT NOT NULL,
+      token_hash TEXT UNIQUE NOT NULL,
+      webhook_url TEXT NOT NULL DEFAULT '' CHECK(length(webhook_url) <= 300),
+      webhook_secret TEXT NOT NULL,
+      commands_json TEXT NOT NULL DEFAULT '[]',
+      auto_replies_json TEXT NOT NULL DEFAULT '[]',
+      enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(owner_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_bot_channels (
+      bot_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL,
+      added_by TEXT NOT NULL,
+      added_at INTEGER NOT NULL,
+      PRIMARY KEY(bot_id, channel_id),
+      FOREIGN KEY(bot_id) REFERENCES chat_bots(id) ON DELETE CASCADE,
+      FOREIGN KEY(channel_id) REFERENCES channels(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS file_share_links (
+      token TEXT PRIMARY KEY NOT NULL,
+      file_id TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      downloads INTEGER NOT NULL DEFAULT 0,
+      max_downloads INTEGER,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE,
+      FOREIGN KEY(created_by) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS developer_api_keys (
+      id TEXT PRIMARY KEY NOT NULL,
+      owner_id TEXT NOT NULL,
+      label TEXT NOT NULL CHECK(length(label) BETWEEN 2 AND 64),
+      key_prefix TEXT NOT NULL,
+      key_hash TEXT UNIQUE NOT NULL,
+      scopes_json TEXT NOT NULL DEFAULT '["read"]',
+      rate_limit_per_min INTEGER NOT NULL DEFAULT 60 CHECK(rate_limit_per_min BETWEEN 1 AND 1000),
+      usage_count INTEGER NOT NULL DEFAULT 0,
+      last_used_at INTEGER,
+      revoked_at INTEGER,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(owner_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS developer_projects (
+      id TEXT PRIMARY KEY NOT NULL,
+      owner_id TEXT NOT NULL,
+      name TEXT NOT NULL CHECK(length(name) BETWEEN 2 AND 80),
+      repo_url TEXT NOT NULL DEFAULT '' CHECK(length(repo_url) <= 240),
+      branch TEXT NOT NULL DEFAULT 'main' CHECK(length(branch) <= 64),
+      runtime TEXT NOT NULL DEFAULT 'web' CHECK(runtime IN ('web', 'node', 'rust', 'python', 'android', 'desktop')),
+      deploy_domain TEXT NOT NULL DEFAULT '' CHECK(length(deploy_domain) <= 120),
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'building', 'deployed', 'paused')),
+      last_commit TEXT NOT NULL DEFAULT '' CHECK(length(last_commit) <= 80),
+      description TEXT NOT NULL DEFAULT '' CHECK(length(description) <= 400),
+      updated_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(owner_id) REFERENCES identities(awe_id) ON DELETE CASCADE
     );
   `);
 

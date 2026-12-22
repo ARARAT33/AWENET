@@ -113,6 +113,62 @@ export function createRealtimeHub(httpServer: HttpServer, store: AwenetDatabase)
               }
             }
           }
+        } else if (
+          typeof parsed.type === "string" &&
+          parsed.type.startsWith("webrtc:") &&
+          ws.aweId
+        ) {
+          // Real authenticated WebRTC signaling relay (SDP offer/answer, ICE, call lifecycle, media state)
+          const sig = parsed as {
+            type: string;
+            callId?: string;
+            channelId?: string;
+            targetAweId?: string;
+            callType?: string;
+            sdp?: unknown;
+            candidate?: unknown;
+            audioEnabled?: boolean;
+            videoEnabled?: boolean;
+            screenSharing?: boolean;
+            alias?: string;
+          };
+          const allowed = new Set([
+            "webrtc:invite",
+            "webrtc:accept",
+            "webrtc:reject",
+            "webrtc:end",
+            "webrtc:offer",
+            "webrtc:answer",
+            "webrtc:ice",
+            "webrtc:media-state",
+            "webrtc:join-room",
+            "webrtc:leave-room"
+          ]);
+          if (!allowed.has(sig.type)) return;
+          const out = JSON.stringify({
+            event: sig.type,
+            data: {
+              fromAweId: ws.aweId,
+              alias: typeof sig.alias === "string" ? sig.alias.slice(0, 48) : "",
+              callId: typeof sig.callId === "string" ? sig.callId.slice(0, 64) : "",
+              channelId: typeof sig.channelId === "string" ? sig.channelId.slice(0, 64) : "",
+              callType: typeof sig.callType === "string" ? sig.callType.slice(0, 16) : "audio",
+              sdp: sig.sdp,
+              candidate: sig.candidate,
+              audioEnabled: typeof sig.audioEnabled === "boolean" ? sig.audioEnabled : undefined,
+              videoEnabled: typeof sig.videoEnabled === "boolean" ? sig.videoEnabled : undefined,
+              screenSharing: typeof sig.screenSharing === "boolean" ? sig.screenSharing : undefined
+            },
+            ts: Date.now()
+          });
+          for (const peer of clients) {
+            if (peer === ws || peer.readyState !== WebSocket.OPEN || !peer.aweId) continue;
+            if (sig.targetAweId) {
+              if (peer.aweId === sig.targetAweId) peer.send(out);
+            } else {
+              peer.send(out);
+            }
+          }
         }
       } catch {
         // Ignore malformed client frames

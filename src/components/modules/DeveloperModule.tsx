@@ -1,8 +1,30 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Code2, Edit3, Globe, Package, ShieldCheck, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
+import {
+  Activity,
+  Code2,
+  Edit3,
+  FolderGit2,
+  Globe,
+  KeyRound,
+  Package,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  UserPlus,
+  Users,
+  Workflow,
+  X
+} from "lucide-react";
 import { useAwenet, type ServerApp, type ServerSite } from "../../context/AwenetContext";
 import { apiRequest } from "../../core/api";
 import { fileToBase64, shortId } from "../../core/crypto";
+import {
+  DevApiExplorerPanel,
+  DevApiKeysPanel,
+  DevOverviewPanel,
+  DevProjectsPanel,
+  DevWorkflowsPanel
+} from "../developer/DeveloperExtensions";
 
 const AWENET_TLDS = [
   "awe", "netx", "cloudx", "workx", "mesh", "node", "pub", "devx", "appx",
@@ -41,7 +63,7 @@ export function DeveloperModule() {
     openBrowserTarget,
     notify
   } = useAwenet();
-  const [tab, setTab] = useState<"sites" | "apps" | "teams">("sites");
+  const [tab, setTab] = useState<"overview" | "projects" | "keys" | "api" | "cicd" | "sites" | "apps" | "teams">("overview");
 
   // Site Dash state (Create + Edit + Bundle Upload)
   const [editingSite, setEditingSite] = useState<string | null>(null);
@@ -283,14 +305,19 @@ export function DeveloperModule() {
         <div>
           <h1 className="font-display text-2xl font-bold text-[#F3F7FC]">Developer Dash</h1>
           <p className="mt-1 text-sm text-[#8FA2B7]">
-            Manage and update `.awe` websites (Site Dash), App Store packages (Apps Dash), and collaborative Teams.
+            Manage projects, API keys, OpenAPI 3.1 endpoints, CI/CD workflows, .awe sites, apps, and teams.
           </p>
         </div>
-        <div className="inline-flex rounded-xl border border-[#223042] bg-[#111924] p-1">
+        <div className="flex flex-wrap gap-1 rounded-xl border border-[#223042] bg-[#111924] p-1">
           {(
             [
-              { id: "sites", label: "Site Dash", icon: Globe },
-              { id: "apps", label: "Apps Dash", icon: Package },
+              { id: "overview", label: "Overview", icon: Activity },
+              { id: "projects", label: "Projects", icon: FolderGit2 },
+              { id: "keys", label: "API Keys", icon: KeyRound },
+              { id: "api", label: "OpenAPI & Test", icon: Code2 },
+              { id: "cicd", label: "CI/CD", icon: Workflow },
+              { id: "sites", label: "Sites", icon: Globe },
+              { id: "apps", label: "Apps", icon: Package },
               { id: "teams", label: "Teams", icon: Users }
             ] as const
           ).map(t => {
@@ -300,8 +327,8 @@ export function DeveloperModule() {
                 key={t.id}
                 type="button"
                 onClick={() => setTab(t.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
-                  tab === t.id ? "bg-[#1A2636] text-[#DFC07A]" : "text-[#A7B7C8]"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                  tab === t.id ? "bg-[#182433] text-[#DFC07A]" : "text-[#8FA2B7] hover:text-[#ECF1F7]"
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -311,6 +338,14 @@ export function DeveloperModule() {
           })}
         </div>
       </div>
+
+      {tab === "overview" && (
+        <DevOverviewPanel onNavigateTab={t => setTab(t as typeof tab)} />
+      )}
+      {tab === "projects" && <DevProjectsPanel notify={notify} />}
+      {tab === "keys" && <DevApiKeysPanel notify={notify} />}
+      {tab === "api" && <DevApiExplorerPanel />}
+      {tab === "cicd" && <DevWorkflowsPanel />}
 
       {tab === "sites" && (
         <div className="grid gap-6 lg:grid-cols-5">

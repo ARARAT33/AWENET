@@ -439,6 +439,7 @@ interface AwenetContextValue {
   togglePinChannel: (channelId: string, pinned: boolean) => Promise<void>;
   markChannelRead: (channelId: string) => Promise<void>;
   sendTyping: (channelId: string, typing: boolean) => void;
+  sendWsFrame: (payload: Record<string, unknown>) => boolean;
   uploadVoiceNote: (blob: Blob, durationSec: number) => Promise<ServerFile>;
 
   files: ServerFile[];
@@ -939,7 +940,15 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
           void refreshBroadcasts();
         } else if (packet.event === "appearance:changed") {
           void refreshAppearance();
+        } else if (packet.event === "channels:changed") {
+          void refreshChannels();
+        } else if (packet.event === "message:new") {
+          void refreshChannels();
+          if (typeof packet.data?.channelId === "string" && activeChannelRef.current === packet.data.channelId) {
+            window.dispatchEvent(new CustomEvent("awenet:reload-channel", { detail: packet.data.channelId }));
+          }
         }
+        window.dispatchEvent(new CustomEvent("awenet:ws", { detail: packet }));
       } catch {
         // ignore malformed packet
       }
@@ -948,7 +957,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     ws.onclose = () => {
       setWsConnected(false);
     };
-  }, [refreshAppearance, refreshApps, refreshBroadcasts, refreshGovernance, refreshNodes, refreshSites, refreshWallet]);
+  }, [refreshAppearance, refreshApps, refreshBroadcasts, refreshChannels, refreshGovernance, refreshNodes, refreshSites, refreshWallet]);
 
   const identityRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1449,6 +1458,14 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     }
   }, [identity?.alias]);
 
+  const sendWsFrame = useCallback((payload: Record<string, unknown>): boolean => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }, []);
+
   const uploadVoiceNote = useCallback(async (blob: Blob, durationSec: number) => {
     const ext = blob.type.includes("ogg") ? "ogg" : blob.type.includes("mp4") ? "m4a" : "webm";
     const file = new File([blob], `voice-note-${Math.max(1, Math.round(durationSec))}s.${ext}`, {
@@ -1788,6 +1805,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     togglePinChannel,
     markChannelRead,
     sendTyping,
+    sendWsFrame,
     uploadVoiceNote,
     files,
     storageServers,

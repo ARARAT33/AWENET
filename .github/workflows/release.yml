@@ -1,0 +1,67 @@
+name: AWENET Unified Release
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download source archive
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          curl -fL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/tags/${TAG}" -o source.tar.gz || \
+          curl -fL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/main" -o source.tar.gz
+          mkdir -p source
+          tar -xzf source.tar.gz --strip-components=1 -C source
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test & build web distribution
+        working-directory: source
+        run: |
+          npm install --no-audit --no-fund
+          npx tsc --noEmit
+          npx --yes tsx --test tests/*.test.ts
+          npm run build
+          tar -czf ../awenet-web-${{ inputs.tag || github.ref_name }}.tar.gz -C dist .
+      - name: Compute release checksums
+        run: sha256sum awenet-web-*.tar.gz > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: awenet-release-web
+          path: |
+            awenet-web-*.tar.gz
+            SHA256SUMS.txt
+
+  publish-release:
+    needs: [build-web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Consolidate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          rm -f SHA256SUMS.txt
+          find . -type f ! -name "SHA256SUMS.txt" | sort | xargs sha256sum > SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: release-assets/*
