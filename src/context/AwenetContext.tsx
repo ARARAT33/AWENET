@@ -12,6 +12,38 @@ import {
   triggerFileDownload
 } from "../core/crypto";
 import { dbGetKv, dbSetKv } from "../core/db";
+import {
+  enqueueOfflineAction,
+  FOUNDER_SEAL_KEY,
+  isNetworkUnreachableError,
+  isSnapshotOwnedBy,
+  LAST_ACTIVE_AWE_ID_KEY,
+  outboxStorageKey,
+  shouldAllowAdminAction,
+  snapshotStorageKey,
+  type OfflineQueueItem,
+  type UserLocalSnapshot
+} from "../core/localFirst";
+import {
+  ACCOUNT_INDEX_KEY,
+  accountStorageKey,
+  applyImmutableProfileUpdate,
+  createSealedLocalAccount,
+  hashLocalPasscode,
+  matchLocalAccountByIdentifier,
+  toAccountSummary,
+  verifyAccountIntegrity,
+  verifyLocalPasscode,
+  type LocalAccountRecord,
+  type LocalAccountSummary
+} from "../core/localAccountVault";
+import {
+  detectBiometricCapabilities,
+  enrollBiometricPasskey,
+  verifyBiometricPasskey,
+  type BiometricCapabilities
+} from "../core/biometrics";
+import { exportNeterBundle, importNeterBundle } from "../core/neterBundle";
 import { ZeroServerMesh, type WebRtcSessionState } from "../core/mesh";
 import type { AweIdentity, KeyAlgorithm, ModuleId } from "../types/awenet";
 
@@ -303,9 +335,12 @@ export interface HealthInfo {
   status: string;
   version?: string;
   release?: string;
+  schemaVersion?: number;
   runtime: string;
   database: string;
   nativeRustP2P: string;
+  founderLocked?: boolean;
+  founderExists?: boolean;
   counts: Record<string, number>;
   timestamp: number;
 }
@@ -341,6 +376,12 @@ interface AwenetContextValue {
   booting: boolean;
   authenticated: boolean;
   wsConnected: boolean;
+  networkOffline: boolean;
+  offlineSession: boolean;
+  pendingSyncCount: number;
+  syncOfflineQueue: () => Promise<void>;
+  lockIntegrityError: boolean;
+  retryNetwork: () => Promise<void>;
   onlineUsers: string[];
   localKeypair: AweIdentity | null;
   identity: ServerIdentity | null;
@@ -355,6 +396,13 @@ interface AwenetContextValue {
   refreshAppearance: () => Promise<AppearanceConfig | null>;
   authFactors: AuthFactorsInfo | null;
   refreshAuthFactors: () => Promise<void>;
+  localAccounts: LocalAccountSummary[];
+  biometricCaps: BiometricCapabilities;
+  saveLocalPasscode: (passcode: string) => Promise<void>;
+  enrollBiometric: (label?: string) => Promise<void>;
+  removeBiometric: (id: string) => Promise<void>;
+  exportPortableNeterBundle: (passphrase: string) => Promise<{ filename: string; syncCode: string }>;
+  importPortableNeterBundle: (rawInput: string, passphrase: string) => Promise<void>;
 
   activeModule: ModuleId;
   setActiveModule: (m: ModuleId) => void;
@@ -373,11 +421,13 @@ interface AwenetContextValue {
   clearLastNetsklBackup: () => void;
   signInWithStoredKey: () => Promise<void>;
   signInWithPasscode: (identifier: string, passcode: string) => Promise<void>;
+  signInWithBiometric: (targetAweId?: string) => Promise<void>;
   forgetLocalKey: () => Promise<void>;
   importVaultAndLogin: (vaultJson: string, passphrase: string, aliasFallback?: string) => Promise<void>;
   appLocked: boolean;
   lockApp: () => void;
   unlockApp: (passcode: string) => Promise<void>;
+  unlockAppWithBiometric: () => Promise<void>;
   logout: () => Promise<void>;
 
   updateProfile: (alias: string, bio: string) => Promise<void>;
@@ -551,6 +601,10 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [directory, setDirectory] = useState<Array<{ aweId: string; uid?: string; alias: string; algorithm: string; fingerprint: string }>>([]);
   const [wsConnected, setWsConnected] = useState(false);
+  const [networkOffline, setNetworkOffline] = useState(false);
+  const [offlineSession, setOfflineSession] = useState(false);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [lockIntegrityError, setLockIntegrityError] = useState(false);
   const [onlineUsers, setOnlineUsers] = useState<string[]>([]);
 
   const [theme, setThemeState] = useState<"dark" | "light">("light");
@@ -561,6 +615,11 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   });
   const [builtinApps, setBuiltinApps] = useState<BuiltinApp[]>([]);
   const [authFactors, setAuthFactors] = useState<AuthFactorsInfo | null>(null);
+  const [localAccounts, setLocalAccounts] = useState<LocalAccountSummary[]>([]);
+  const [biometricCaps, setBiometricCaps] = useState<BiometricCapabilities>({
+    webauthnSupported: false,
+    platformAuthenticatorAvailable: false
+  });
   const [lastNetsklBackup, setLastNetsklBackup] = useState<{ filename: string; secret: string; content: string; aweId: string } | null>(null);
 
   const [activeModule, setActiveModuleState] = useState<ModuleId>(() => {
@@ -634,14 +693,116 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     toastTimer.current = window.setTimeout(() => setToast(null), 3800);
   }, []);
 
-  const refreshHealth = useCallback(async () => {
+  const recordFounderSealIfPresent = useCallback((locked?: boolean, exists?: boolean) => {
     try {
-      const h = await apiRequest<HealthInfo>("GET", "/api/health");
-      setHealth(h);
+      if (locked || exists) {
+        window.localStorage.setItem(FOUNDER_SEAL_KEY, "1");
+        setLockIntegrityError(false);
+      } else if (window.localStorage.getItem(FOUNDER_SEAL_KEY) === "1") {
+        setLockIntegrityError(true);
+      }
     } catch {
-      setHealth(null);
+      // ignore storage restrictions
     }
   }, []);
+
+  const readOutbox = useCallback(async (aweId: string): Promise<OfflineQueueItem[]> => {
+    try {
+      const list = await dbGetKv<OfflineQueueItem[]>(outboxStorageKey(aweId));
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const writeOutbox = useCallback(async (aweId: string, list: OfflineQueueItem[]) => {
+    try {
+      await dbSetKv(outboxStorageKey(aweId), list);
+      setPendingSyncCount(list.length);
+    } catch {
+      // ignore IDB errors
+    }
+  }, []);
+
+  const enqueueUserOfflineAction = useCallback(
+    async (aweId: string, method: OfflineQueueItem["method"], reqPath: string, body?: unknown) => {
+      const current = await readOutbox(aweId);
+      const next = enqueueOfflineAction(current, {
+        id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        aweId,
+        method,
+        path: reqPath,
+        body,
+        createdAt: Date.now()
+      });
+      await writeOutbox(aweId, next);
+    },
+    [readOutbox, writeOutbox]
+  );
+
+  const syncOfflineQueue = useCallback(async () => {
+    const aweId = identityRef.current;
+    if (!aweId || !tokenRef.current) return;
+    const queue = await readOutbox(aweId);
+    if (queue.length === 0) {
+      setPendingSyncCount(0);
+      return;
+    }
+    const remaining: OfflineQueueItem[] = [];
+    let syncedCount = 0;
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i];
+      if (item.aweId !== aweId) continue;
+      try {
+        await apiRequest(item.method, item.path, item.body);
+        syncedCount++;
+      } catch (err) {
+        if (isNetworkUnreachableError(err)) {
+          remaining.push(...queue.slice(i));
+          break;
+        }
+        // Drop invalid/rejected non-network mutation so queue never jams permanently
+      }
+    }
+    await writeOutbox(aweId, remaining);
+    if (syncedCount > 0) {
+      notify(`Synced ${syncedCount} offline change${syncedCount === 1 ? "" : "s"} to the network.`);
+      window.dispatchEvent(new CustomEvent("awenet:sync-completed"));
+    }
+  }, [notify, readOutbox, writeOutbox]);
+
+  const refreshHealth = useCallback(async () => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch("/api/health", { signal: controller.signal, cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const h = (await res.json()) as HealthInfo;
+      setHealth(h);
+      setNetworkOffline(false);
+      setOfflineSession(false);
+      if (typeof h.founderLocked === "boolean" || typeof h.founderExists === "boolean") {
+        recordFounderSealIfPresent(h.founderLocked, h.founderExists);
+      }
+      return h;
+    } catch {
+      setHealth(null);
+      setNetworkOffline(true);
+      return null;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }, [recordFounderSealIfPresent]);
+
+  const retryNetwork = useCallback(async () => {
+    const h = await refreshHealth();
+    if (h) {
+      await syncOfflineQueue();
+      if (tokenRef.current && (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN)) {
+        window.dispatchEvent(new CustomEvent("awenet:ws-reconnect"));
+      }
+    }
+  }, [refreshHealth, syncOfflineQueue]);
 
   const refreshWallet = useCallback(async () => {
     const res = await apiRequest<{
@@ -718,8 +879,9 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   const refreshAdminStatus = useCallback(async () => {
     const res = await apiRequest<AdminStatus>("GET", "/api/admin/status");
     setAdminStatus(res);
+    recordFounderSealIfPresent(res.founderLocked, res.founderExists);
     return res;
-  }, []);
+  }, [recordFounderSealIfPresent]);
 
   const refreshAdminOverview = useCallback(async () => {
     const res = await apiRequest<AdminOverview>("GET", "/api/admin/overview");
@@ -750,14 +912,123 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const listAllLocalAccounts = useCallback(async (): Promise<LocalAccountRecord[]> => {
+    const ids = (await dbGetKv<string[]>(ACCOUNT_INDEX_KEY)) || [];
+    const results: LocalAccountRecord[] = [];
+    for (const id of ids) {
+      const rec = await dbGetKv<LocalAccountRecord>(accountStorageKey(id));
+      if (rec && (await verifyAccountIntegrity(rec))) {
+        results.push(rec);
+      }
+    }
+    results.sort((a, b) => b.updatedAt - a.updatedAt);
+    return results;
+  }, []);
+
+  const refreshLocalAccounts = useCallback(async () => {
+    const all = await listAllLocalAccounts();
+    setLocalAccounts(all.map(toAccountSummary));
+    return all;
+  }, [listAllLocalAccounts]);
+
+  const saveLocalAccountRecord = useCallback(
+    async (record: LocalAccountRecord) => {
+      await dbSetKv(accountStorageKey(record.aweId), record);
+      const ids = (await dbGetKv<string[]>(ACCOUNT_INDEX_KEY)) || [];
+      if (!ids.includes(record.aweId)) {
+        await dbSetKv(ACCOUNT_INDEX_KEY, [record.aweId, ...ids]);
+      }
+      await refreshLocalAccounts();
+    },
+    [refreshLocalAccounts]
+  );
+
+  const syncAccountSealFromIdentity = useCallback(
+    async (
+      serverIdentity: ServerIdentity,
+      opts?: { passcode?: string | null; netsklIssued?: boolean; hasServerSync?: boolean }
+    ): Promise<LocalAccountRecord> => {
+      const existing = await dbGetKv<LocalAccountRecord>(accountStorageKey(serverIdentity.aweId));
+      const existingValid = existing && (await verifyAccountIntegrity(existing)) ? existing : null;
+      const role: "member" | "founder" =
+        serverIdentity.role === "founder" ? "founder" : existingValid?.role === "founder" ? "founder" : "member";
+
+      const sealed = await createSealedLocalAccount({
+        aweId: serverIdentity.aweId,
+        uid: serverIdentity.uid || existingValid?.uid,
+        alias: serverIdentity.alias,
+        bio: serverIdentity.bio,
+        algorithm: serverIdentity.algorithm,
+        publicKeyJwk: serverIdentity.publicKeyJwk,
+        fingerprint: serverIdentity.fingerprint,
+        role,
+        createdAt: serverIdentity.createdAt || existingValid?.createdAt || Date.now(),
+        netsklIssued: opts?.netsklIssued ?? existingValid?.netsklIssued ?? false,
+        hasServerSync: opts?.hasServerSync ?? true,
+        passkeys: existingValid?.passkeys ?? []
+      });
+
+      if (opts?.passcode && opts.passcode.trim().length >= 4) {
+        const hashed = await hashLocalPasscode(opts.passcode);
+        sealed.passcode = {
+          ...hashed,
+          updatedAt: Date.now(),
+          failedAttempts: 0,
+          lockedUntil: null
+        };
+      } else if (existingValid?.passcode) {
+        sealed.passcode = existingValid.passcode;
+      }
+
+      await saveLocalAccountRecord(sealed);
+      return sealed;
+    },
+    [saveLocalAccountRecord]
+  );
+
+  const buildLocalAuthFactors = useCallback((record: LocalAccountRecord | null): AuthFactorsInfo => {
+    return {
+      hasPasscode: Boolean(record?.passcode),
+      netsklIssuedAt: record?.netsklIssued ? record.createdAt : null,
+      passkeys: (record?.passkeys || []).map(p => ({
+        id: p.id,
+        credentialId: p.credentialId,
+        label: p.label,
+        createdAt: p.createdAt
+      })),
+      staffRole: null
+    };
+  }, []);
+
   const refreshAuthFactors = useCallback(async () => {
+    const activeAweId = identity?.aweId || localKeypair?.aweId || null;
+    const localRec = activeAweId ? await dbGetKv<LocalAccountRecord>(accountStorageKey(activeAweId)) : null;
     try {
       const res = await apiRequest<AuthFactorsInfo>("GET", "/api/auth/factors");
-      setAuthFactors(res);
+      const mergedPasskeys = new Map<string, { id: string; credentialId: string; label: string; createdAt: number }>();
+      for (const pk of localRec?.passkeys || []) {
+        mergedPasskeys.set(pk.credentialId, {
+          id: pk.id,
+          credentialId: pk.credentialId,
+          label: pk.label,
+          createdAt: pk.createdAt
+        });
+      }
+      for (const pk of res.passkeys || []) {
+        if (!mergedPasskeys.has(pk.credentialId)) mergedPasskeys.set(pk.credentialId, pk);
+      }
+      setAuthFactors({
+        hasPasscode: Boolean(res.hasPasscode || localRec?.passcode),
+        netsklIssuedAt: res.netsklIssuedAt || (localRec?.netsklIssued ? localRec.createdAt : null),
+        passkeys: Array.from(mergedPasskeys.values()),
+        staffRole: res.staffRole
+      });
     } catch {
-      // ignore
+      if (localRec) {
+        setAuthFactors(buildLocalAuthFactors(localRec));
+      }
     }
-  }, []);
+  }, [buildLocalAuthFactors, identity?.aweId, localKeypair?.aweId]);
 
   const setTheme = useCallback((next: "dark" | "light") => {
     setThemeState(next);
@@ -956,8 +1227,9 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
 
     ws.onclose = () => {
       setWsConnected(false);
+      void refreshHealth();
     };
-  }, [refreshAppearance, refreshApps, refreshBroadcasts, refreshChannels, refreshGovernance, refreshNodes, refreshSites, refreshWallet]);
+  }, [refreshAppearance, refreshApps, refreshBroadcasts, refreshChannels, refreshGovernance, refreshHealth, refreshNodes, refreshSites, refreshWallet]);
 
   const identityRef = useRef<string | null>(null);
   useEffect(() => {
@@ -987,13 +1259,16 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let mounted = true;
     (async () => {
-      const [, loadedApp] = await Promise.all([refreshHealth(), refreshAppearance()]);
-      const [storedKey, advPref, savedTheme] = await Promise.all([
+      const [loadedHealth, loadedApp] = await Promise.all([refreshHealth(), refreshAppearance()]);
+      const [storedKey, advPref, savedTheme, bioCaps] = await Promise.all([
         dbGetKv<AweIdentity>("keystore-v2"),
         dbGetKv<boolean>("ui:advanced-mode"),
-        dbGetKv<"dark" | "light">("ui:theme")
+        dbGetKv<"dark" | "light">("ui:theme"),
+        detectBiometricCapabilities()
       ]);
+      await refreshLocalAccounts();
       if (!mounted) return;
+      setBiometricCaps(bioCaps);
       if (storedKey) setLocalKeypair(storedKey);
       if (advPref) setAdvancedModeState(true);
       const initialTheme =
@@ -1005,14 +1280,89 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       setThemeState(initialTheme);
       document.documentElement.dataset.theme = initialTheme;
 
-      // Resume existing opaque server session if still valid (supports both Keyfile & Passcode logins)
+      // Resume existing session online, OR restore strictly isolated per-AWE-ID snapshot in Local-First mode when server/node is absent
       const existingToken = getSessionToken();
+      let lastAweId: string | null = null;
+      try {
+        lastAweId = window.localStorage.getItem(LAST_ACTIVE_AWE_ID_KEY);
+      } catch {
+        lastAweId = null;
+      }
+
+      const restoreSnapshotFor = async (aweId: string) => {
+        const [snap, localRec] = await Promise.all([
+          dbGetKv<UserLocalSnapshot<ServerIdentity>>(snapshotStorageKey(aweId)),
+          dbGetKv<LocalAccountRecord>(accountStorageKey(aweId))
+        ]);
+        const validLocalRec = localRec && (await verifyAccountIntegrity(localRec)) ? localRec : null;
+        if (!mounted) return false;
+        if (isSnapshotOwnedBy(snap, aweId)) {
+          setIdentity(
+            validLocalRec
+              ? {
+                  ...snap.identity,
+                  uid: validLocalRec.uid,
+                  alias: validLocalRec.alias,
+                  bio: validLocalRec.bio
+                }
+              : snap.identity
+          );
+          setBalance(snap.balance || 0);
+          setBalanceMinor(snap.balanceMinor || 0);
+          setAccountId(snap.accountId || "");
+          setLedgerEntries((snap.ledgerEntries as ServerLedgerEntry[]) || []);
+          setChannels((snap.channels as ServerChannel[]) || []);
+          setFiles((snap.files as ServerFile[]) || []);
+          setSites((snap.sites as ServerSite[]) || []);
+          setApps((snap.apps as ServerApp[]) || []);
+          setDocs((snap.docs as ServerDoc[]) || []);
+          setTasks((snap.tasks as ServerTask[]) || []);
+          setNodes((snap.nodes as ServerNode[]) || []);
+          setDirectory(
+            (snap.directory as Array<{ aweId: string; uid?: string; alias: string; algorithm: string; fingerprint: string }>) || []
+          );
+          setProposals((snap.proposals as ServerProposal[]) || []);
+        } else if (validLocalRec) {
+          setIdentity({
+            aweId: validLocalRec.aweId,
+            uid: validLocalRec.uid,
+            algorithm: validLocalRec.algorithm,
+            publicKeyJwk: validLocalRec.publicKeyJwk,
+            fingerprint: validLocalRec.fingerprint,
+            alias: validLocalRec.alias,
+            bio: validLocalRec.bio,
+            role: validLocalRec.role === "founder" ? "founder" : "user",
+            status: "active",
+            createdAt: validLocalRec.createdAt,
+            updatedAt: validLocalRec.updatedAt,
+            devices: []
+          });
+        } else {
+          return false;
+        }
+        if (validLocalRec) {
+          setAuthFactors(buildLocalAuthFactors(validLocalRec));
+        }
+        if (!tokenRef.current) {
+          tokenRef.current = `offline_local_${aweId.slice(4, 16)}`;
+        }
+        setOfflineSession(true);
+        const queued = await readOutbox(aweId);
+        setPendingSyncCount(queued.length);
+        return true;
+      };
+
       if (existingToken) {
         try {
           const me = await apiRequest<{ identity: ServerIdentity }>("GET", "/api/auth/me");
           if (mounted && me?.identity?.aweId) {
             tokenRef.current = existingToken;
             setIdentity(me.identity);
+            try {
+              window.localStorage.setItem(LAST_ACTIVE_AWE_ID_KEY, me.identity.aweId);
+            } catch {
+              // ignore
+            }
             connectWebSocket(existingToken);
             if (!meshRef.current) {
               meshRef.current = new ZeroServerMesh(
@@ -1021,13 +1371,24 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
                 state => setRtcState(prev => ({ ...prev, ...state }))
               );
             }
+            const queued = await readOutbox(me.identity.aweId);
+            setPendingSyncCount(queued.length);
             await refreshAll();
+            setOfflineSession(false);
           } else if (mounted) {
             setSessionToken(null);
           }
-        } catch {
-          setSessionToken(null);
+        } catch (err) {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            setSessionToken(null);
+          } else if (lastAweId) {
+            // Server/node unreachable: keep user working smoothly on their own isolated snapshot!
+            tokenRef.current = existingToken;
+            await restoreSnapshotFor(lastAweId);
+          }
         }
+      } else if (lastAweId && !loadedHealth) {
+        await restoreSnapshotFor(lastAweId);
       }
 
       if (mounted) setBooting(false);
@@ -1037,15 +1398,148 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       wsRef.current?.close();
       meshRef.current?.destroy();
     };
-  }, [connectWebSocket, refreshAll, refreshAppearance, refreshHealth]);
+  }, [buildLocalAuthFactors, connectWebSocket, readOutbox, refreshAll, refreshAppearance, refreshHealth, refreshLocalAccounts]);
+
+  // Fail-closed live heartbeat: lock UI immediately if network/server/node disappears
+  useEffect(() => {
+    const onOffline = () => {
+      setNetworkOffline(true);
+      setWsConnected(false);
+    };
+    const onOnline = () => {
+      void retryNetwork();
+    };
+    const onWsReconnect = () => {
+      if (tokenRef.current) connectWebSocket(tokenRef.current);
+    };
+    const onSyncDone = () => {
+      void refreshAll();
+    };
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("awenet:ws-reconnect", onWsReconnect);
+    window.addEventListener("awenet:sync-completed", onSyncDone);
+    const interval = window.setInterval(() => {
+      void refreshHealth().then(h => {
+        if (h) void syncOfflineQueue();
+      });
+    }, 15000);
+    return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("awenet:ws-reconnect", onWsReconnect);
+      window.removeEventListener("awenet:sync-completed", onSyncDone);
+      window.clearInterval(interval);
+    };
+  }, [connectWebSocket, refreshAll, refreshHealth, retryNetwork, syncOfflineQueue]);
+
+  // Continuously persist strictly isolated per-AWE-ID snapshot for seamless offline continuity
+  useEffect(() => {
+    if (!identity?.aweId) return;
+    const timer = window.setTimeout(() => {
+      const snap: UserLocalSnapshot<ServerIdentity> = {
+        schemaVersion: 1,
+        aweId: identity.aweId,
+        savedAt: Date.now(),
+        identity,
+        balance,
+        balanceMinor,
+        accountId,
+        ledgerEntries,
+        channels,
+        files,
+        sites,
+        apps,
+        docs,
+        tasks,
+        nodes,
+        directory,
+        proposals
+      };
+      void dbSetKv(snapshotStorageKey(identity.aweId), snap);
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [accountId, apps, balance, balanceMinor, channels, directory, docs, files, identity, ledgerEntries, nodes, proposals, sites, tasks]);
+
+  const openOfflineAccountSession = useCallback(
+    async (record: LocalAccountRecord, kp?: AweIdentity | null) => {
+      const intact = await verifyAccountIntegrity(record);
+      if (!intact) {
+        throw new Error("Account integrity seal mismatch — local profile tampering detected.");
+      }
+      const localToken = `offline_local_${record.aweId.slice(4, 16)}`;
+      tokenRef.current = localToken;
+      setOfflineSession(true);
+      setAppLocked(false);
+      try {
+        window.localStorage.setItem(LAST_ACTIVE_AWE_ID_KEY, record.aweId);
+      } catch {
+        // ignore
+      }
+      if (kp) {
+        setLocalKeypair(kp);
+        await dbSetKv("keystore-v2", kp);
+      }
+      const snap = await dbGetKv<UserLocalSnapshot<ServerIdentity>>(snapshotStorageKey(record.aweId));
+      if (isSnapshotOwnedBy(snap, record.aweId)) {
+        setIdentity({
+          ...snap.identity,
+          uid: record.uid,
+          alias: record.alias,
+          bio: record.bio
+        });
+        setBalance(snap.balance || 0);
+        setBalanceMinor(snap.balanceMinor || 0);
+        setAccountId(snap.accountId || "");
+        setLedgerEntries((snap.ledgerEntries as ServerLedgerEntry[]) || []);
+        setChannels((snap.channels as ServerChannel[]) || []);
+        setFiles((snap.files as ServerFile[]) || []);
+        setSites((snap.sites as ServerSite[]) || []);
+        setApps((snap.apps as ServerApp[]) || []);
+        setDocs((snap.docs as ServerDoc[]) || []);
+        setTasks((snap.tasks as ServerTask[]) || []);
+        setNodes((snap.nodes as ServerNode[]) || []);
+        setDirectory(
+          (snap.directory as Array<{ aweId: string; uid?: string; alias: string; algorithm: string; fingerprint: string }>) || []
+        );
+        setProposals((snap.proposals as ServerProposal[]) || []);
+      } else {
+        setIdentity({
+          aweId: record.aweId,
+          uid: record.uid,
+          algorithm: record.algorithm,
+          publicKeyJwk: record.publicKeyJwk,
+          fingerprint: record.fingerprint,
+          alias: record.alias,
+          bio: record.bio,
+          role: record.role === "founder" ? "founder" : "user",
+          status: "active",
+          createdAt: record.createdAt,
+          updatedAt: record.updatedAt,
+          devices: []
+        });
+      }
+      setAuthFactors(buildLocalAuthFactors(record));
+      const queued = await readOutbox(record.aweId);
+      setPendingSyncCount(queued.length);
+    },
+    [buildLocalAuthFactors, readOutbox]
+  );
 
   const establishSession = useCallback(
-    async (kp: AweIdentity, token: string, serverIdentity: ServerIdentity) => {
+    async (kp: AweIdentity, token: string, serverIdentity: ServerIdentity, opts?: { passcode?: string | null; netsklIssued?: boolean }) => {
       tokenRef.current = token;
       setSessionToken(token);
       setLocalKeypair(kp);
       setIdentity(serverIdentity);
+      setOfflineSession(false);
+      try {
+        window.localStorage.setItem(LAST_ACTIVE_AWE_ID_KEY, serverIdentity.aweId);
+      } catch {
+        // ignore
+      }
       await dbSetKv("keystore-v2", kp);
+      await syncAccountSealFromIdentity(serverIdentity, opts);
       connectWebSocket(token);
 
       if (!meshRef.current) {
@@ -1059,7 +1553,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       }
       await refreshAll();
     },
-    [connectWebSocket, refreshAll]
+    [connectWebSocket, refreshAll, syncAccountSealFromIdentity]
   );
 
   const registerWithNewKey = useCallback(
@@ -1071,40 +1565,66 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       const cleanAlias = alias.trim();
       if (!cleanAlias) throw new Error("Display alias is required.");
       const kp = await generateIdentity(cleanAlias);
-      const ch = await apiRequest<{ nonce: string; transcript: string }>("POST", "/api/auth/challenge", {
-        aweId: kp.aweId,
-        purpose: "register"
-      });
-      const signature = await signText(ch.transcript, kp);
-      const reg = await apiRequest<{ token: string; identity: ServerIdentity }>("POST", "/api/auth/register", {
-        algorithm: kp.algorithm,
-        publicKeyJwk: kp.publicKeyJwk,
-        alias: cleanAlias,
-        bio: bio.trim(),
-        deviceLabel: `${detectPlatformLabel()} Browser`,
-        devicePlatform: detectPlatformLabel(),
-        nonce: ch.nonce,
-        signature
-      });
-
-      // Mandatory encrypted .netskl keyfile generated and downloaded with binary MIME so Chrome preserves exact .netskl extension
       const netsklSecret = opts?.netsklPassphrase?.trim() || (await generateNetsklSecret());
       const keyfileContent = await buildNetsklKeyfile(kp, netsklSecret);
       const safeAlias = cleanAlias.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "user";
       const filename = `${safeAlias}-${kp.aweId.slice(-6)}.netskl`;
-      triggerFileDownload(keyfileContent, filename, "application/octet-stream");
+      const optPass = opts?.optionalPasscode?.trim() || "";
 
-      await establishSession(kp, reg.token, reg.identity);
-      await apiRequest("POST", "/api/auth/netskl-issued", {});
-      if (opts?.optionalPasscode && opts.optionalPasscode.trim().length >= 4) {
-        await apiRequest("PUT", "/api/auth/passcode", { passcode: opts.optionalPasscode.trim() });
+      try {
+        const ch = await apiRequest<{ nonce: string; transcript: string }>("POST", "/api/auth/challenge", {
+          aweId: kp.aweId,
+          purpose: "register"
+        });
+        const signature = await signText(ch.transcript, kp);
+        const reg = await apiRequest<{ token: string; identity: ServerIdentity }>("POST", "/api/auth/register", {
+          algorithm: kp.algorithm,
+          publicKeyJwk: kp.publicKeyJwk,
+          alias: cleanAlias,
+          bio: bio.trim(),
+          deviceLabel: `${detectPlatformLabel()} Browser`,
+          devicePlatform: detectPlatformLabel(),
+          nonce: ch.nonce,
+          signature
+        });
+        triggerFileDownload(keyfileContent, filename, "application/octet-stream");
+        await establishSession(kp, reg.token, reg.identity, {
+          passcode: optPass.length >= 4 ? optPass : null,
+          netsklIssued: true
+        });
+        await apiRequest("POST", "/api/auth/netskl-issued", {});
+        if (optPass.length >= 4) {
+          await apiRequest("PUT", "/api/auth/passcode", { passcode: optPass });
+        }
+        await refreshAuthFactors();
+        setLastNetsklBackup({ filename, secret: netsklSecret, content: keyfileContent, aweId: kp.aweId });
+        notify(`AWE-ID created & encrypted ${filename} keyfile downloaded.`);
+        return { netsklSecret, filename };
+      } catch (err) {
+        if (!isNetworkUnreachableError(err)) throw err;
+        // ZERO-SERVER REGISTRATION: create sealed sovereign account directly on this device!
+        const sealed = await createSealedLocalAccount({
+          aweId: kp.aweId,
+          alias: cleanAlias,
+          bio: bio.trim(),
+          algorithm: kp.algorithm,
+          publicKeyJwk: kp.publicKeyJwk,
+          fingerprint: kp.fingerprint,
+          role: "member",
+          createdAt: kp.createdAt,
+          netsklIssued: true,
+          hasServerSync: false,
+          passcode: optPass.length >= 4 ? optPass : null
+        });
+        triggerFileDownload(keyfileContent, filename, "application/octet-stream");
+        await saveLocalAccountRecord(sealed);
+        await openOfflineAccountSession(sealed, kp);
+        setLastNetsklBackup({ filename, secret: netsklSecret, content: keyfileContent, aweId: kp.aweId });
+        notify(`AWE-ID created locally (no server needed) & ${filename} downloaded.`);
+        return { netsklSecret, filename };
       }
-      await refreshAuthFactors();
-      setLastNetsklBackup({ filename, secret: netsklSecret, content: keyfileContent, aweId: kp.aweId });
-      notify(`AWE-ID created & encrypted ${filename} keyfile downloaded.`);
-      return { netsklSecret, filename };
     },
-    [establishSession, notify, refreshAuthFactors]
+    [establishSession, notify, openOfflineAccountSession, refreshAuthFactors, saveLocalAccountRecord]
   );
 
   const loginWithKey = useCallback(
@@ -1131,8 +1651,28 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     try {
       await loginWithKey(localKeypair, false);
     } catch (err) {
+      if (isNetworkUnreachableError(err)) {
+        const existing = await dbGetKv<LocalAccountRecord>(accountStorageKey(localKeypair.aweId));
+        const sealed =
+          existing && (await verifyAccountIntegrity(existing))
+            ? existing
+            : await createSealedLocalAccount({
+                aweId: localKeypair.aweId,
+                alias: localKeypair.alias || "Operator",
+                bio: localKeypair.bio || "",
+                algorithm: localKeypair.algorithm,
+                publicKeyJwk: localKeypair.publicKeyJwk,
+                fingerprint: localKeypair.fingerprint,
+                role: "member",
+                createdAt: localKeypair.createdAt,
+                hasServerSync: false
+              });
+        if (!existing) await saveLocalAccountRecord(sealed);
+        await openOfflineAccountSession(sealed, localKeypair);
+        notify(`Opened ${sealed.alias} in Local-First mode (no server connected).`);
+        return;
+      }
       if (err instanceof ApiError && err.status === 401 && err.code === "identity_not_found") {
-        // Backend database has no record for this key yet; re-register with cryptographic proof of ownership
         const ch = await apiRequest<{ nonce: string; transcript: string }>("POST", "/api/auth/challenge", {
           aweId: localKeypair.aweId,
           purpose: "register"
@@ -1154,7 +1694,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       }
       throw err;
     }
-  }, [establishSession, localKeypair, loginWithKey, notify]);
+  }, [establishSession, localKeypair, loginWithKey, notify, openOfflineAccountSession, saveLocalAccountRecord]);
 
   const forgetLocalKey = useCallback(async () => {
     setLocalKeypair(null);
@@ -1169,8 +1709,29 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       try {
         await loginWithKey(restored, true);
       } catch (err) {
+        if (isNetworkUnreachableError(err)) {
+          const existing = await dbGetKv<LocalAccountRecord>(accountStorageKey(restored.aweId));
+          const sealed =
+            existing && (await verifyAccountIntegrity(existing))
+              ? existing
+              : await createSealedLocalAccount({
+                  aweId: restored.aweId,
+                  alias: restored.alias || aliasFallback,
+                  bio: restored.bio || "",
+                  algorithm: restored.algorithm,
+                  publicKeyJwk: restored.publicKeyJwk,
+                  fingerprint: restored.fingerprint,
+                  role: "member",
+                  createdAt: restored.createdAt,
+                  netsklIssued: true,
+                  hasServerSync: false
+                });
+          if (!existing) await saveLocalAccountRecord(sealed);
+          await openOfflineAccountSession(sealed, restored);
+          notify(`Keyfile restored locally as ${sealed.alias} (no server needed).`);
+          return;
+        }
         if (err instanceof ApiError && err.status === 401 && err.code === "identity_not_found") {
-          // Register restored keypair cleanly if not yet registered on this backend instance
           const ch = await apiRequest<{ nonce: string; transcript: string }>("POST", "/api/auth/challenge", {
             aweId: restored.aweId,
             purpose: "register"
@@ -1193,51 +1754,329 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
         throw err;
       }
     },
-    [establishSession, loginWithKey, notify]
+    [establishSession, loginWithKey, notify, openOfflineAccountSession, saveLocalAccountRecord]
+  );
+
+  const importPortableNeterBundle = useCallback(
+    async (rawInput: string, passphrase: string) => {
+      const payload = await importNeterBundle(rawInput, passphrase);
+      await saveLocalAccountRecord(payload.account);
+      if (payload.snapshot) {
+        await dbSetKv(snapshotStorageKey(payload.account.aweId), payload.snapshot);
+      }
+      if (payload.outbox.length > 0) {
+        await dbSetKv(outboxStorageKey(payload.account.aweId), payload.outbox);
+      }
+      if (payload.keypair) {
+        setLocalKeypair(payload.keypair);
+        await dbSetKv("keystore-v2", payload.keypair);
+      }
+      await openOfflineAccountSession(payload.account, payload.keypair);
+      notify(`NETER vault restored on this device: ${payload.account.alias} (@${payload.account.uid}).`);
+    },
+    [notify, openOfflineAccountSession, saveLocalAccountRecord]
+  );
+
+  const exportPortableNeterBundle = useCallback(
+    async (passphrase: string): Promise<{ filename: string; syncCode: string }> => {
+      const activeId = identity?.aweId || localKeypair?.aweId;
+      if (!activeId) throw new Error("Sign in first to export your NETER vault.");
+      let localRec = await dbGetKv<LocalAccountRecord>(accountStorageKey(activeId));
+      if ((!localRec || !(await verifyAccountIntegrity(localRec))) && identity) {
+        localRec = await syncAccountSealFromIdentity(identity);
+      }
+      if (!localRec) {
+        throw new Error("Local NETER account record not found.");
+      }
+      const snap = await dbGetKv<UserLocalSnapshot<ServerIdentity>>(snapshotStorageKey(activeId));
+      const outbox = await readOutbox(activeId);
+      const exported = await exportNeterBundle({
+        account: localRec,
+        keypair: localKeypair && localKeypair.aweId === activeId ? localKeypair : null,
+        snapshot: snap || null,
+        outbox,
+        passphrase
+      });
+      triggerFileDownload(exported.json, exported.filename, "application/octet-stream");
+      notify(`Exported encrypted ${exported.filename} for all devices.`);
+      return { filename: exported.filename, syncCode: exported.syncCode };
+    },
+    [identity, localKeypair, notify, readOutbox, syncAccountSealFromIdentity]
   );
 
   const signInWithPasscode = useCallback(
     async (identifier: string, passcode: string) => {
-      const res = await apiRequest<{ token: string; identity: ServerIdentity }>("POST", "/api/auth/passcode/login", {
-        identifier: identifier.trim(),
-        passcode,
-        deviceLabel: `${detectPlatformLabel()} Passcode`,
-        devicePlatform: detectPlatformLabel()
-      });
-      tokenRef.current = res.token;
-      setSessionToken(res.token);
-      setIdentity(res.identity);
-      setAppLocked(false);
-      connectWebSocket(res.token);
-      if (!meshRef.current) {
-        meshRef.current = new ZeroServerMesh(
-          `node_${res.identity.aweId.slice(4, 16)}`,
-          () => {},
-          state => setRtcState(prev => ({ ...prev, ...state }))
-        );
-      } else {
-        meshRef.current.updateNodeId(`node_${res.identity.aweId.slice(4, 16)}`);
+      const cleanId = identifier.trim();
+      if (!cleanId || !passcode.trim()) {
+        throw new Error("Enter your UID, Alias, or AWE-ID and your passcode.");
       }
-      await refreshAll();
-      notify(`Welcome back, ${res.identity.alias}!`);
+      try {
+        const res = await apiRequest<{ token: string; identity: ServerIdentity }>("POST", "/api/auth/passcode/login", {
+          identifier: cleanId,
+          passcode,
+          deviceLabel: `${detectPlatformLabel()} Passcode`,
+          devicePlatform: detectPlatformLabel()
+        });
+        tokenRef.current = res.token;
+        setSessionToken(res.token);
+        setIdentity(res.identity);
+        setOfflineSession(false);
+        setAppLocked(false);
+        try {
+          window.localStorage.setItem(LAST_ACTIVE_AWE_ID_KEY, res.identity.aweId);
+        } catch {
+          // ignore
+        }
+        // Keep local sovereign PBKDF2 verifier strictly synced so future offline logins work identically!
+        await syncAccountSealFromIdentity(res.identity, { passcode });
+        connectWebSocket(res.token);
+        if (!meshRef.current) {
+          meshRef.current = new ZeroServerMesh(
+            `node_${res.identity.aweId.slice(4, 16)}`,
+            () => {},
+            state => setRtcState(prev => ({ ...prev, ...state }))
+          );
+        } else {
+          meshRef.current.updateNodeId(`node_${res.identity.aweId.slice(4, 16)}`);
+        }
+        await refreshAll();
+        notify(`Welcome back, ${res.identity.alias}!`);
+      } catch (err) {
+        if (!isNetworkUnreachableError(err)) throw err;
+        // ZERO-SERVER PASSCODE LOGIN: verify PBKDF2-SHA256 hash locally with brute-force lockout!
+        const all = await listAllLocalAccounts();
+        const match = matchLocalAccountByIdentifier(all, cleanId);
+        if (!match) {
+          throw new Error("No local sovereign account found matching that UID, Alias, or AWE-ID on this device.");
+        }
+        if (!match.passcode) {
+          throw new Error("This local account has no passcode set yet. Unlock with Keyfile (.netskl) or Fingerprint.");
+        }
+        const check = await verifyLocalPasscode(match.passcode, passcode);
+        if (check.updatedRecord) {
+          await saveLocalAccountRecord({ ...match, passcode: check.updatedRecord, updatedAt: Date.now() });
+        }
+        if (!check.ok) {
+          if (check.reason === "locked") {
+            throw new Error(`Too many incorrect attempts. Locked for ${check.lockedSeconds}s.`);
+          }
+          const left = Math.max(0, 5 - (check.updatedRecord?.failedAttempts || 0));
+          throw new Error(left > 0 ? `Incorrect passcode (${left} attempts left before cooldown).` : "Incorrect passcode.");
+        }
+        await openOfflineAccountSession(match);
+        notify(`Unlocked ${match.alias} offline with verified passcode.`);
+      }
     },
-    [connectWebSocket, notify, refreshAll]
+    [connectWebSocket, listAllLocalAccounts, notify, openOfflineAccountSession, refreshAll, saveLocalAccountRecord, syncAccountSealFromIdentity]
+  );
+
+  const signInWithBiometric = useCallback(
+    async (targetAweId?: string) => {
+      const all = await listAllLocalAccounts();
+      const candidateAccounts = targetAweId ? all.filter(a => a.aweId === targetAweId) : all;
+      const allowedIds = candidateAccounts.flatMap(a => a.passkeys.map(p => p.credentialId));
+      if (allowedIds.length === 0) {
+        throw new Error("No Fingerprint / Passkey enrolled on this device yet. Open Profile → Security Factors to enroll.");
+      }
+      const assertion = await verifyBiometricPasskey(allowedIds);
+      const matched = all.find(a => a.passkeys.some(p => p.credentialId === assertion.credentialId));
+      if (!matched) {
+        throw new Error("Verified passkey does not match any sealed local account on this device.");
+      }
+      const updatedPasskeys = matched.passkeys.map(p =>
+        p.credentialId === assertion.credentialId ? { ...p, lastUsedAt: Date.now() } : p
+      );
+      const nextRecord = { ...matched, passkeys: updatedPasskeys, updatedAt: Date.now() };
+      await saveLocalAccountRecord(nextRecord);
+
+      // If local keypair matches & server is online, establish live session; otherwise open Local-First vault seamlessly!
+      if (!networkOffline && localKeypair && localKeypair.aweId === matched.aweId) {
+        try {
+          await loginWithKey(localKeypair, false);
+          return;
+        } catch {
+          // fall through cleanly to offline sovereign session
+        }
+      }
+      await openOfflineAccountSession(nextRecord);
+      notify(`Unlocked ${matched.alias} with Fingerprint / Passkey.`);
+    },
+    [listAllLocalAccounts, localKeypair, loginWithKey, networkOffline, notify, openOfflineAccountSession, saveLocalAccountRecord]
+  );
+
+  const saveLocalPasscode = useCallback(
+    async (passcode: string) => {
+      const clean = passcode.trim();
+      if (clean.length < 4) throw new Error("Passcode must be at least 4 characters.");
+      const activeId = identity?.aweId || localKeypair?.aweId;
+      if (!activeId) throw new Error("Sign in first to save a passcode.");
+
+      const existing = await dbGetKv<LocalAccountRecord>(accountStorageKey(activeId));
+      const hashed = await hashLocalPasscode(clean);
+      const passcodeRecord = {
+        ...hashed,
+        updatedAt: Date.now(),
+        failedAttempts: 0,
+        lockedUntil: null
+      };
+      if (existing && (await verifyAccountIntegrity(existing))) {
+        await saveLocalAccountRecord({ ...existing, passcode: passcodeRecord, updatedAt: Date.now() });
+      } else if (identity) {
+        await syncAccountSealFromIdentity(identity, { passcode: clean });
+      }
+
+      if (!networkOffline && !offlineSession) {
+        try {
+          await apiRequest("PUT", "/api/auth/passcode", { passcode: clean });
+        } catch {
+          // local vault already updated
+        }
+      }
+      await refreshAuthFactors();
+      notify(
+        networkOffline || offlineSession
+          ? "Passcode sealed locally (works without server)."
+          : "Passcode saved locally (PBKDF2) & synced to server (scrypt)."
+      );
+    },
+    [identity, localKeypair?.aweId, networkOffline, notify, offlineSession, refreshAuthFactors, saveLocalAccountRecord, syncAccountSealFromIdentity]
+  );
+
+  const enrollBiometric = useCallback(
+    async (label?: string) => {
+      const activeId = identity?.aweId || localKeypair?.aweId;
+      const activeAlias = identity?.alias || localKeypair?.alias || "Operator";
+      if (!activeId) throw new Error("Sign in first to enroll Fingerprint / Passkey.");
+      const created = await enrollBiometricPasskey({ aweId: activeId, alias: activeAlias, label });
+      const existing = await dbGetKv<LocalAccountRecord>(accountStorageKey(activeId));
+      if (existing && (await verifyAccountIntegrity(existing))) {
+        await saveLocalAccountRecord({
+          ...existing,
+          passkeys: [created, ...existing.passkeys.filter(p => p.credentialId !== created.credentialId)],
+          updatedAt: Date.now()
+        });
+      } else if (identity) {
+        const sealed = await syncAccountSealFromIdentity(identity);
+        await saveLocalAccountRecord({
+          ...sealed,
+          passkeys: [created],
+          updatedAt: Date.now()
+        });
+      }
+      if (!networkOffline && !offlineSession) {
+        try {
+          await apiRequest("POST", "/api/auth/passkeys", {
+            credentialId: created.credentialId,
+            label: created.label,
+            transports: created.transports
+          });
+        } catch {
+          // local credential stays safely usable offline
+        }
+      }
+      await refreshAuthFactors();
+      notify("Fingerprint / Passkey enrolled — works online & offline.");
+    },
+    [identity, localKeypair?.alias, localKeypair?.aweId, networkOffline, notify, offlineSession, refreshAuthFactors, saveLocalAccountRecord, syncAccountSealFromIdentity]
+  );
+
+  const removeBiometric = useCallback(
+    async (id: string) => {
+      const activeId = identity?.aweId || localKeypair?.aweId;
+      if (activeId) {
+        const existing = await dbGetKv<LocalAccountRecord>(accountStorageKey(activeId));
+        if (existing && (await verifyAccountIntegrity(existing))) {
+          await saveLocalAccountRecord({
+            ...existing,
+            passkeys: existing.passkeys.filter(p => p.id !== id && p.credentialId !== id),
+            updatedAt: Date.now()
+          });
+        }
+      }
+      if (!networkOffline && !offlineSession) {
+        try {
+          await apiRequest("DELETE", `/api/auth/passkeys/${encodeURIComponent(id)}`);
+        } catch {
+          // ignore
+        }
+      }
+      await refreshAuthFactors();
+      notify("Fingerprint / Passkey removed.");
+    },
+    [identity?.aweId, localKeypair?.aweId, networkOffline, notify, offlineSession, refreshAuthFactors, saveLocalAccountRecord]
   );
 
   const lockApp = useCallback(() => {
-    if (!authFactors?.hasPasscode) {
-      notify("Set a passcode in Profile first to enable quick Screen Lock.");
+    if (!authFactors?.hasPasscode && !(authFactors?.passkeys && authFactors.passkeys.length > 0)) {
+      notify("Set a passcode or enroll Fingerprint in Profile first to enable Screen Lock.");
       setActiveModule("aweid");
       return;
     }
     setAppLocked(true);
-  }, [authFactors?.hasPasscode, notify, setActiveModule]);
+  }, [authFactors?.hasPasscode, authFactors?.passkeys, notify, setActiveModule]);
 
-  const unlockApp = useCallback(async (passcode: string) => {
-    await apiRequest("POST", "/api/auth/passcode/verify", { passcode });
+  const unlockApp = useCallback(
+    async (passcode: string) => {
+      const activeId = identity?.aweId || localKeypair?.aweId;
+      const localRec = activeId ? await dbGetKv<LocalAccountRecord>(accountStorageKey(activeId)) : null;
+
+      if (localRec?.passcode && (networkOffline || offlineSession)) {
+        const check = await verifyLocalPasscode(localRec.passcode, passcode);
+        if (check.updatedRecord) {
+          await saveLocalAccountRecord({ ...localRec, passcode: check.updatedRecord, updatedAt: Date.now() });
+        }
+        if (!check.ok) {
+          if (check.reason === "locked") {
+            throw new Error(`Locked for ${check.lockedSeconds}s after repeated failed attempts.`);
+          }
+          throw new Error("Incorrect passcode.");
+        }
+        setAppLocked(false);
+        notify("Unlocked locally.");
+        return;
+      }
+
+      try {
+        await apiRequest("POST", "/api/auth/passcode/verify", { passcode });
+        setAppLocked(false);
+        notify("Unlocked.");
+      } catch (err) {
+        if (!isNetworkUnreachableError(err) || !localRec?.passcode) throw err;
+        const check = await verifyLocalPasscode(localRec.passcode, passcode);
+        if (check.updatedRecord) {
+          await saveLocalAccountRecord({ ...localRec, passcode: check.updatedRecord, updatedAt: Date.now() });
+        }
+        if (!check.ok) {
+          throw new Error(check.reason === "locked" ? `Locked for ${check.lockedSeconds}s.` : "Incorrect passcode.");
+        }
+        setAppLocked(false);
+        notify("Unlocked locally.");
+      }
+    },
+    [identity?.aweId, localKeypair?.aweId, networkOffline, notify, offlineSession, saveLocalAccountRecord]
+  );
+
+  const unlockAppWithBiometric = useCallback(async () => {
+    const activeId = identity?.aweId || localKeypair?.aweId;
+    if (!activeId) throw new Error("No active account to unlock.");
+    const localRec = await dbGetKv<LocalAccountRecord>(accountStorageKey(activeId));
+    const allowed = (localRec?.passkeys || []).map(p => p.credentialId);
+    if (allowed.length === 0) {
+      throw new Error("No Fingerprint / Passkey enrolled on this device yet.");
+    }
+    const res = await verifyBiometricPasskey(allowed);
+    if (localRec) {
+      await saveLocalAccountRecord({
+        ...localRec,
+        passkeys: localRec.passkeys.map(p =>
+          p.credentialId === res.credentialId ? { ...p, lastUsedAt: Date.now() } : p
+        ),
+        updatedAt: Date.now()
+      });
+    }
     setAppLocked(false);
-    notify("Unlocked.");
-  }, [notify]);
+    notify("Unlocked with Fingerprint / Passkey.");
+  }, [identity?.aweId, localKeypair?.aweId, notify, saveLocalAccountRecord]);
 
   const logout = useCallback(async () => {
     try {
@@ -1248,6 +2087,13 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     tokenRef.current = null;
     setSessionToken(null);
     setAppLocked(false);
+    setOfflineSession(false);
+    setPendingSyncCount(0);
+    try {
+      window.localStorage.removeItem(LAST_ACTIVE_AWE_ID_KEY);
+    } catch {
+      // ignore
+    }
     wsRef.current?.close();
     wsRef.current = null;
     setWsConnected(false);
@@ -1255,22 +2101,67 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     setAdminOverview(null);
     setAdminStatus(null);
     setActiveModule("browser");
-    notify("Signed out. Your local AWE-ID key remains safe on this device.");
-  }, [notify, setActiveModule]);
+    await refreshLocalAccounts();
+    notify("Signed out. Your sealed local AWE-ID, passcode & passkeys stay safe on this device.");
+  }, [notify, refreshLocalAccounts, setActiveModule]);
 
-  const updateProfile = useCallback(async (alias: string, bio: string) => {
-    const res = await apiRequest<{ identity: ServerIdentity }>("PATCH", "/api/identities/me", { alias, bio });
-    setIdentity(res.identity);
-    notify("Profile saved to database.");
-  }, [notify]);
+  const updateProfile = useCallback(
+    async (alias: string, bio: string) => {
+      const cleanAlias = alias.trim();
+      const cleanBio = bio.trim();
+      try {
+        const res = await apiRequest<{ identity: ServerIdentity }>("PATCH", "/api/identities/me", {
+          alias: cleanAlias,
+          bio: cleanBio
+        });
+        setIdentity(res.identity);
+        await syncAccountSealFromIdentity(res.identity);
+        notify("Profile saved & sealed locally + synced.");
+      } catch (err) {
+        if (!isNetworkUnreachableError(err) || !identity?.aweId) throw err;
+        const existing = await dbGetKv<LocalAccountRecord>(accountStorageKey(identity.aweId));
+        if (existing && (await verifyAccountIntegrity(existing))) {
+          const updated = applyImmutableProfileUpdate(existing, { alias: cleanAlias, bio: cleanBio });
+          await saveLocalAccountRecord(updated);
+        }
+        setIdentity(prev => (prev ? { ...prev, alias: cleanAlias || prev.alias, bio: cleanBio, updatedAt: Date.now() } : prev));
+        await enqueueUserOfflineAction(identity.aweId, "PATCH", "/api/identities/me", { alias: cleanAlias, bio: cleanBio });
+        notify("Profile saved locally (immutable IDs sealed) — will sync on reconnect.");
+      }
+    },
+    [enqueueUserOfflineAction, identity?.aweId, notify, saveLocalAccountRecord, syncAccountSealFromIdentity]
+  );
 
-  const updateUid = useCallback(async (newUid: string) => {
-    const res = await apiRequest<{ ok: boolean; uid: string }>("PATCH", "/api/identities/uid", { uid: newUid.trim().toLowerCase() });
-    setIdentity(prev => (prev ? { ...prev, uid: res.uid } : prev));
-    void refreshDirectory();
-    notify(`UID updated to ${res.uid}.`);
-    return res.uid;
-  }, [notify, refreshDirectory]);
+  const updateUid = useCallback(
+    async (newUid: string) => {
+      const cleanUid = newUid.trim().toLowerCase();
+      try {
+        const res = await apiRequest<{ ok: boolean; uid: string }>("PATCH", "/api/identities/uid", { uid: cleanUid });
+        setIdentity(prev => (prev ? { ...prev, uid: res.uid } : prev));
+        if (identity?.aweId) {
+          const existing = await dbGetKv<LocalAccountRecord>(accountStorageKey(identity.aweId));
+          if (existing && (await verifyAccountIntegrity(existing))) {
+            await saveLocalAccountRecord(applyImmutableProfileUpdate(existing, { uid: res.uid }));
+          }
+        }
+        void refreshDirectory();
+        notify(`UID updated to ${res.uid}.`);
+        return res.uid;
+      } catch (err) {
+        if (!isNetworkUnreachableError(err) || !identity?.aweId) throw err;
+        const existing = await dbGetKv<LocalAccountRecord>(accountStorageKey(identity.aweId));
+        if (existing && (await verifyAccountIntegrity(existing))) {
+          const updated = applyImmutableProfileUpdate(existing, { uid: cleanUid });
+          await saveLocalAccountRecord(updated);
+        }
+        setIdentity(prev => (prev ? { ...prev, uid: cleanUid, updatedAt: Date.now() } : prev));
+        await enqueueUserOfflineAction(identity.aweId, "PATCH", "/api/identities/uid", { uid: cleanUid });
+        notify(`UID updated locally to ${cleanUid} — will sync on reconnect.`);
+        return cleanUid;
+      }
+    },
+    [enqueueUserOfflineAction, identity?.aweId, notify, refreshDirectory, saveLocalAccountRecord]
+  );
 
   const addDevice = useCallback(async (label: string, platform: string) => {
     const res = await apiRequest<{ identity: ServerIdentity }>("POST", "/api/devices", { label, platform });
@@ -1360,34 +2251,77 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       const clean = body.trim();
       const ts = Date.now();
       const signature = await signText(`${channelId}|${localKeypair.aweId}|${clean}|${ts}`, localKeypair);
-      const res = await apiRequest<{ message: ServerMessage }>("POST", `/api/channels/${encodeURIComponent(channelId)}/messages`, {
+      const reqPath = `/api/channels/${encodeURIComponent(channelId)}/messages`;
+      const payload = {
         body: clean,
         timestamp: ts,
         signature,
         ...(opts?.attachmentFileId ? { attachmentFileId: opts.attachmentFileId } : {}),
         ...(opts?.replyToId ? { replyToId: opts.replyToId } : {})
-      });
-      setActiveMessages(prev => (prev.some(m => m.id === res.message.id) ? prev : [...prev, res.message]));
-      setChannels(prev =>
-        prev.map(c =>
-          c.id === channelId
-            ? {
-                ...c,
-                messageCount: c.messageCount + 1,
-                unreadCount: 0,
-                lastMessage: {
-                  body: res.message.body,
-                  senderAlias: res.message.senderAlias,
-                  createdAt: res.message.createdAt,
-                  attachmentMime: res.message.attachment?.mimeType ?? null,
-                  attachmentName: res.message.attachment?.name ?? null
+      };
+      try {
+        const res = await apiRequest<{ message: ServerMessage }>("POST", reqPath, payload);
+        setActiveMessages(prev => (prev.some(m => m.id === res.message.id) ? prev : [...prev, res.message]));
+        setChannels(prev =>
+          prev.map(c =>
+            c.id === channelId
+              ? {
+                  ...c,
+                  messageCount: c.messageCount + 1,
+                  unreadCount: 0,
+                  lastMessage: {
+                    body: res.message.body,
+                    senderAlias: res.message.senderAlias,
+                    createdAt: res.message.createdAt,
+                    attachmentMime: res.message.attachment?.mimeType ?? null,
+                    attachmentName: res.message.attachment?.name ?? null
+                  }
                 }
-              }
-            : c
-        )
-      );
+              : c
+          )
+        );
+      } catch (err) {
+        if (!isNetworkUnreachableError(err)) throw err;
+        const localMsg: ServerMessage = {
+          id: `local_${ts}_${Math.random().toString(36).slice(2, 6)}`,
+          channelId,
+          senderId: localKeypair.aweId,
+          senderAlias: identity?.alias || localKeypair.alias,
+          body: clean,
+          encoding: "plain",
+          signature,
+          verified: true,
+          editedAt: null,
+          deleted: false,
+          replyTo: null,
+          attachment: null,
+          reactions: [],
+          createdAt: ts
+        };
+        setActiveMessages(prev => [...prev, localMsg]);
+        setChannels(prev =>
+          prev.map(c =>
+            c.id === channelId
+              ? {
+                  ...c,
+                  messageCount: c.messageCount + 1,
+                  unreadCount: 0,
+                  lastMessage: {
+                    body: clean,
+                    senderAlias: localMsg.senderAlias,
+                    createdAt: ts,
+                    attachmentMime: null,
+                    attachmentName: null
+                  }
+                }
+              : c
+          )
+        );
+        await enqueueUserOfflineAction(localKeypair.aweId, "POST", reqPath, payload);
+        notify("Saved locally — will sync automatically when a server/node reconnects.");
+      }
     },
-    [localKeypair]
+    [enqueueUserOfflineAction, identity?.alias, localKeypair, notify]
   );
 
   const editMessage = useCallback(async (channelId: string, msgId: string, body: string) => {
@@ -1575,11 +2509,32 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       docType: "document" | "slides" | "sheet" = "document",
       meta: Record<string, unknown> = {}
     ) => {
-      await apiRequest("PUT", `/api/work/docs/${encodeURIComponent(id)}`, { title, content, docType, meta });
-      await refreshWork();
-      notify("Saved to AWENET Workspace.");
+      const reqPath = `/api/work/docs/${encodeURIComponent(id)}`;
+      const payload = { title, content, docType, meta };
+      try {
+        await apiRequest("PUT", reqPath, payload);
+        await refreshWork();
+        notify("Saved to AWENET Workspace.");
+      } catch (err) {
+        if (!isNetworkUnreachableError(err) || !identity?.aweId) throw err;
+        const now = Date.now();
+        setDocs(prev => {
+          const updated: ServerDoc = {
+            id,
+            title,
+            content,
+            docType,
+            meta,
+            updatedAt: now
+          };
+          const exists = prev.some(d => d.id === id);
+          return exists ? prev.map(d => (d.id === id ? updated : d)) : [updated, ...prev];
+        });
+        await enqueueUserOfflineAction(identity.aweId, "PUT", reqPath, payload);
+        notify("Saved locally — will sync automatically when a server/node reconnects.");
+      }
     },
-    [notify, refreshWork]
+    [enqueueUserOfflineAction, identity?.aweId, notify, refreshWork]
   );
 
   const openFileInEditor = useCallback(
@@ -1659,14 +2614,32 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   }, [notify, refreshWork]);
 
   const saveTask = useCallback(async (task: Omit<ServerTask, "updatedAt" | "assigneeId">) => {
-    await apiRequest("PUT", `/api/work/tasks/${encodeURIComponent(task.id)}`, {
+    const reqPath = `/api/work/tasks/${encodeURIComponent(task.id)}`;
+    const payload = {
       title: task.title,
       description: task.description,
       status: task.status,
       priority: task.priority
-    });
-    await refreshWork();
-  }, [refreshWork]);
+    };
+    try {
+      await apiRequest("PUT", reqPath, payload);
+      await refreshWork();
+    } catch (err) {
+      if (!isNetworkUnreachableError(err) || !identity?.aweId) throw err;
+      const now = Date.now();
+      setTasks(prev => {
+        const updated: ServerTask = {
+          ...task,
+          assigneeId: identity.aweId,
+          updatedAt: now
+        };
+        const exists = prev.some(t => t.id === task.id);
+        return exists ? prev.map(t => (t.id === task.id ? updated : t)) : [updated, ...prev];
+      });
+      await enqueueUserOfflineAction(identity.aweId, "PUT", reqPath, payload);
+      notify("Task saved locally — will sync automatically when a server/node reconnects.");
+    }
+  }, [enqueueUserOfflineAction, identity?.aweId, notify, refreshWork]);
 
   const deleteTask = useCallback(async (id: string) => {
     await apiRequest("DELETE", `/api/work/tasks/${encodeURIComponent(id)}`);
@@ -1688,38 +2661,53 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   }, [localKeypair, notify, refreshAudit, refreshGovernance]);
 
   const claimOrUnlockFounder = useCallback(async (passcode: string) => {
+    if (networkOffline || lockIntegrityError) {
+      throw new Error("Admin is locked and untouchable while offline or when Founder lock integrity is unverified.");
+    }
     const res = await apiRequest<{ ok: boolean; identity: ServerIdentity }>("POST", "/api/admin/claim-founder", { passcode });
     setIdentity(res.identity);
     await refreshAdminStatus();
     await refreshAdminOverview();
     notify("Founder access verified and permanently locked to your AWE-ID.");
-  }, [notify, refreshAdminOverview, refreshAdminStatus]);
+  }, [lockIntegrityError, networkOffline, notify, refreshAdminOverview, refreshAdminStatus]);
 
   const lockFounderForever = useCallback(async () => {
+    if (!shouldAllowAdminAction({ networkOffline, lockIntegrityError, isFounder: Boolean(adminStatus?.isFounder) })) {
+      throw new Error("Admin is locked and untouchable offline or without verified Founder authority.");
+    }
     await apiRequest("POST", "/api/admin/lock-founder", {});
     await refreshAdminStatus();
     await refreshAdminOverview();
     notify("Founder Admin is now permanently locked to your AWE-ID.");
-  }, [notify, refreshAdminOverview, refreshAdminStatus]);
+  }, [adminStatus?.isFounder, lockIntegrityError, networkOffline, notify, refreshAdminOverview, refreshAdminStatus]);
 
   const updateProtocolConfig = useCallback(async (patch: Partial<ServerProtocolConfig>) => {
+    if (!shouldAllowAdminAction({ networkOffline, lockIntegrityError, isFounder: Boolean(adminStatus?.isFounder) })) {
+      throw new Error("Admin configuration changes are locked offline or without verified Founder authority.");
+    }
     const res = await apiRequest<{ config: ServerProtocolConfig }>("PUT", "/api/admin/config", patch);
     setProtocolConfig(res.config);
     await refreshAdminOverview();
     notify("Protocol configuration saved by Founder.");
-  }, [notify, refreshAdminOverview]);
+  }, [adminStatus?.isFounder, lockIntegrityError, networkOffline, notify, refreshAdminOverview]);
 
   const moderateUser = useCallback(async (aweId: string, status: "active" | "suspended") => {
+    if (!shouldAllowAdminAction({ networkOffline, lockIntegrityError, isFounder: Boolean(adminStatus?.isFounder) })) {
+      throw new Error("Admin moderation is locked offline or without verified Founder authority.");
+    }
     await apiRequest("PATCH", `/api/admin/users/${encodeURIComponent(aweId)}`, { status });
     await refreshAdminOverview();
     notify(`User ${status}.`);
-  }, [notify, refreshAdminOverview]);
+  }, [adminStatus?.isFounder, lockIntegrityError, networkOffline, notify, refreshAdminOverview]);
 
   const moderateApp = useCallback(async (appId: string, status: "active" | "flagged" | "suspended") => {
+    if (!shouldAllowAdminAction({ networkOffline, lockIntegrityError, isFounder: Boolean(adminStatus?.isFounder) })) {
+      throw new Error("Admin moderation is locked offline or without verified Founder authority.");
+    }
     await apiRequest("PATCH", `/api/admin/apps/${encodeURIComponent(appId)}`, { status });
     await Promise.all([refreshAdminOverview(), refreshApps()]);
     notify(`App status set to ${status}.`);
-  }, [notify, refreshAdminOverview, refreshApps]);
+  }, [adminStatus?.isFounder, lockIntegrityError, networkOffline, notify, refreshAdminOverview, refreshApps]);
 
   const openBrowserTarget = useCallback((target: string) => {
     setPendingBrowserTarget(target);
@@ -1732,6 +2720,12 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     booting,
     authenticated: Boolean(identity && tokenRef.current),
     wsConnected,
+    networkOffline,
+    offlineSession,
+    pendingSyncCount,
+    syncOfflineQueue,
+    lockIntegrityError,
+    retryNetwork,
     onlineUsers,
     localKeypair,
     identity,
@@ -1745,6 +2739,13 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     refreshAppearance,
     authFactors,
     refreshAuthFactors,
+    localAccounts,
+    biometricCaps,
+    saveLocalPasscode,
+    enrollBiometric,
+    removeBiometric,
+    exportPortableNeterBundle,
+    importPortableNeterBundle,
     activeModule,
     setActiveModule,
     advancedMode,
@@ -1757,11 +2758,13 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     clearLastNetsklBackup: () => setLastNetsklBackup(null),
     signInWithStoredKey,
     signInWithPasscode,
+    signInWithBiometric,
     forgetLocalKey,
     importVaultAndLogin,
     appLocked,
     lockApp,
     unlockApp,
+    unlockAppWithBiometric,
     logout,
     updateProfile,
     updateUid,

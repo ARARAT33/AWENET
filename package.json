@@ -9,7 +9,7 @@
     "start": "node server.ts",
     "preview": "vite preview --host 0.0.0.0 --port 3000",
     "test": "tsx --test tests/api.test.ts",
-    "cli": "node cli/awenet.ts",
+    "cli": "tsx cli/awenet.ts",
     "tauri": "tauri"
   },
   "dependencies": {

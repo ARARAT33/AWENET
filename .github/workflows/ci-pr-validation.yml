@@ -7,9 +7,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pr-validation-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       # SHA-256 Git repository: fetch source archive instead of actions/checkout
       - name: Download source archive
@@ -26,15 +31,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('source/package-lock.json', 'source/package.json') }}
+          restore-keys: npm-${{ runner.os }}-
       - name: Install dependencies
         working-directory: source
-        run: npm install --no-audit --no-fund
+        run: npm install --prefer-offline --no-audit --no-fund
       - name: TypeScript typecheck
         working-directory: source
         run: npx tsc --noEmit
       - name: Run unit & integration test suite
         working-directory: source
-        run: npx --yes tsx --test tests/*.test.ts
+        run: npx --yes tsx --test --test-force-exit tests/*.test.ts
       - name: Production frontend build
         working-directory: source
         run: npm run build

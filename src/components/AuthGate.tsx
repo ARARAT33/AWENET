@@ -3,6 +3,8 @@ import {
   ArrowRight,
   CheckCircle2,
   Download,
+  Eye,
+  EyeOff,
   FileKey2,
   Fingerprint,
   KeyRound,
@@ -18,12 +20,17 @@ import heroMeshImg from "../assets/images/awenet_hero_mesh_1797702336195.jpg";
 import { useAwenet } from "../context/AwenetContext";
 import { inspectKeyfile, shortId } from "../core/crypto";
 import { apiRequest } from "../core/api";
+import { evaluatePasscodeStrength } from "../core/localAccountVault";
+import { inspectNeterBundle } from "../core/neterBundle";
 import { PWAInstallButton } from "./PWAInstallButton";
 
 export function AuthGate() {
   const {
     localKeypair,
     health,
+    networkOffline,
+    lockIntegrityError,
+    retryNetwork,
     theme,
     toggleTheme,
     appearance,
@@ -31,18 +38,28 @@ export function AuthGate() {
     registerWithNewKey,
     signInWithStoredKey,
     signInWithPasscode,
+    signInWithBiometric,
+    localAccounts,
+    biometricCaps,
     forgetLocalKey,
-    importVaultAndLogin
+    importVaultAndLogin,
+    importPortableNeterBundle
   } = useAwenet();
-  const [mode, setMode] = useState<"register" | "passcode" | "keyfile">(localKeypair ? "passcode" : "register");
+  const [mode, setMode] = useState<"register" | "passcode" | "keyfile">(
+    localKeypair || localAccounts.length > 0 ? "passcode" : "register"
+  );
   const [alias, setAlias] = useState(localKeypair?.alias || "");
   const [bio, setBio] = useState("");
   const [netsklPass, setNetsklPass] = useState("");
   const [optPasscode, setOptPasscode] = useState("");
+  const [showOptPass, setShowOptPass] = useState(false);
 
   // Passcode login state
   const [pcIdentifier, setPcIdentifier] = useState(localKeypair?.alias || "");
   const [pcSecret, setPcSecret] = useState("");
+  const [showPcSecret, setShowPcSecret] = useState(false);
+  const [capsLockOn, setCapsLockOn] = useState(false);
+  const [selectedLocalAweId, setSelectedLocalAweId] = useState<string | undefined>(undefined);
 
   // Public founder status (no private AWE-ID leaked)
   const [publicAdmin, setPublicAdmin] = useState<{
@@ -71,7 +88,16 @@ export function AuthGate() {
       "GET",
       "/api/auth/public-status"
     )
-      .then(setPublicAdmin)
+      .then(st => {
+        setPublicAdmin(st);
+        try {
+          if (st.founderLocked || st.founderExists) {
+            window.localStorage.setItem("awenet.security.founderLockedSeal", "1");
+          }
+        } catch {
+          // ignore
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -156,15 +182,32 @@ export function AuthGate() {
     }
   };
 
+  const handleBiometricLogin = async (targetAweId?: string) => {
+    setError("");
+    setBusy(true);
+    try {
+      await signInWithBiometric(targetAweId);
+      maybeOpenAdmin();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Fingerprint / Passkey verification failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const optStrength = evaluatePasscodeStrength(optPasscode);
+
   const loadKeyfileObject = async (file: File) => {
     setError("");
     try {
       const text = await file.text();
       setSelectedFileName(file.name);
       setKeyfileText(text);
+      const nb = inspectNeterBundle(text.trim());
+      if (nb.kind === "neter-bundle") return;
       const info = inspectKeyfile(text.trim());
       if (info.kind === "invalid") {
-        setError("This file is not a valid AWENET .netskl or JSON identity keyfile.");
+        setError("This file is not a valid AWENET NET .netpack, .netskl, or JSON identity file.");
       }
     } catch {
       setError("Could not read selected file.");
@@ -178,9 +221,27 @@ export function AuthGate() {
       fileRef.current?.click();
       return;
     }
+    const nb = inspectNeterBundle(raw);
+    if (nb.kind === "neter-bundle") {
+      if (!importPassphrase.trim()) {
+        setError("Enter the passphrase used to encrypt this .netpack NETER vault.");
+        return;
+      }
+      setError("");
+      setBusy(true);
+      try {
+        await importPortableNeterBundle(raw, importPassphrase.trim());
+        maybeOpenAdmin();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not decrypt .netpack vault.");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     const info = inspectKeyfile(raw);
     if (info.kind === "invalid") {
-      setError("This file is not a valid AWENET .netskl or JSON keyfile.");
+      setError("This file is not a valid AWENET NET .netpack, .netskl, or JSON keyfile.");
       return;
     }
     if (info.encrypted && !importPassphrase.trim()) {
@@ -190,7 +251,7 @@ export function AuthGate() {
     setError("");
     setBusy(true);
     try {
-      await importVaultAndLogin(raw, importPassphrase.trim(), alias || "Operator");
+      await importVaultAndLogin(raw, importPassphrase.trim(), alias || "NETER");
       maybeOpenAdmin();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not decrypt keyfile. Check passphrase and file.");
@@ -242,27 +303,29 @@ export function AuthGate() {
           <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/45 to-black/15" />
           <div className="relative z-10 flex items-center gap-3 p-7">
             <img src="/awenet.svg" alt="AWENET" referrerPolicy="no-referrer" className="h-9 w-9 rounded-lg border border-white/25" />
-            <span className="flex items-baseline gap-2">
+            <span className="flex items-center gap-2">
               <span className="font-display text-lg font-bold tracking-[0.14em] text-white">AWENET</span>
-              <span className="font-mono text-xs font-semibold text-[#DFC07A]">v1.0</span>
+              <span className="rounded bg-[#DFC07A]/20 border border-[#DFC07A]/40 px-1.5 py-0.5 font-mono text-[10px] font-bold tracking-wider text-[#DFC07A]">NET</span>
             </span>
           </div>
           <div className="relative z-10 p-7 space-y-2.5">
             <h1 className="font-display text-2xl font-bold leading-tight text-white">
-              AWENET 1.0 — Full Network, Multi-Server Files &amp; Built-In Office.
+              AWENET NET — Sovereign Identity &amp; Portable Vault for Every NETER.
             </h1>
             <p className="text-xs leading-relaxed text-white/80">
-              {appearance.tagline || "Sign in with Passcode, .netskl keyfile, or JSON backup. Updates preserve all SQLite data & snapshots automatically."}
+              {appearance.tagline || "100% server-free NETER profiles, .netpack cross-device vaults, Passcode & Fingerprint unlock."}
             </p>
             {publicAdmin && (
               <div className="inline-flex items-center gap-1.5 rounded-full bg-black/45 px-2.5 py-1 text-[11px] text-white/90 border border-white/15">
                 <Shield className="h-3 w-3 text-[#DFC07A]" />
                 <span>
-                  {publicAdmin.founderLocked
-                    ? "Admin Locked Permanently"
-                    : publicAdmin.needsFounderClaim
-                      ? "Admin Unclaimed — Sign in to Claim"
-                      : "Admin Protected"}
+                  {lockIntegrityError
+                    ? "Lock Integrity Alert — Unsealed Node"
+                    : publicAdmin.founderLocked
+                      ? "Admin Locked Permanently"
+                      : publicAdmin.needsFounderClaim
+                        ? "Admin Unclaimed — Sign in to Claim"
+                        : "Admin Protected"}
                 </span>
               </div>
             )}
@@ -276,6 +339,23 @@ export function AuthGate() {
 
         {/* Auth Form Side */}
         <div className="p-7 lg:p-9 lg:col-span-7 space-y-5">
+          {networkOffline && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#DFC07A]/40 bg-[#DFC07A]/10 px-3.5 py-2.5 text-xs text-[#DFC07A]">
+              <span>Local-First Sovereign Mode — create accounts, sign in with UID/Passcode/Fingerprint, and manage your profile with zero server needed. Admin stays strictly locked.</span>
+              <button
+                type="button"
+                onClick={() => void retryNetwork()}
+                className="rounded-lg bg-[#DFC07A]/20 px-2.5 py-1 text-[11px] font-semibold hover:bg-[#DFC07A]/30"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+          {!networkOffline && lockIntegrityError && (
+            <div className="rounded-xl border border-[#DFC07A]/50 bg-[#DFC07A]/10 px-3.5 py-2.5 text-xs text-[#DFC07A]">
+              <strong>Founder Lock Integrity Alert:</strong> This device previously verified a sealed Founder Admin, but the current server reports no lock. Admin claiming is disabled on this device until connected to the authoritative Founder server.
+            </div>
+          )}
           {adminIntent && (
             <div className="flex items-start justify-between gap-2 rounded-xl border border-[#DFC07A]/40 bg-[#DFC07A]/10 px-3.5 py-2.5 text-xs text-[#DFC07A]">
               <div className="flex items-start gap-2">
@@ -413,14 +493,57 @@ export function AuthGate() {
               )}
 
               <div>
-                <label className="mb-1 block text-xs text-[#92A5B9]">Quick Login Passcode (recommended, min 4 chars)</label>
-                <input
-                  type="password"
-                  value={optPasscode}
-                  onChange={e => setOptPasscode(e.target.value)}
-                  placeholder="Lets you sign in anytime with Alias/UID + Passcode"
-                  className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2 text-xs text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
-                />
+                <div className="mb-1 flex items-center justify-between text-xs text-[#92A5B9]">
+                  <label>Quick Login Passcode (works online &amp; offline, min 4 chars)</label>
+                  {optPasscode.trim().length > 0 && (
+                    <span
+                      className={`text-[10px] font-semibold ${
+                        optStrength.score >= 3
+                          ? "text-[#4EC49F]"
+                          : optStrength.score === 2
+                            ? "text-[#DFC07A]"
+                            : "text-rose-400"
+                      }`}
+                    >
+                      {optStrength.label}
+                    </span>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    type={showOptPass ? "text" : "password"}
+                    value={optPasscode}
+                    onChange={e => setOptPasscode(e.target.value)}
+                    placeholder="Lets you sign in anytime with Alias/UID + Passcode"
+                    className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2 pr-10 text-xs text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowOptPass(v => !v)}
+                    aria-label={showOptPass ? "Hide passcode" : "Show passcode"}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#7E92A8] hover:text-[#ECF1F7]"
+                  >
+                    {showOptPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+                {optPasscode.trim().length > 0 && (
+                  <div className="mt-1.5 grid grid-cols-4 gap-1">
+                    {[1, 2, 3, 4].map(lvl => (
+                      <div
+                        key={lvl}
+                        className={`h-1 rounded-full transition-colors ${
+                          optStrength.score >= lvl
+                            ? optStrength.score >= 3
+                              ? "bg-[#4EC49F]"
+                              : optStrength.score === 2
+                                ? "bg-[#DFC07A]"
+                                : "bg-rose-400"
+                            : "bg-[#1E2C3D]"
+                        }`}
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="rounded-xl border border-[#28384D] bg-[#0D141D] p-3.5 space-y-2.5">
@@ -463,14 +586,55 @@ export function AuthGate() {
           {mode === "passcode" && (
             <form onSubmit={handlePasscodeLogin} className="space-y-4">
               <p className="text-xs leading-relaxed text-[#92A5B9]">
-                Sign in quickly on any device using your <span className="text-[#ECF1F7] font-medium">UID</span>, <span className="text-[#ECF1F7] font-medium">Alias</span>, or <span className="font-mono text-[#ECF1F7]">AWE-ID</span> and your account passcode. Protected with salted scrypt &amp; brute-force lockout.
+                Sign in instantly using your <span className="text-[#ECF1F7] font-medium">UID</span>, <span className="text-[#ECF1F7] font-medium">Alias</span>, or <span className="font-mono text-[#ECF1F7]">AWE-ID</span> with <span className="text-[#ECF1F7] font-medium">Passcode</span> or <span className="text-[#ECF1F7] font-medium">Fingerprint</span> — works identically online and without a server (PBKDF2-SHA256 + brute-force lockout).
               </p>
+
+              {localAccounts.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#7E92A8]">
+                    Sealed NETERs on this device
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {localAccounts.slice(0, 4).map(acc => {
+                      const active = selectedLocalAweId === acc.aweId || pcIdentifier.trim().toLowerCase() === acc.uid.toLowerCase();
+                      return (
+                        <button
+                          key={acc.aweId}
+                          type="button"
+                          onClick={() => {
+                            setSelectedLocalAweId(acc.aweId);
+                            setPcIdentifier(acc.uid || acc.alias);
+                            setError("");
+                          }}
+                          className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+                            active
+                              ? "border-[#DFC07A]/70 bg-[#DFC07A]/10 text-[#F3F7FC]"
+                              : "border-[#2A3A4F] bg-[#0D141D] text-[#A7B7C8] hover:border-[#3D526B]"
+                          }`}
+                        >
+                          <span className="font-semibold text-[#ECF1F7]">{acc.alias}</span>
+                          <span className="font-mono text-[10px] text-[#7E92A8]">@{acc.uid}</span>
+                          {acc.passkeyCount > 0 && (
+                            <Fingerprint className="h-3 w-3 text-[#4EC49F]" />
+                          )}
+                          {acc.hasPasscode && (
+                            <Lock className="h-2.5 w-2.5 text-[#DFC07A]" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="mb-1 block text-xs text-[#92A5B9]">UID, Alias, or AWE-ID *</label>
                 <input
                   value={pcIdentifier}
-                  onChange={e => setPcIdentifier(e.target.value)}
+                  onChange={e => {
+                    setPcIdentifier(e.target.value);
+                    setSelectedLocalAweId(undefined);
+                  }}
                   placeholder="e.g. ararat99 or Ararat"
                   required
                   className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2.5 text-sm text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
@@ -478,15 +642,32 @@ export function AuthGate() {
               </div>
 
               <div>
-                <label className="mb-1 block text-xs text-[#92A5B9]">Passcode *</label>
-                <input
-                  type="password"
-                  value={pcSecret}
-                  onChange={e => setPcSecret(e.target.value)}
-                  placeholder="Enter your account passcode"
-                  required
-                  className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2.5 text-sm text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
-                />
+                <div className="mb-1 flex items-center justify-between text-xs text-[#92A5B9]">
+                  <label>Passcode *</label>
+                  {capsLockOn && (
+                    <span className="text-[10px] font-medium text-amber-300">Caps Lock is ON</span>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    type={showPcSecret ? "text" : "password"}
+                    value={pcSecret}
+                    onChange={e => setPcSecret(e.target.value)}
+                    onKeyUp={e => setCapsLockOn(e.getModifierState?.("CapsLock") ?? false)}
+                    onKeyDown={e => setCapsLockOn(e.getModifierState?.("CapsLock") ?? false)}
+                    placeholder="Enter your account passcode"
+                    required
+                    className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3.5 py-2.5 pr-10 text-sm text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPcSecret(v => !v)}
+                    aria-label={showPcSecret ? "Hide passcode" : "Show passcode"}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#7E92A8] hover:text-[#ECF1F7]"
+                  >
+                    {showPcSecret ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
 
               <button
@@ -495,11 +676,31 @@ export function AuthGate() {
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#DFC07A] px-4 py-2.5 text-sm font-semibold text-[#111821] hover:bg-[#EBD296] disabled:opacity-50"
               >
                 <Lock className="h-4 w-4" />
-                {busy ? "Verifying passcode…" : adminIntent ? "Sign In & Open Admin Dash" : "Sign In with Passcode"}
+                {busy
+                  ? "Verifying passcode…"
+                  : networkOffline
+                    ? "Unlock Offline with Passcode"
+                    : adminIntent
+                      ? "Sign In & Open Admin Dash"
+                      : "Sign In with Passcode"}
               </button>
 
+              {biometricCaps.webauthnSupported && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleBiometricLogin(selectedLocalAweId)}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#4EC49F]/50 bg-[#10201C] px-4 py-2.5 text-xs font-semibold text-[#6EE7B7] hover:bg-[#143029] disabled:opacity-50"
+                >
+                  <Fingerprint className="h-4 w-4" />
+                  {localAccounts.some(a => a.passkeyCount > 0)
+                    ? "Sign In with Fingerprint / Passkey"
+                    : "Fingerprint / Passkey (Enroll in Profile)"}
+                </button>
+              )}
+
               <p className="text-[11px] text-[#7E92A8]">
-                Haven&apos;t set a passcode yet? Switch to <button type="button" onClick={() => setMode("keyfile")} className="text-[#DFC07A] underline">Keyfile (.netskl / .json)</button> to sign in and configure one inside Profile.
+                Haven&apos;t set a passcode yet? Switch to <button type="button" onClick={() => setMode("keyfile")} className="text-[#DFC07A] underline">Keyfile (.netskl / .json)</button> to sign in and configure passcode or fingerprint inside Profile.
               </p>
             </form>
           )}
@@ -507,7 +708,7 @@ export function AuthGate() {
           {mode === "keyfile" && (
             <form onSubmit={handleImportSubmit} className="space-y-4">
               <p className="text-xs leading-relaxed text-[#92A5B9]">
-                Accepts <span className="font-mono text-[#ECF1F7]">.netskl</span>, <span className="font-mono text-[#ECF1F7]">.netskl.json</span>, encrypted vault <span className="font-mono text-[#ECF1F7]">.json</span>, or legacy AWENET JSON backups.
+                Accepts <span className="font-mono text-[#ECF1F7]">.netpack</span> (full portable NETER vault), <span className="font-mono text-[#ECF1F7]">NETER1:</span> sync codes, <span className="font-mono text-[#ECF1F7]">.netskl</span>, or JSON backups.
               </p>
 
               <input

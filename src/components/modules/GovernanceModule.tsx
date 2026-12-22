@@ -114,6 +114,9 @@ export function GovernanceModule() {
   const {
     adminStatus,
     adminOverview,
+    lockIntegrityError,
+    networkOffline,
+    offlineSession,
     claimOrUnlockFounder,
     lockFounderForever,
     updateProtocolConfig,
@@ -136,7 +139,8 @@ export function GovernanceModule() {
     notify
   } = useAwenet();
 
-  const isFounder = Boolean(adminStatus?.isFounder);
+  const adminLockedByEnv = networkOffline || offlineSession || lockIntegrityError;
+  const isFounder = Boolean(adminStatus?.isFounder) && !adminLockedByEnv;
   const canBounties = isFounder;
   const canNodes = isFounder;
   const canRules = isFounder;
@@ -607,7 +611,7 @@ export function GovernanceModule() {
         <ShieldCheck className="mt-0.5 h-4 w-4 text-[#4EC49F] shrink-0" />
         <span>
           <strong className="text-[#ECF1F7]">
-            {isHy ? "Օգտատերերի իրավունքների և անփոփոխության երաշխիք․" : "User Rights & Immutability Guarantee:"}
+            {isHy ? "NETER-ների իրավունքների և անփոփոխության երաշխիք․" : "NETER Rights & Immutability Guarantee:"}
           </strong>{" "}
           {isHy ? (
             <>
@@ -673,19 +677,31 @@ export function GovernanceModule() {
                     : "Unlock Founder ADMIN Dash"}
             </span>
           </div>
-          {adminStatus?.founderLocked || adminStatus?.founderExists ? (
+          {adminStatus?.founderLocked || adminStatus?.founderExists || adminLockedByEnv ? (
             <p className="text-xs leading-relaxed text-[#8FA2B7]">
-              {isHy
-                ? "Ադմինը արդեն հաստատված է և փակված ընդմիշտ․ նոր ադմին գրանցել կամ փոխել չի կարելի։ Անփոփոխ սեփականատեր՝ "
-                : "Admin ownership is permanently verified and locked; no new admin can register or replace the Founder. Permanent owner: "}
-              <span className="font-mono text-[#DFC07A]">
-                {adminStatus.lockedFounderAlias || "Founder"} ({adminStatus.lockedFounderAweId || "sealed"})
-              </span>
-              .{" "}
-              {isHy ? (
-                <>Միայն հիմնադրի <span className="font-mono">.netskl</span> ֆայլը կամ գաղտնաբառը կարող է մտնել վահանակ։</>
+              {lockIntegrityError ? (
+                isHy
+                  ? "Անվտանգության արգելափակում․ այս սարքը նախկինում հաստատել է փակված Հիմնադրի Ադմինը, բայց ընթացիկ սերվերը չունի founder_lock։ Նոր Ադմին հաստատելն արգելված է մինչև ճիշտ հանգույցին միանալը։"
+                  : "Security fail-closed lock: this device previously verified a sealed Founder Admin, but the current server reports no founder_lock. Re-claiming Admin is blocked until connected to the authoritative Founder node."
+              ) : networkOffline || offlineSession ? (
+                isHy
+                  ? "Ադմինը անձեռնմխելի է և փակված է Local-First / առանց սերվերի ռեժիմում։ Ձեր սեփական տվյալները բնականոն աշխատում են, իսկ ադմինի հասանելիությունն ու հաստատումը հասանելի են միայն հիմնադրի սերվերին/հանգույցին միանալուց հետո։"
+                  : "Admin is sealed and untouchable in Local-First mode (no server/node connected). Your personal workspace keeps running normally, while Admin controls and claiming are locked until reconnected to the authoritative server."
               ) : (
-                <>Only that Founder&apos;s <span className="font-mono">.netskl</span> keyfile or passcode can access Admin Command Center.</>
+                <>
+                  {isHy
+                    ? "Ադմինը արդեն հաստատված է և փակված ընդմիշտ․ նոր ադմին գրանցել կամ փոխել չի կարելի։ Անփոփոխ սեփականատեր՝ "
+                    : "Admin ownership is permanently verified and locked; no new admin can register or replace the Founder. Permanent owner: "}
+                  <span className="font-mono text-[#DFC07A]">
+                    {adminStatus?.lockedFounderAlias || "Founder"} ({adminStatus?.lockedFounderAweId || "sealed"})
+                  </span>
+                  .{" "}
+                  {isHy ? (
+                    <>Միայն հիմնադրի <span className="font-mono">.netskl</span> ֆայլը կամ գաղտնաբառը կարող է մտնել վահանակ։</>
+                  ) : (
+                    <>Only that Founder&apos;s <span className="font-mono">.netskl</span> keyfile or passcode can access Admin Command Center.</>
+                  )}
+                </>
               )}
             </p>
           ) : (

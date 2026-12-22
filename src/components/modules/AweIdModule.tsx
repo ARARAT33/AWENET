@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   Fingerprint,
   KeyRound,
   Lock,
@@ -24,6 +26,7 @@ import {
   shortId,
   triggerFileDownload
 } from "../../core/crypto";
+import { evaluatePasscodeStrength } from "../../core/localAccountVault";
 import { PWAInstallButton } from "../PWAInstallButton";
 import { usePWAInstall } from "../../hooks/usePWAInstall";
 
@@ -52,6 +55,12 @@ export function AweIdModule() {
     toggleTheme,
     authFactors,
     refreshAuthFactors,
+    saveLocalPasscode,
+    enrollBiometric,
+    removeBiometric,
+    exportPortableNeterBundle,
+    importPortableNeterBundle,
+    biometricCaps,
     adminStatus
   } = useAwenet();
   const { isStandalone } = usePWAInstall();
@@ -59,6 +68,13 @@ export function AweIdModule() {
   const [alias, setAlias] = useState(identity?.alias || "");
   const [bio, setBio] = useState(identity?.bio || "");
   const [uidInput, setUidInput] = useState(identity?.uid || "");
+  const [showNewPass, setShowNewPass] = useState(false);
+  const [bundlePass, setBundlePass] = useState("");
+  const [bundleSyncCode, setBundleSyncCode] = useState("");
+  const [bundleBusy, setBundleBusy] = useState(false);
+  const [copiedSyncCode, setCopiedSyncCode] = useState(false);
+  const [restoreInput, setRestoreInput] = useState("");
+  const [restorePass, setRestorePass] = useState("");
   const [savingUid, setSavingUid] = useState(false);
   const [copiedUid, setCopiedUid] = useState(false);
   const [devLabel, setDevLabel] = useState("");
@@ -180,10 +196,8 @@ export function AweIdModule() {
     }
     setBusyFactor(true);
     try {
-      await apiRequest("PUT", "/api/auth/passcode", { passcode: newPasscode.trim() });
-      await refreshAuthFactors();
+      await saveLocalPasscode(newPasscode.trim());
       setNewPasscode("");
-      notify("Optional passcode saved (server scrypt hash).");
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to save passcode.");
     } finally {
@@ -192,41 +206,12 @@ export function AweIdModule() {
   };
 
   const handleAddPasskey = async () => {
-    if (!window.PublicKeyCredential || !navigator.credentials?.create) {
-      notify("WebAuthn Passkeys are not supported in this browser or context.");
-      return;
-    }
     setBusyFactor(true);
     try {
-      const challenge = crypto.getRandomValues(new Uint8Array(32));
-      const userId = new TextEncoder().encode(identity.aweId);
-      const cred = (await navigator.credentials.create({
-        publicKey: {
-          challenge,
-          rp: { name: "AWENET" },
-          user: { id: userId, name: identity.alias, displayName: identity.alias },
-          pubKeyCredParams: [
-            { type: "public-key", alg: -7 },
-            { type: "public-key", alg: -257 }
-          ],
-          authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
-          timeout: 60000
-        }
-      })) as PublicKeyCredential | null;
-
-      if (!cred) {
-        notify("Passkey registration cancelled.");
-        return;
-      }
-      await apiRequest("POST", "/api/auth/passkeys", {
-        credentialId: base64UrlEncode(cred.rawId),
-        label: passkeyLabel.trim() || "Passkey",
-        transports: []
-      });
-      await refreshAuthFactors();
-      notify("Passkey enrolled on your AWE-ID.");
+      await enrollBiometric(passkeyLabel.trim() || "Device Fingerprint");
+      setPasskeyLabel("");
     } catch (err) {
-      notify(err instanceof Error ? err.message : "Passkey creation was blocked or unsupported here.");
+      notify(err instanceof Error ? err.message : "Fingerprint / Passkey registration was blocked or cancelled.");
     } finally {
       setBusyFactor(false);
     }
@@ -234,13 +219,13 @@ export function AweIdModule() {
 
   const handleDeletePasskey = async (id: string) => {
     try {
-      await apiRequest("DELETE", `/api/auth/passkeys/${encodeURIComponent(id)}`);
-      await refreshAuthFactors();
-      notify("Passkey removed.");
+      await removeBiometric(id);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to remove passkey.");
     }
   };
+
+  const passcodeStrength = evaluatePasscodeStrength(newPasscode);
 
   const handleSign = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -257,9 +242,12 @@ export function AweIdModule() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold text-[#F3F7FC]">Profile, .netskl &amp; Security</h1>
+          <div className="flex items-center gap-2.5">
+            <h1 className="font-display text-2xl font-bold text-[#F3F7FC]">NETER Profile &amp; Security</h1>
+            <span className="rounded bg-[#DFC07A]/15 border border-[#DFC07A]/35 px-2 py-0.5 font-mono text-[10px] font-bold tracking-wider text-[#DFC07A]">NETER</span>
+          </div>
           <p className="mt-1 text-sm text-[#8FA2B7]">
-            Self-sovereign {identity.algorithm} identity. Your mandatory <span className="font-mono text-[#ECF1F7]">.netskl</span> keyfile stays on your devices alongside optional Passcode &amp; Passkey.
+            Self-sovereign {identity.algorithm} NETER identity. Your immutable IDs, <span className="font-mono text-[#ECF1F7]">.netpack</span> portable vault, Passcode &amp; Fingerprint work on all devices with zero server.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -405,20 +393,53 @@ export function AweIdModule() {
               <Lock className="h-4 w-4 text-[#DFC07A]" />
               Quick Passcode
             </span>
-            <span className="text-[10px] font-semibold uppercase tracking-wide text-[#7E92A8]">
-              {authFactors?.hasPasscode ? "Enabled" : "Optional"}
+            <span className={`text-[10px] font-semibold uppercase tracking-wide ${authFactors?.hasPasscode ? "text-[#4EC49F]" : "text-[#7E92A8]"}`}>
+              {authFactors?.hasPasscode ? "Active (Offline Ready)" : "Optional"}
             </span>
           </div>
           <p className="text-xs leading-relaxed text-[#8FA2B7]">
-            Stored server-side with salted <span className="font-mono">scrypt</span> hashing. Never replaces your <span className="font-mono">.netskl</span> keyfile.
+            Sealed locally with salted <span className="font-mono">PBKDF2-SHA256</span> + brute-force lockout (and synced via <span className="font-mono">scrypt</span> when online). Always works with zero server.
           </p>
-          <input
-            type="password"
-            value={newPasscode}
-            onChange={e => setNewPasscode(e.target.value)}
-            placeholder={authFactors?.hasPasscode ? "Enter new passcode to update" : "Set passcode (min 4 chars)"}
-            className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
-          />
+          <div className="space-y-1.5">
+            <div className="relative">
+              <input
+                type={showNewPass ? "text" : "password"}
+                value={newPasscode}
+                onChange={e => setNewPasscode(e.target.value)}
+                placeholder={authFactors?.hasPasscode ? "Enter new passcode to update" : "Set passcode (min 4 chars)"}
+                className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 pr-9 text-xs text-[#ECF1F7]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowNewPass(v => !v)}
+                aria-label={showNewPass ? "Hide passcode" : "Show passcode"}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#7E92A8] hover:text-[#ECF1F7]"
+              >
+                {showNewPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+            {newPasscode.trim().length > 0 && (
+              <div className="flex items-center gap-2">
+                <div className="grid flex-1 grid-cols-4 gap-1">
+                  {[1, 2, 3, 4].map(lvl => (
+                    <div
+                      key={lvl}
+                      className={`h-1 rounded-full ${
+                        passcodeStrength.score >= lvl
+                          ? passcodeStrength.score >= 3
+                            ? "bg-[#4EC49F]"
+                            : passcodeStrength.score === 2
+                              ? "bg-[#DFC07A]"
+                              : "bg-rose-400"
+                          : "bg-[#1E2C3D]"
+                      }`}
+                    />
+                  ))}
+                </div>
+                <span className="text-[10px] font-medium text-[#A7B7C8]">{passcodeStrength.label}</span>
+              </div>
+            )}
+          </div>
           <button
             type="submit"
             disabled={busyFactor}
@@ -431,21 +452,26 @@ export function AweIdModule() {
         <div className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-3.5">
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
-              <ShieldCheck className="h-4 w-4 text-[#4EC49F]" />
-              Passkeys
+              <Fingerprint className="h-4 w-4 text-[#4EC49F]" />
+              Fingerprint &amp; Passkeys
             </span>
-            <span className="text-[10px] font-semibold uppercase tracking-wide text-[#7E92A8]">Optional</span>
+            <span className={`text-[10px] font-semibold uppercase tracking-wide ${biometricCaps.platformAuthenticatorAvailable ? "text-[#4EC49F]" : "text-[#7E92A8]"}`}>
+              {biometricCaps.platformAuthenticatorAvailable ? "Biometric Ready" : biometricCaps.webauthnSupported ? "WebAuthn" : "Unavailable"}
+            </span>
           </div>
+          <p className="text-[11px] leading-relaxed text-[#8FA2B7]">
+            Touch ID, Face ID, Fingerprint, or Windows Hello — stored in your local vault so unlocking works with or without a server.
+          </p>
           <div className="flex gap-2">
             <input
               value={passkeyLabel}
               onChange={e => setPasskeyLabel(e.target.value)}
-              placeholder="Passkey label"
+              placeholder="e.g. Phone Fingerprint"
               className="flex-1 min-w-0 rounded-lg border border-[#223042] bg-[#0A0F16] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
             />
             <button
               type="button"
-              disabled={busyFactor}
+              disabled={busyFactor || !biometricCaps.webauthnSupported}
               onClick={() => void handleAddPasskey()}
               className="rounded-lg border border-[#4EC49F]/50 bg-[#1A2636] px-3 py-1.5 text-xs font-semibold text-[#4EC49F] disabled:opacity-50 shrink-0"
             >
@@ -477,6 +503,128 @@ export function AweIdModule() {
         </div>
       </div>
 
+      <section className="rounded-xl border border-[#DFC07A]/30 bg-[#111924] p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">NETER Portable Vault (.netpack)</h2>
+              <span className="rounded bg-[#4EC49F]/15 border border-[#4EC49F]/35 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#4EC49F]">
+                ALL DEVICES · ZERO SERVER
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-[#8FA2B7]">
+              Carry 100% of your immutable NETER profile, UID, passcode, passkeys, documents &amp; tasks to any phone, laptop, or desktop — encrypted with PBKDF2-SHA256 + AES-256-GCM.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <form
+            onSubmit={async e => {
+              e.preventDefault();
+              if (bundlePass.trim().length < 6) {
+                notify("Bundle passphrase must be at least 6 characters.");
+                return;
+              }
+              setBundleBusy(true);
+              try {
+                const res = await exportPortableNeterBundle(bundlePass.trim());
+                setBundleSyncCode(res.syncCode);
+                setBundlePass("");
+              } catch (err) {
+                notify(err instanceof Error ? err.message : "Export failed.");
+              } finally {
+                setBundleBusy(false);
+              }
+            }}
+            className="rounded-xl border border-[#223042] bg-[#0D141D] p-4 space-y-3"
+          >
+            <div className="text-xs font-semibold text-[#DFC07A]">Export Full NETER Bundle</div>
+            <input
+              type="password"
+              value={bundlePass}
+              onChange={e => setBundlePass(e.target.value)}
+              placeholder="Encryption passphrase (min 6 chars)"
+              className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+            />
+            <button
+              type="submit"
+              disabled={bundleBusy}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#DFC07A] py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {bundleBusy ? "Encrypting .netpack…" : "Download .netpack & Sync Code"}
+            </button>
+            {bundleSyncCode && (
+              <div className="rounded-lg border border-[#4EC49F]/35 bg-[#0A0F16] p-2.5 space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-[#8FA2B7]">
+                  <span>Encrypted Cross-Device Sync Code</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(bundleSyncCode).catch(() => {});
+                      setCopiedSyncCode(true);
+                      window.setTimeout(() => setCopiedSyncCode(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1 text-[#4EC49F] font-semibold"
+                  >
+                    {copiedSyncCode ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                    {copiedSyncCode ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <code className="block max-h-16 overflow-y-auto break-all font-mono text-[10px] text-[#ECF1F7]">
+                  {bundleSyncCode.slice(0, 140)}…
+                </code>
+              </div>
+            )}
+          </form>
+
+          <form
+            onSubmit={async e => {
+              e.preventDefault();
+              if (!restoreInput.trim() || !restorePass.trim()) {
+                notify("Paste a NETER1: sync code and passphrase.");
+                return;
+              }
+              setBundleBusy(true);
+              try {
+                await importPortableNeterBundle(restoreInput.trim(), restorePass.trim());
+                setRestoreInput("");
+                setRestorePass("");
+              } catch (err) {
+                notify(err instanceof Error ? err.message : "Restore failed.");
+              } finally {
+                setBundleBusy(false);
+              }
+            }}
+            className="rounded-xl border border-[#223042] bg-[#0D141D] p-4 space-y-3"
+          >
+            <div className="text-xs font-semibold text-[#4EC49F]">Restore on This Device (Zero Server)</div>
+            <textarea
+              value={restoreInput}
+              onChange={e => setRestoreInput(e.target.value)}
+              rows={2}
+              placeholder="Paste NETER1:... sync code or .netpack JSON"
+              className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 font-mono text-[11px] text-[#ECF1F7]"
+            />
+            <input
+              type="password"
+              value={restorePass}
+              onChange={e => setRestorePass(e.target.value)}
+              placeholder="Bundle decryption passphrase"
+              className="w-full rounded-lg border border-[#223042] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7]"
+            />
+            <button
+              type="submit"
+              disabled={bundleBusy}
+              className="w-full rounded-lg border border-[#4EC49F]/50 bg-[#10201C] py-2 text-xs font-semibold text-[#6EE7B7] hover:bg-[#143029] disabled:opacity-50"
+            >
+              Verify Seal &amp; Restore NETER
+            </button>
+          </form>
+        </div>
+      </section>
+
       <section className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-start gap-3">
@@ -489,7 +637,7 @@ export function AweIdModule() {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            {(adminStatus?.isFounder || !adminStatus?.founderLocked) && (
+            {adminStatus?.isFounder && (
               <button
                 type="button"
                 onClick={() => setActiveModule("governance")}

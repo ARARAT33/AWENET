@@ -8,8 +8,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows:
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -39,9 +44,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source/src-tauri
       - name: Install dependencies
         working-directory: source
-        run: npm install --no-audit --no-fund
+        run: npm install --prefer-offline --no-audit --no-fund
       - name: Build Tauri Windows installers (EXE/MSI)
         working-directory: source
         env:
@@ -63,6 +71,7 @@ jobs:
           if-no-files-found: warn
 
   linux:
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -88,9 +97,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('source/package.json') }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source/src-tauri
       - name: Install Tauri Linux dependencies
         run: |
           sudo apt-get update
@@ -98,11 +114,11 @@ jobs:
       - name: Install & build Linux packages (AppImage/DEB/RPM)
         working-directory: source
         run: |
-          npm install --no-audit --no-fund
+          npm install --prefer-offline --no-audit --no-fund
           npm run tauri build -- --target ${{ matrix.target }}
           mkdir -p artifacts/linux-${{ matrix.label }}
           find src-tauri/target/${{ matrix.target }}/release/bundle -type f \( -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" \) -exec cp {} artifacts/linux-${{ matrix.label }}/ \;
-          cd artifacts/linux-${{ matrix.label }} && sha256sum * > SHA256SUMS.txt
+          cd artifacts/linux-${{ matrix.label }} && ls -1 | xargs -r sha256sum > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: AWENET-Linux-${{ matrix.label }}-installers
@@ -110,6 +126,7 @@ jobs:
           if-no-files-found: warn
 
   macos:
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -135,9 +152,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('source/package.json') }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source/src-tauri
       - name: Install & build macOS installers (DMG/PKG)
         working-directory: source
         env:
@@ -150,11 +174,11 @@ jobs:
           if [ -z "$APPLE_CERTIFICATE" ]; then
             echo "::warning::APPLE_CERTIFICATE not set; building unsigned macOS bundle (no notarization)."
           fi
-          npm install --no-audit --no-fund
+          npm install --prefer-offline --no-audit --no-fund
           npm run tauri build -- --target ${{ matrix.target }}
           mkdir -p artifacts/macos-${{ matrix.label }}
           find src-tauri/target/${{ matrix.target }}/release/bundle -type f \( -name "*.dmg" -o -name "*.pkg" \) -exec cp {} artifacts/macos-${{ matrix.label }}/ \;
-          cd artifacts/macos-${{ matrix.label }} && shas256sum * > SHA256SUMS.txt 2>/dev/null || sha256sum * > SHA256SUMS.txt
+          cd artifacts/macos-${{ matrix.label }} && ls -1 | xargs -r shasum -a 256 > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: AWENET-macOS-${{ matrix.label }}-installers

@@ -7,6 +7,7 @@ import {
   Globe,
   KeyRound,
   Package,
+  Radio,
   ShieldCheck,
   Trash2,
   Upload,
@@ -21,6 +22,7 @@ import { fileToBase64, shortId } from "../../core/crypto";
 import {
   DevApiExplorerPanel,
   DevApiKeysPanel,
+  DevFederationPanel,
   DevOverviewPanel,
   DevProjectsPanel,
   DevWorkflowsPanel
@@ -63,7 +65,7 @@ export function DeveloperModule() {
     openBrowserTarget,
     notify
   } = useAwenet();
-  const [tab, setTab] = useState<"overview" | "projects" | "keys" | "api" | "cicd" | "sites" | "apps" | "teams">("overview");
+  const [tab, setTab] = useState<"overview" | "projects" | "keys" | "api" | "cicd" | "federation" | "sites" | "apps" | "teams">("overview");
 
   // Site Dash state (Create + Edit + Bundle Upload)
   const [editingSite, setEditingSite] = useState<string | null>(null);
@@ -316,6 +318,7 @@ export function DeveloperModule() {
               { id: "keys", label: "API Keys", icon: KeyRound },
               { id: "api", label: "OpenAPI & Test", icon: Code2 },
               { id: "cicd", label: "CI/CD", icon: Workflow },
+              { id: "federation", label: "Federation", icon: Radio },
               { id: "sites", label: "Sites", icon: Globe },
               { id: "apps", label: "Apps", icon: Package },
               { id: "teams", label: "Teams", icon: Users }
@@ -346,6 +349,7 @@ export function DeveloperModule() {
       {tab === "keys" && <DevApiKeysPanel notify={notify} />}
       {tab === "api" && <DevApiExplorerPanel />}
       {tab === "cicd" && <DevWorkflowsPanel />}
+      {tab === "federation" && <DevFederationPanel notify={notify} />}
 
       {tab === "sites" && (
         <div className="grid gap-6 lg:grid-cols-5">

@@ -8,9 +8,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   android:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       # SHA-256 Git repository: fetch source archive instead of actions/checkout
       - name: Download source archive
@@ -28,16 +33,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('source/package-lock.json', 'source/package.json') }}
+          restore-keys: npm-${{ runner.os }}-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
       - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
       - name: Install & build web bundle
         working-directory: source
         run: |
-          npm install --no-audit --no-fund
+          npm install --prefer-offline --no-audit --no-fund
           npm run build
+          mkdir -p android/app/src/main/assets/www
+          cp -r dist/* android/app/src/main/assets/www/
       - name: Build Android APK & AAB (signed if secrets provided, unsigned fallback)
         working-directory: source
         env:
@@ -47,22 +62,19 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p artifacts/android
-          if [ ! -d "android" ]; then
-            echo "::notice::No native android/ Gradle project in root yet; skipping Gradle APK/AAB assembly."
-            echo "Build requires Capacitor Android scaffold (npx cap add android) or Kotlin Gradle project." > artifacts/android/STATUS.txt
-            exit 0
-          fi
           cd android
+          GRADLE_CMD="gradle"
+          if [ -x ./gradlew ]; then GRADLE_CMD="./gradlew"; fi
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > app/release.keystore
-            ./gradlew assembleRelease bundleRelease \
+            $GRADLE_CMD assembleRelease bundleRelease --no-daemon \
               -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
               -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
               -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
               -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
           else
             echo "::warning::Signing secrets not configured; producing unsigned debug/release artifacts."
-            ./gradlew assembleDebug assembleRelease bundleRelease || ./gradlew assembleDebug
+            $GRADLE_CMD assembleDebug assembleRelease bundleRelease --no-daemon || $GRADLE_CMD assembleDebug --no-daemon
           fi
           find app/build/outputs -type f \( -name "*.apk" -o -name "*.aab" \) -exec cp {} ../artifacts/android/ \;
           cd ../artifacts/android

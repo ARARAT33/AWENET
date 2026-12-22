@@ -22,6 +22,7 @@ concurrency:
 jobs:
   rust-core:
     name: Rust core (${{ matrix.os }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +44,9 @@ jobs:
         run: |
           python -c "import io,os,tarfile,urllib.request; u='https://api.github.com/repos/'+os.environ['REPOSITORY']+'/tarball/'+os.environ['COMMIT_SHA']; q=urllib.request.Request(u,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'AWENET-CI'}); d=urllib.request.urlopen(q,timeout=60).read(); t=tarfile.open(fileobj=io.BytesIO(d),mode='r:gz'); m=t.getmembers(); root=m[0].name.split('/')[0]; [setattr(x,'name',x.name[len(root)+1:]) for x in m if x.name.startswith(root+'/')]; t.extractall('.',members=[x for x in m if x.name],filter='data')"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
       - name: Install Linux Tauri build dependencies
         if: runner.os == 'Linux'
         run: |

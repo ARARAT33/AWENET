@@ -9,9 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: frontend-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       # This repository uses SHA-256 Git objects. Download the source archive
       # instead of using checkout versions that initialize SHA-1 repositories.
@@ -29,15 +34,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('source/package-lock.json', 'source/package.json') }}
+          restore-keys: npm-${{ runner.os }}-
       - name: Install dependencies
         working-directory: source
-        run: npm install --no-audit --no-fund
+        run: npm install --prefer-offline --no-audit --no-fund
       - name: TypeScript typecheck
         working-directory: source
         run: npx tsc --noEmit
       - name: Run automated tests
         working-directory: source
-        run: npx --yes tsx --test tests/*.test.ts
+        run: npx --yes tsx --test --test-force-exit tests/*.test.ts
       - name: Build web app
         working-directory: source
         run: npm run build

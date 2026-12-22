@@ -11,6 +11,9 @@ import {
   Cpu,
   CreditCard,
   Download,
+  Eye,
+  EyeOff,
+  Fingerprint,
   FolderLock,
   Globe,
   Hammer,
@@ -33,6 +36,7 @@ import {
   UserCircle2,
   Users,
   Wallet,
+  WifiOff,
   X
 } from "lucide-react";
 import { useAwenet } from "../context/AwenetContext";
@@ -93,7 +97,15 @@ export function Shell({ children }: { children: React.ReactNode }) {
     appLocked,
     lockApp,
     unlockApp,
+    unlockAppWithBiometric,
+    biometricCaps,
     logout,
+    networkOffline,
+    offlineSession,
+    pendingSyncCount,
+    syncOfflineQueue,
+    lockIntegrityError,
+    retryNetwork,
     toast,
     balance,
     theme,
@@ -106,12 +118,14 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const [jumpQuery, setJumpQuery] = useState("");
   const [copiedSecret, setCopiedSecret] = useState(false);
   const [unlockPasscode, setUnlockPasscode] = useState("");
+  const [showUnlockPass, setShowUnlockPass] = useState(false);
+  const [unlockCapsLock, setUnlockCapsLock] = useState(false);
   const [unlockError, setUnlockError] = useState("");
   const [unlockBusy, setUnlockBusy] = useState(false);
   const [swUpdateFn, setSwUpdateFn] = useState<(() => void) | null>(null);
 
   const totalUnread = channels.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
-  const canSeeAdminUi = Boolean(adminStatus?.isFounder || !adminStatus?.founderLocked);
+  const canSeeAdminUi = Boolean(adminStatus?.isFounder && !networkOffline && !lockIntegrityError);
   const visibleEverydayNav = EVERYDAY_NAV;
   const visibleAdvancedNav = ADVANCED_NAV.map(item =>
     item.id === "governance" && !canSeeAdminUi
@@ -173,9 +187,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
             referrerPolicy="no-referrer"
             className="h-8 w-8 rounded-lg border border-[#28384D]"
           />
-          <span className="flex items-baseline gap-1.5">
+          <span className="flex items-center gap-1.5">
             <span className="font-display text-base font-bold tracking-[0.14em] text-[#F3F7FC]">AWENET</span>
-            <span className="font-mono text-[10.5px] font-semibold text-[#DFC07A]">1.0</span>
+            <span className="rounded bg-[#DFC07A]/15 border border-[#DFC07A]/35 px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wider text-[#DFC07A]">NET</span>
           </span>
         </button>
         <button
@@ -442,6 +456,63 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </div>
         )}
 
+        {/* Non-blocking Local-First Mode Banner (app continues normally without servers/nodes; Admin stays locked) */}
+        {(networkOffline || offlineSession) && (
+          <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#DFC07A]/35 bg-[#111924] px-4 py-2 text-xs lg:mx-8">
+            <div className="flex items-center gap-2 text-[#ECF1F7]">
+              <WifiOff className="h-3.5 w-3.5 text-[#DFC07A] shrink-0" />
+              <span>
+                <strong>AWENET NET · Zero-Server Mode:</strong> Your NETER profile &amp; data stay intact and immutable offline. Admin is locked.
+                {pendingSyncCount > 0 ? ` · ${pendingSyncCount} pending sync` : ""}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void retryNetwork()}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#2A3A4F] bg-[#0D141D] px-2.5 py-1 text-[11px] font-medium text-[#DFC07A] hover:border-[#DFC07A]/60"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Reconnect
+            </button>
+          </div>
+        )}
+
+        {/* Non-blocking Sync Ready Banner when back online with queued edits */}
+        {!networkOffline && pendingSyncCount > 0 && (
+          <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#4EC49F]/40 bg-[#111924] px-4 py-2 text-xs lg:mx-8">
+            <span className="text-[#ECF1F7]">
+              {pendingSyncCount} offline change{pendingSyncCount === 1 ? "" : "s"} ready to sync with the network.
+            </span>
+            <button
+              type="button"
+              onClick={() => void syncOfflineQueue()}
+              className="rounded-lg bg-[#4EC49F] px-3 py-1 text-[11px] font-semibold text-[#081216]"
+            >
+              Sync Now
+            </button>
+          </div>
+        )}
+
+        {/* Non-blocking Founder Lock Integrity Alert (users keep normal access; Admin is strictly untouchable) */}
+        {!networkOffline && lockIntegrityError && (
+          <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#DFC07A]/55 bg-[#111924] px-4 py-2.5 text-xs lg:mx-8">
+            <div className="flex items-center gap-2 text-[#DFC07A]">
+              <Shield className="h-4 w-4 shrink-0" />
+              <span>
+                <strong>Admin Sealed &amp; Frozen:</strong> This device previously verified a locked Founder Admin, but the current server has no lock. Your data works normally; Admin claiming is blocked.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void retryNetwork()}
+              className="inline-flex items-center gap-1 rounded-lg bg-[#DFC07A] px-2.5 py-1 text-[11px] font-semibold text-[#0B1017]"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Re-verify
+            </button>
+          </div>
+        )}
+
         {founderBroadcasts.length > 0 && !isMessenger && (
           <div className="mx-4 mt-3 space-y-2 lg:mx-8">
             {founderBroadcasts.slice(0, 2).map(b => (
@@ -671,25 +742,67 @@ export function Shell({ children }: { children: React.ReactNode }) {
               <div>
                 <h2 className="font-display text-lg font-bold text-[#F3F7FC]">Screen Locked</h2>
                 <p className="mt-1 text-xs text-[#8FA2B7]">
-                  {identity?.alias || "Operator"} · enter your passcode to resume right where you left off.
+                  {identity?.alias || "Operator"} ·{" "}
+                  {networkOffline || offlineSession
+                    ? "local sovereign unlock (no server needed)."
+                    : "enter passcode or use Fingerprint to resume."}
                 </p>
               </div>
-              <input
-                type="password"
-                autoFocus
-                value={unlockPasscode}
-                onChange={e => setUnlockPasscode(e.target.value)}
-                placeholder="Enter passcode"
-                className="w-full rounded-xl border border-[#2A3A4F] bg-[#0A0F16] px-4 py-2.5 text-center text-sm text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
-              />
+              <div className="space-y-1.5 text-left">
+                <div className="relative">
+                  <input
+                    type={showUnlockPass ? "text" : "password"}
+                    autoFocus
+                    value={unlockPasscode}
+                    onChange={e => setUnlockPasscode(e.target.value)}
+                    onKeyUp={e => setUnlockCapsLock(e.getModifierState?.("CapsLock") ?? false)}
+                    onKeyDown={e => setUnlockCapsLock(e.getModifierState?.("CapsLock") ?? false)}
+                    placeholder="Enter passcode"
+                    className="w-full rounded-xl border border-[#2A3A4F] bg-[#0A0F16] px-4 py-2.5 pr-10 text-center text-sm text-[#ECF1F7] focus:border-[#DFC07A] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowUnlockPass(v => !v)}
+                    aria-label={showUnlockPass ? "Hide passcode" : "Show passcode"}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#7E92A8] hover:text-[#ECF1F7]"
+                  >
+                    {showUnlockPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                {unlockCapsLock && (
+                  <p className="text-center text-[10px] font-medium text-amber-300">Caps Lock is ON</p>
+                )}
+              </div>
               {unlockError && <p className="text-xs text-rose-400">{unlockError}</p>}
               <button
                 type="submit"
                 disabled={unlockBusy}
                 className="w-full rounded-xl bg-[#DFC07A] py-2.5 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-50"
               >
-                {unlockBusy ? "Verifying…" : "Unlock AWENET"}
+                {unlockBusy ? "Verifying…" : "Unlock with Passcode"}
               </button>
+              {biometricCaps.webauthnSupported && (authFactors?.passkeys?.length || 0) > 0 && (
+                <button
+                  type="button"
+                  disabled={unlockBusy}
+                  onClick={async () => {
+                    setUnlockError("");
+                    setUnlockBusy(true);
+                    try {
+                      await unlockAppWithBiometric();
+                      setUnlockPasscode("");
+                    } catch (err) {
+                      setUnlockError(err instanceof Error ? err.message : "Fingerprint verification failed.");
+                    } finally {
+                      setUnlockBusy(false);
+                    }
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#4EC49F]/50 bg-[#10201C] py-2.5 text-xs font-semibold text-[#6EE7B7] hover:bg-[#143029] disabled:opacity-50"
+                >
+                  <Fingerprint className="h-4 w-4" />
+                  Unlock with Fingerprint / Passkey
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void logout()}

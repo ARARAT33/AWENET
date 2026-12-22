@@ -38,6 +38,7 @@ import { registerSecurityCenter } from "./server/securityCenter.ts";
 import { registerPaymentsModule } from "./server/payments.ts";
 import { registerMessengerExtensions } from "./server/messenger.ts";
 import { registerDeveloperEcosystem } from "./server/developer.ts";
+import { registerNetworkSync } from "./server/networkSync.ts";
 import {
   BUILTIN_STORAGE_SERVERS,
   getServerStorageInventory,
@@ -251,9 +252,17 @@ export function createAwenetServer(opts?: {
   // 1. Health & Diagnostics
   // =========================================================================
   app.get("/api/health", (_req, res) => {
+    const founderCount = Number(
+      (store.db.prepare("SELECT COUNT(*) AS c FROM identities WHERE role = 'founder'").get() as { c: number }).c
+    );
+    const lock = getFounderLock();
+    const onlineNodes = Number(
+      (store.db.prepare("SELECT COUNT(*) AS c FROM nodes WHERE status = 'online'").get() as { c: number }).c
+    );
     const counts = {
       identities: Number((store.db.prepare("SELECT COUNT(*) AS c FROM identities").get() as { c: number }).c),
       nodes: Number((store.db.prepare("SELECT COUNT(*) AS c FROM nodes").get() as { c: number }).c),
+      onlineNodes,
       messages: Number((store.db.prepare("SELECT COUNT(*) AS c FROM messages").get() as { c: number }).c),
       ledgerEntries: Number((store.db.prepare("SELECT COUNT(*) AS c FROM journal_entries").get() as { c: number }).c),
       apps: Number((store.db.prepare("SELECT COUNT(*) AS c FROM apps").get() as { c: number }).c),
@@ -264,9 +273,12 @@ export function createAwenetServer(opts?: {
       status: "ok",
       version: "1.0.0",
       release: "AWENET 1.0",
+      schemaVersion: store.schemaVersion,
       runtime: "node-express-sqlite",
       database: "sqlite-wal",
       nativeRustP2P: "unavailable_in_web_container",
+      founderLocked: Boolean(lock) || founderCount > 0,
+      founderExists: founderCount > 0,
       counts,
       timestamp: Date.now()
     });
@@ -2687,6 +2699,7 @@ export function createAwenetServer(opts?: {
       isFounder: req.authUser!.role === "founder" && (!lock || lock.founderAweId === req.authUser!.aweId),
       needsFounderClaim: !effectivelyLocked && !envConfigured && !storedHash,
       founderLocked: effectivelyLocked,
+      founderExists: Boolean(founderRow),
       lockedFounderAweId: lock?.founderAweId ?? founderRow?.awe_id ?? null,
       lockedFounderAlias: lockedIdentity?.alias ?? null,
       lockedAt: lock?.lockedAt ?? null,
@@ -2995,6 +3008,8 @@ export function createAwenetServer(opts?: {
   registerMessengerExtensions(app, store, hub, requireAuth);
   // Developer Ecosystem (Projects, Hashed API Keys, OpenAPI 3.1 Spec, CI/CD Workflows Inventory)
   registerDeveloperEcosystem(app, store, requireAuth);
+  // Real Multi-Node HTTP/HTTPS Federation Sync & Dynamic WebRTC ICE/TURN Config
+  registerNetworkSync(app, store, requireAuth);
 
   // Unknown API routes return 404 JSON
   app.all("/api/{*splat}", (_req, res) => {

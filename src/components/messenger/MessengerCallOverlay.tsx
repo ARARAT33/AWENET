@@ -32,9 +32,9 @@ interface MessengerCallOverlayProps {
   notify: (msg: string) => void;
 }
 
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
-};
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }
+];
 
 export function MessengerCallOverlay({
   call,
@@ -50,6 +50,7 @@ export function MessengerCallOverlay({
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [mediaNotice, setMediaNotice] = useState("");
+  const [turnConfigured, setTurnConfigured] = useState<boolean | null>(null);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
@@ -73,34 +74,83 @@ export function MessengerCallOverlay({
 
   useEffect(() => {
     let cancelled = false;
-    const pc = new RTCPeerConnection(RTC_CONFIG);
-    pcRef.current = pc;
+    let activePc: RTCPeerConnection | null = null;
+    let onWsHandler: ((ev: Event) => void) | null = null;
 
-    pc.onicecandidate = ev => {
-      if (ev.candidate) {
-        sendWsFrame({
-          type: "webrtc:ice",
-          callId: call.id,
-          channelId: call.channelId,
-          targetAweId: call.remoteAweId,
-          candidate: ev.candidate.toJSON()
-        });
+    const init = async () => {
+      let iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
+      try {
+        const res = await fetch("/api/webrtc/ice-servers");
+        if (res.ok) {
+          const data = (await res.json()) as { iceServers?: RTCIceServer[]; turnConfigured?: boolean };
+          if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+            iceServers = data.iceServers;
+          }
+          if (!cancelled) setTurnConfigured(Boolean(data.turnConfigured));
+        }
+      } catch {
+        if (!cancelled) setTurnConfigured(false);
       }
-    };
+      if (cancelled) return;
 
-    pc.onconnectionstatechange = () => {
-      if (!cancelled) setConnState(pc.connectionState || "connecting");
-    };
+      const pc = new RTCPeerConnection({ iceServers });
+      activePc = pc;
+      pcRef.current = pc;
 
-    pc.ontrack = ev => {
-      const [stream] = ev.streams;
-      if (remoteVideoRef.current && stream) {
-        remoteVideoRef.current.srcObject = stream;
-        setHasRemoteVideo(stream.getVideoTracks().length > 0);
-      }
-    };
+      pc.onicecandidate = ev => {
+        if (ev.candidate) {
+          sendWsFrame({
+            type: "webrtc:ice",
+            callId: call.id,
+            channelId: call.channelId,
+            targetAweId: call.remoteAweId,
+            candidate: ev.candidate.toJSON()
+          });
+        }
+      };
 
-    const start = async () => {
+      pc.onconnectionstatechange = () => {
+        if (!cancelled) setConnState(pc.connectionState || "connecting");
+      };
+
+      pc.ontrack = ev => {
+        const [stream] = ev.streams;
+        if (remoteVideoRef.current && stream) {
+          remoteVideoRef.current.srcObject = stream;
+          setHasRemoteVideo(stream.getVideoTracks().length > 0);
+        }
+      };
+
+      onWsHandler = (ev: Event) => {
+        const detail = (ev as CustomEvent<{ event: string; data: Record<string, unknown> }>).detail;
+        if (!detail || !detail.data) return;
+        if (detail.data.callId && detail.data.callId !== call.id) return;
+
+        if (detail.event === "webrtc:answer" && detail.data.sdp && pc.signalingState === "have-local-offer") {
+          void pc.setRemoteDescription(new RTCSessionDescription(detail.data.sdp as RTCSessionDescriptionInit)).catch(() => {});
+        } else if (detail.event === "webrtc:offer" && detail.data.sdp && !call.isCaller) {
+          void (async () => {
+            await pc.setRemoteDescription(new RTCSessionDescription(detail.data.sdp as RTCSessionDescriptionInit));
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            sendWsFrame({
+              type: "webrtc:answer",
+              callId: call.id,
+              channelId: call.channelId,
+              targetAweId: typeof detail.data.fromAweId === "string" ? detail.data.fromAweId : undefined,
+              alias: myAlias,
+              sdp: answer
+            });
+          })().catch(() => {});
+        } else if (detail.event === "webrtc:ice" && detail.data.candidate) {
+          void pc.addIceCandidate(new RTCIceCandidate(detail.data.candidate as RTCIceCandidateInit)).catch(() => {});
+        } else if (detail.event === "webrtc:end" || detail.event === "call:ended") {
+          cleanupMedia();
+          onEnd();
+        }
+      };
+      window.addEventListener("awenet:ws", onWsHandler);
+
       try {
         const wantVideo = call.callType === "video";
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: wantVideo });
@@ -118,6 +168,8 @@ export function MessengerCallOverlay({
           setMediaNotice("Microphone/camera permission unavailable — signaling room remains active.");
         }
       }
+
+      if (cancelled) return;
 
       if (call.isCaller) {
         sendWsFrame({
@@ -164,41 +216,12 @@ export function MessengerCallOverlay({
       }
     };
 
-    void start();
+    void init();
 
-    const onWs = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ event: string; data: Record<string, unknown> }>).detail;
-      if (!detail || !detail.data) return;
-      if (detail.data.callId && detail.data.callId !== call.id) return;
-
-      if (detail.event === "webrtc:answer" && detail.data.sdp && pc.signalingState === "have-local-offer") {
-        void pc.setRemoteDescription(new RTCSessionDescription(detail.data.sdp as RTCSessionDescriptionInit)).catch(() => {});
-      } else if (detail.event === "webrtc:offer" && detail.data.sdp && !call.isCaller) {
-        void (async () => {
-          await pc.setRemoteDescription(new RTCSessionDescription(detail.data.sdp as RTCSessionDescriptionInit));
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          sendWsFrame({
-            type: "webrtc:answer",
-            callId: call.id,
-            channelId: call.channelId,
-            targetAweId: typeof detail.data.fromAweId === "string" ? detail.data.fromAweId : undefined,
-            alias: myAlias,
-            sdp: answer
-          });
-        })().catch(() => {});
-      } else if (detail.event === "webrtc:ice" && detail.data.candidate) {
-        void pc.addIceCandidate(new RTCIceCandidate(detail.data.candidate as RTCIceCandidateInit)).catch(() => {});
-      } else if (detail.event === "webrtc:end" || detail.event === "call:ended") {
-        cleanupMedia();
-        onEnd();
-      }
-    };
-
-    window.addEventListener("awenet:ws", onWs);
     return () => {
       cancelled = true;
-      window.removeEventListener("awenet:ws", onWs);
+      if (onWsHandler) window.removeEventListener("awenet:ws", onWsHandler);
+      if (activePc) activePc.close();
       cleanupMedia();
     };
   }, [call, myAlias, sendWsFrame, cleanupMedia, onEnd]);
@@ -341,7 +364,9 @@ export function MessengerCallOverlay({
         )}
 
         <p className="text-[11px] text-[#7E92A8]">
-          WebRTC signaling runs over authenticated <span className="font-mono">/ws</span> using public STUN. Symmetric corporate/mobile NATs may require an external TURN relay server.
+          {turnConfigured
+            ? "WebRTC signaling runs over authenticated /ws with TURN relay configured via server environment."
+            : "WebRTC signaling runs over authenticated /ws using public STUN. Set TURN_URL, TURN_USERNAME, and TURN_CREDENTIAL on the server for strict NAT traversal."}
         </p>
 
         <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">

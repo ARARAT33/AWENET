@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 
 export interface AwenetDatabase {
   db: DatabaseSync;
@@ -828,6 +828,13 @@ export function createDatabase(
       SELECT RAISE(ABORT, 'founder_lock cannot be deleted.');
     END;
 
+    CREATE TRIGGER IF NOT EXISTS trg_founder_hash_no_delete
+    BEFORE DELETE ON system_config
+    WHEN OLD.key = 'founder_passcode_hash'
+    BEGIN
+      SELECT RAISE(ABORT, 'founder_passcode_hash cannot be deleted.');
+    END;
+
     CREATE TRIGGER IF NOT EXISTS trg_staff_roles_disabled
     BEFORE INSERT ON staff_roles
     BEGIN
@@ -1619,6 +1626,23 @@ export function createDatabase(
       updated_at INTEGER NOT NULL,
       created_at INTEGER NOT NULL,
       FOREIGN KEY(owner_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS federation_peers (
+      id TEXT PRIMARY KEY NOT NULL,
+      label TEXT NOT NULL CHECK(length(label) BETWEEN 2 AND 80),
+      peer_url TEXT NOT NULL UNIQUE CHECK(length(peer_url) BETWEEN 8 AND 260),
+      node_id TEXT NOT NULL DEFAULT '',
+      region TEXT NOT NULL DEFAULT 'global',
+      status TEXT NOT NULL DEFAULT 'unknown' CHECK(status IN ('unknown', 'online', 'degraded', 'offline')),
+      schema_version INTEGER NOT NULL DEFAULT 0,
+      peer_digest TEXT NOT NULL DEFAULT '',
+      latency_ms INTEGER,
+      last_error TEXT NOT NULL DEFAULT '',
+      added_by TEXT NOT NULL,
+      last_sync_at INTEGER,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(added_by) REFERENCES identities(awe_id) ON DELETE CASCADE
     );
   `);
 

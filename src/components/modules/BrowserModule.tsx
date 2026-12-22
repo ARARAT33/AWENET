@@ -56,6 +56,9 @@ export function BrowserModule() {
     appearance,
     builtinApps,
     identity,
+    adminStatus,
+    networkOffline,
+    lockIntegrityError,
     notify
   } = useAwenet();
   const [address, setAddress] = useState("");
@@ -368,7 +371,7 @@ export function BrowserModule() {
       {/* Calm centered wordmark matching screenshot aesthetic */}
       <div className="w-full space-y-6 text-center">
         <h1 className="font-display text-5xl font-bold tracking-tight text-[#DFC07A] sm:text-6xl select-none">
-          AWENET
+          AWENET <span className="text-[0.42em] align-middle font-mono tracking-[0.18em] text-[#DFC07A]">NET</span>
         </h1>
 
         {/* Clean airy white rounded-full search bar with + on left and action button on right */}
@@ -416,7 +419,9 @@ export function BrowserModule() {
             { id: "works" as const, label: "WORKS Tasks", icon: Hammer },
             { id: "cloud" as const, label: "Decontrol Cloud", icon: Cloud },
             { id: "meshnet" as const, label: "Mesh & IPFS", icon: Network },
-            { id: "governance" as const, label: "Admin Dash", icon: UserCircle2 }
+            adminStatus?.isFounder && !networkOffline && !lockIntegrityError
+              ? { id: "governance" as const, label: "Admin Dash", icon: UserCircle2 }
+              : { id: "security" as const, label: "Security", icon: ShieldCheck }
           ].map(action => {
             const Icon = action.icon;
             return (

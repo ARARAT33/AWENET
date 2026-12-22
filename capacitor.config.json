@@ -1,0 +1,13 @@
+{
+  "appId": "org.ararat33.awenet",
+  "appName": "AWENET",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

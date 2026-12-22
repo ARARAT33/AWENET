@@ -13,9 +13,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-web:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - name: Download source archive
         run: |
@@ -27,12 +32,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('source/package-lock.json', 'source/package.json') }}
+          restore-keys: npm-${{ runner.os }}-
       - name: Test & build web distribution
         working-directory: source
         run: |
-          npm install --no-audit --no-fund
+          npm install --prefer-offline --no-audit --no-fund
           npx tsc --noEmit
-          npx --yes tsx --test tests/*.test.ts
+          npx --yes tsx --test --test-force-exit tests/*.test.ts
           npm run build
           tar -czf ../awenet-web-${{ inputs.tag || github.ref_name }}.tar.gz -C dist .
       - name: Compute release checksums
@@ -47,6 +57,7 @@ jobs:
   publish-release:
     needs: [build-web]
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - uses: actions/download-artifact@v4
         with:

@@ -12,6 +12,7 @@ import {
   KeyRound,
   Package,
   Play,
+  Radio,
   RefreshCw,
   Trash2,
   Users,
@@ -691,3 +692,220 @@ export function DevWorkflowsPanel() {
     </div>
   );
 }
+
+interface FederationManifest {
+  nodeId: string;
+  name: string;
+  region: string;
+  version: string;
+  protocol: string;
+  schemaVersion: number;
+  pqcEnabled: boolean;
+  turnConfigured: boolean;
+  peerDigest: string;
+  counts: Record<string, number>;
+}
+
+interface FederationPeer {
+  id: string;
+  label: string;
+  peerUrl: string;
+  nodeId: string;
+  region: string;
+  status: string;
+  schemaVersion: number;
+  peerDigest: string;
+  latencyMs: number | null;
+  lastError: string;
+  lastSyncAt: number | null;
+}
+
+export function DevFederationPanel({ notify }: { notify: (msg: string) => void }) {
+  const [localNode, setLocalNode] = useState<FederationManifest | null>(null);
+  const [peers, setPeers] = useState<FederationPeer[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [label, setLabel] = useState("");
+  const [peerUrl, setPeerUrl] = useState("");
+  const [region, setRegion] = useState("global");
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await apiRequest<{ localNode: FederationManifest; peers: FederationPeer[] }>("GET", "/api/federation/peers");
+      setLocalNode(res.localNode);
+      setPeers(res.peers || []);
+    } catch {
+      // ignore
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!label.trim() || !peerUrl.trim()) return;
+    try {
+      await apiRequest("POST", "/api/federation/peers", {
+        label: label.trim(),
+        peerUrl: peerUrl.trim(),
+        region: region.trim() || "global"
+      });
+      setLabel("");
+      setPeerUrl("");
+      notify("Federation peer registered.");
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Could not add federation peer.");
+    }
+  };
+
+  const handleSync = async (id: string) => {
+    setSyncingId(id);
+    try {
+      const res = await apiRequest<{ latencyMs: number; schemaMatch: boolean }>("POST", `/api/federation/peers/${encodeURIComponent(id)}/sync`);
+      notify(`Peer synced (${res.latencyMs}ms, schema ${res.schemaMatch ? "matched" : "differs"}).`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Peer sync failed.");
+    } finally {
+      setSyncingId(null);
+      await load();
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    try {
+      await apiRequest("DELETE", `/api/federation/peers/${encodeURIComponent(id)}`);
+      notify("Federation peer removed.");
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Could not remove peer.");
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {localNode && (
+        <div className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F7FC]">
+              <Radio className="h-4 w-4 text-[#4EC49F]" />
+              Local Node Manifest
+            </div>
+            <span className="font-mono text-[11px] text-[#DFC07A]">{localNode.protocol} · Schema v{localNode.schemaVersion}</span>
+          </div>
+          <div className="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4 text-[#8FA2B7]">
+            <div>Node ID: <span className="font-mono text-[#ECF1F7]">{localNode.nodeId}</span></div>
+            <div>Region: <span className="font-mono text-[#ECF1F7]">{localNode.region}</span></div>
+            <div>PQC: <span className="font-mono text-[#4EC49F]">{localNode.pqcEnabled ? "FIPS 203/204/205" : "Off"}</span></div>
+            <div>TURN Relay: <span className="font-mono text-[#ECF1F7]">{localNode.turnConfigured ? "Configured" : "STUN only"}</span></div>
+          </div>
+          <div className="font-mono text-[10px] text-[#7E92A8] break-all">
+            Digest: {localNode.peerDigest}
+          </div>
+        </div>
+      )}
+
+      <form onSubmit={handleAdd} className="rounded-xl border border-[#223042] bg-[#111924] p-4 space-y-3">
+        <div className="text-sm font-semibold text-[#F3F7FC]">Connect Remote AWENET Peer Server</div>
+        <div className="grid gap-3 sm:grid-cols-4">
+          <input
+            required
+            value={label}
+            onChange={e => setLabel(e.target.value)}
+            placeholder="Peer label (e.g. EU-Relay-1)"
+            className="rounded-lg border border-[#223042] bg-[#0D141D] px-3 py-2 text-xs text-[#ECF1F7]"
+          />
+          <input
+            required
+            value={peerUrl}
+            onChange={e => setPeerUrl(e.target.value)}
+            placeholder="https://node.example.org"
+            className="sm:col-span-2 rounded-lg border border-[#223042] bg-[#0D141D] px-3 py-2 font-mono text-xs text-[#ECF1F7]"
+          />
+          <div className="flex gap-2">
+            <input
+              value={region}
+              onChange={e => setRegion(e.target.value)}
+              placeholder="eu-west"
+              className="w-24 rounded-lg border border-[#223042] bg-[#0D141D] px-2.5 py-2 font-mono text-xs text-[#ECF1F7]"
+            />
+            <button
+              type="submit"
+              className="flex-1 rounded-lg bg-[#DFC07A] px-3 py-2 text-xs font-semibold text-[#0D141D] hover:opacity-90"
+            >
+              Add Peer
+            </button>
+          </div>
+        </div>
+        <p className="text-[11px] text-[#7E92A8]">
+          Live HTTP/HTTPS sync fetches <span className="font-mono">/api/federation/info</span>, checks schema compatibility, and records latency and SHA-256 digest. Loopback/private peers are blocked unless <span className="font-mono">AWENET_ALLOW_LOCAL_PEERS=1</span> is set on the server.
+        </p>
+      </form>
+
+      <div className="space-y-2.5">
+        {loading ? (
+          <p className="text-xs text-[#7E92A8]">Loading federation peers…</p>
+        ) : peers.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#2A3A4F] bg-[#111924] p-6 text-center text-xs text-[#8FA2B7]">
+            No remote AWENET peer servers registered yet. Add an HTTPS peer above or use <span className="font-mono text-[#DFC07A]">npm run cli -- federation add</span>.
+          </div>
+        ) : (
+          peers.map(p => (
+            <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#223042] bg-[#111924] p-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold text-[#F3F7FC]">{p.label}</span>
+                  <span
+                    className={`rounded border px-2 py-0.5 font-mono text-[10px] uppercase ${
+                      p.status === "online"
+                        ? "border-[#4EC49F]/40 bg-[#0D141D] text-[#4EC49F]"
+                        : p.status === "degraded"
+                        ? "border-[#DFC07A]/40 bg-[#0D141D] text-[#DFC07A]"
+                        : "border-[#2A3A4F] bg-[#0D141D] text-[#8FA2B7]"
+                    }`}
+                  >
+                    {p.status}
+                  </span>
+                  {p.latencyMs !== null && (
+                    <span className="font-mono text-[10px] text-[#4EC49F]">{p.latencyMs}ms</span>
+                  )}
+                </div>
+                <div className="font-mono text-[11px] text-[#DFC07A] break-all">{p.peerUrl}</div>
+                <div className="text-[11px] text-[#7E92A8]">
+                  Region: {p.region} · Schema v{p.schemaVersion || "?"}
+                  {p.peerDigest ? ` · Digest ${p.peerDigest.slice(0, 12)}…` : ""}
+                  {p.lastError ? ` · Error: ${p.lastError}` : ""}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={syncingId === p.id}
+                  onClick={() => void handleSync(p.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A3A4F] bg-[#0D141D] px-3 py-1.5 text-xs text-[#ECF1F7] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncingId === p.id ? "animate-spin" : ""}`} />
+                  Sync
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDelete(p.id)}
+                  className="rounded-lg border border-[#2A3A4F] bg-[#0D141D] p-1.5 text-[#8FA2B7] hover:text-rose-400"
+                  aria-label="Remove peer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
