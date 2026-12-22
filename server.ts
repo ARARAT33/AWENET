@@ -40,6 +40,11 @@ import { registerMessengerExtensions } from "./server/messenger.ts";
 import { registerDeveloperEcosystem } from "./server/developer.ts";
 import { registerNetworkSync } from "./server/networkSync.ts";
 import {
+  ensureMultiLocationFounderSeals,
+  getExistingDiskFounderSeal,
+  recordFirebaseAnchorReceipt
+} from "./server/adminAnchor.ts";
+import {
   BUILTIN_STORAGE_SERVERS,
   getServerStorageInventory,
   reconstructBufferFromServerShards,
@@ -85,6 +90,8 @@ export function createAwenetServer(opts?: {
   uploadsDir?: string;
 }): AwenetServerInstance {
   const store = createDatabase(opts?.dbPath, opts?.uploadsDir);
+  // Ensure existing Founder Admin seals are mirrored & verified across SQLite + disk vaults on startup
+  ensureMultiLocationFounderSeals(store);
   const app = express();
   const httpServer = http.createServer(app);
   const hub = createRealtimeHub(httpServer, store);
@@ -269,6 +276,7 @@ export function createAwenetServer(opts?: {
       sites: Number((store.db.prepare("SELECT COUNT(*) AS c FROM sites").get() as { c: number }).c),
       wsConnections: hub.connectionCount()
     };
+    const anchorReport = ensureMultiLocationFounderSeals(store);
     res.json({
       status: "ok",
       version: "1.0.0",
@@ -277,8 +285,11 @@ export function createAwenetServer(opts?: {
       runtime: "node-express-sqlite",
       database: "sqlite-wal",
       nativeRustP2P: "unavailable_in_web_container",
-      founderLocked: Boolean(lock) || founderCount > 0,
+      founderLocked: Boolean(lock) || founderCount > 0 || anchorReport.sealed,
       founderExists: founderCount > 0,
+      adminAnchorChecksum: anchorReport.anchor?.sealChecksum ?? null,
+      adminAnchorIntegrityOk: anchorReport.integrityOk,
+      firebaseAnchored: Boolean(anchorReport.firebaseAnchor),
       counts,
       timestamp: Date.now()
     });
@@ -2693,17 +2704,23 @@ export function createAwenetServer(opts?: {
     const lockedIdentity = lock
       ? (store.db.prepare("SELECT alias FROM identities WHERE awe_id = ?").get(lock.founderAweId) as { alias: string } | undefined)
       : founderRow;
-    const effectivelyLocked = Boolean(lock) || Boolean(founderRow);
+    const anchorReport = ensureMultiLocationFounderSeals(store);
+    const effectivelyLocked = Boolean(lock) || Boolean(founderRow) || anchorReport.sealed;
 
     res.json({
       isFounder: req.authUser!.role === "founder" && (!lock || lock.founderAweId === req.authUser!.aweId),
       needsFounderClaim: !effectivelyLocked && !envConfigured && !storedHash,
       founderLocked: effectivelyLocked,
       founderExists: Boolean(founderRow),
-      lockedFounderAweId: lock?.founderAweId ?? founderRow?.awe_id ?? null,
-      lockedFounderAlias: lockedIdentity?.alias ?? null,
-      lockedAt: lock?.lockedAt ?? null,
-      envPasscodeConfigured: envConfigured
+      lockedFounderAweId: lock?.founderAweId ?? founderRow?.awe_id ?? anchorReport.anchor?.founderAweId ?? null,
+      lockedFounderAlias: lockedIdentity?.alias ?? anchorReport.anchor?.founderAlias ?? null,
+      lockedAt: lock?.lockedAt ?? anchorReport.anchor?.lockedAt ?? null,
+      envPasscodeConfigured: envConfigured,
+      anchor: anchorReport.anchor,
+      mirrors: anchorReport.mirrors,
+      firebaseAnchor: anchorReport.firebaseAnchor,
+      anchorIntegrityOk: anchorReport.integrityOk,
+      anchorMismatchReason: anchorReport.mismatchReason
     });
   });
 
@@ -2718,13 +2735,42 @@ export function createAwenetServer(opts?: {
         });
         return;
       }
-      res.json({ ok: true, locked: true, lock: existing });
+      const report = ensureMultiLocationFounderSeals(store);
+      res.json({ ok: true, locked: true, lock: existing, anchorReport: report });
       return;
     }
     const lock = { founderAweId: req.authUser!.aweId, lockedAt: Date.now(), immutable: true as const };
     store.setConfig("founder_lock", lock, req.authUser!.aweId);
     store.audit(req.authUser!.aweId, "founder.permanently_locked", "identity", req.authUser!.aweId, lock);
-    res.json({ ok: true, locked: true, lock });
+    const report = ensureMultiLocationFounderSeals(store);
+    res.json({ ok: true, locked: true, lock, anchorReport: report });
+  });
+
+  // Record write-once Firebase Anchor receipt across SQLite + read-only disk vaults
+  app.post("/api/admin/anchor-receipt", requireAuth, requireFounder, (req, res) => {
+    const parsed = z
+      .object({
+        projectId: z.string().trim().min(2).max(128),
+        databaseId: z.string().trim().min(2).max(160),
+        ownerUid: z.string().trim().min(2).max(128),
+        sealChecksum: z.string().regex(/^[a-f0-9]{32,128}$/),
+        anchoredAt: z.number().int().positive().optional()
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error", message: "Invalid Firebase Anchor receipt payload." });
+      return;
+    }
+    const result = recordFirebaseAnchorReceipt(store, parsed.data);
+    if (!result.ok) {
+      res.status(result.error === "firebase_anchor_immutable" ? 403 : 400).json({
+        error: result.error,
+        message: result.message
+      });
+      return;
+    }
+    const report = ensureMultiLocationFounderSeals(store);
+    res.json({ ok: true, receipt: result.receipt, anchorReport: report });
   });
 
   // Zero-loss SQLite snapshots (Founder only)
@@ -2786,6 +2832,15 @@ export function createAwenetServer(opts?: {
       return;
     }
 
+    const diskSeal = getExistingDiskFounderSeal(store);
+    if (diskSeal && diskSeal.founderAweId !== req.authUser!.aweId) {
+      res.status(403).json({
+        error: "founder_sealed_on_disk",
+        message: `Immutable disk vault seal already binds Founder Admin to ${diskSeal.founderAweId}. Re-claiming by another identity is blocked.`
+      });
+      return;
+    }
+
     const envPasscode = (process.env.AWENET_FOUNDER_PASSCODE || "").trim();
     if (envPasscode) {
       if (!timingSafeEqualString(parsed.data.passcode, envPasscode)) {
@@ -2800,6 +2855,7 @@ export function createAwenetServer(opts?: {
         }
         store.audit(req.authUser!.aweId, "founder.verified_and_locked_env", "identity", req.authUser!.aweId, {});
       });
+      ensureMultiLocationFounderSeals(store);
       res.json({ ok: true, founderLocked: true, identity: getPublicIdentity(req.authUser!.aweId) });
       return;
     }
@@ -2848,6 +2904,7 @@ export function createAwenetServer(opts?: {
       });
       return;
     }
+    ensureMultiLocationFounderSeals(store);
     res.json({ ok: true, firstClaim: claimed.firstClaim, founderLocked: true, identity: getPublicIdentity(req.authUser!.aweId) });
   });
 

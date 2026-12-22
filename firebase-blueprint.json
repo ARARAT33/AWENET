@@ -1,0 +1,202 @@
+{
+  "entities": {
+    "AdminIdentity": {
+      "title": "AdminIdentity",
+      "description": "Write-once Firebase identity record proving single Founder Admin ownership.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "enum": ["founder"]
+        },
+        "founderAweId": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 64,
+          "pattern": "^awe_[a-zA-Z0-9_\\-]+$"
+        },
+        "immutable": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "role", "founderAweId", "immutable", "createdAt"]
+    },
+    "FounderAnchor": {
+      "title": "FounderAnchor",
+      "description": "Permanently immutable public cryptographic anchor for the single AWENET Founder Admin (zero PII).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "founderAweId": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 64,
+          "pattern": "^awe_[a-zA-Z0-9_\\-]+$"
+        },
+        "founderUid": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 10,
+          "pattern": "^[a-z0-9]{8,10}$"
+        },
+        "founderAlias": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "founderAlgorithm": {
+          "type": "string",
+          "enum": ["Ed25519", "ECDSA-P256"]
+        },
+        "founderFingerprint": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64
+        },
+        "sealChecksum": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 128,
+          "pattern": "^[a-f0-9]+$"
+        },
+        "publicKeySummary": {
+          "type": "object"
+        },
+        "immutable": {
+          "type": "boolean"
+        },
+        "lockedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "founderAweId",
+        "founderUid",
+        "founderAlias",
+        "founderAlgorithm",
+        "founderFingerprint",
+        "sealChecksum",
+        "publicKeySummary",
+        "immutable",
+        "lockedAt"
+      ]
+    },
+    "FounderMirrorReceipt": {
+      "title": "FounderMirrorReceipt",
+      "description": "Append-only verification receipt for each redundant non-Firebase Founder seal mirror.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "founderAweId": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 64,
+          "pattern": "^awe_[a-zA-Z0-9_\\-]+$"
+        },
+        "mirrorKind": {
+          "type": "string",
+          "enum": ["sqlite-primary", "disk-vault", "backup-archive", "federation-peer", "device-netpack"]
+        },
+        "mirrorLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "sealChecksum": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 128,
+          "pattern": "^[a-f0-9]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "founderAweId", "mirrorKind", "mirrorLabel", "sealChecksum", "createdAt"]
+    },
+    "AdminPrivateVault": {
+      "title": "AdminPrivateVault",
+      "description": "Strict Founder-only write-once private anchor binding verified Google email and primary node endpoint.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "founderAweId": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 64,
+          "pattern": "^awe_[a-zA-Z0-9_\\-]+$"
+        },
+        "primaryNodeHint": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "sealChecksum": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 128,
+          "pattern": "^[a-f0-9]+$"
+        },
+        "immutable": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "ownerEmail", "founderAweId", "primaryNodeHint", "sealChecksum", "immutable", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminIdentity" },
+      "description": "Write-once Firebase identity binding for the exclusive AWENET Founder Admin."
+    },
+    "/admin_anchors/{anchorId}": {
+      "schema": { "$ref": "#/entities/FounderAnchor" },
+      "description": "Immutable cryptographic Founder Anchor (doc 'founder' only, zero PII, write-once forever)."
+    },
+    "/admin_anchors/{anchorId}/mirrors/{mirrorId}": {
+      "schema": { "$ref": "#/entities/FounderMirrorReceipt" },
+      "description": "Append-only mirror receipts recording every redundant server/disk/federation Founder seal copy."
+    },
+    "/admin_vault/{vaultId}": {
+      "schema": { "$ref": "#/entities/AdminPrivateVault" },
+      "description": "Private PII-isolated write-once Founder Admin vault accessible solely to verified Admin."
+    }
+  }
+}

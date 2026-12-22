@@ -4,6 +4,7 @@ import type { Express, RequestHandler } from "express";
 import { z } from "zod";
 import { sha256Hex } from "./crypto.ts";
 import type { AwenetDatabase } from "./db.ts";
+import { ensureMultiLocationFounderSeals } from "./adminAnchor.ts";
 
 function isPrivateOrBlockedHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
@@ -113,6 +114,7 @@ function buildFederationManifest(store: AwenetDatabase) {
   });
   const peerDigest = sha256Hex(digestPayload);
   const ice = getIceServersConfig();
+  const anchorReport = ensureMultiLocationFounderSeals(store);
 
   return {
     nodeId,
@@ -126,6 +128,14 @@ function buildFederationManifest(store: AwenetDatabase) {
     turnConfigured: ice.turnConfigured,
     counts,
     peerDigest,
+    adminAnchor: {
+      sealed: anchorReport.sealed,
+      integrityOk: anchorReport.integrityOk,
+      founderAweId: anchorReport.anchor?.founderAweId ?? null,
+      sealChecksum: anchorReport.anchor?.sealChecksum ?? null,
+      mirrors: anchorReport.mirrors,
+      firebaseAnchored: Boolean(anchorReport.firebaseAnchor)
+    },
     timestamp: Date.now()
   };
 }

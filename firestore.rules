@@ -1,0 +1,239 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email == 'araratavetisyan777999@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin()
+        || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidAdminIdentity(data, uidParam) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'founderAweId', 'immutable', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'role', 'founderAweId', 'immutable', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == uidParam
+        && data.email is string
+        && data.email.size() >= 5
+        && data.email.size() <= 160
+        && data.email == request.auth.token.email
+        && data.role == 'founder'
+        && data.founderAweId is string
+        && data.founderAweId.size() >= 12
+        && data.founderAweId.size() <= 64
+        && data.founderAweId.matches('^awe_[a-zA-Z0-9_\\-]+$')
+        && data.immutable is bool
+        && data.immutable == true
+        && data.createdAt == request.time;
+    }
+
+    function isValidFounderAnchor(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'founderAweId',
+          'founderUid',
+          'founderAlias',
+          'founderAlgorithm',
+          'founderFingerprint',
+          'sealChecksum',
+          'publicKeySummary',
+          'immutable',
+          'lockedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'founderAweId',
+          'founderUid',
+          'founderAlias',
+          'founderAlgorithm',
+          'founderFingerprint',
+          'sealChecksum',
+          'publicKeySummary',
+          'immutable',
+          'lockedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.founderAweId is string
+        && data.founderAweId.size() >= 12
+        && data.founderAweId.size() <= 64
+        && data.founderAweId.matches('^awe_[a-zA-Z0-9_\\-]+$')
+        && data.founderUid is string
+        && data.founderUid.size() <= 16
+        && data.founderAlias is string
+        && data.founderAlias.size() >= 1
+        && data.founderAlias.size() <= 64
+        && data.founderAlgorithm in ['Ed25519', 'ECDSA-P256']
+        && data.founderFingerprint is string
+        && data.founderFingerprint.size() >= 8
+        && data.founderFingerprint.size() <= 64
+        && data.sealChecksum is string
+        && data.sealChecksum.size() >= 32
+        && data.sealChecksum.size() <= 128
+        && data.sealChecksum.matches('^[a-f0-9]+$')
+        && data.publicKeySummary is map
+        && data.publicKeySummary.keys().size() <= 10
+        && data.immutable is bool
+        && data.immutable == true
+        && data.lockedAt == request.time;
+    }
+
+    function isValidMirrorReceipt(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'founderAweId',
+          'mirrorKind',
+          'mirrorLabel',
+          'sealChecksum',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'founderAweId',
+          'mirrorKind',
+          'mirrorLabel',
+          'sealChecksum',
+          'createdAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.founderAweId is string
+        && data.founderAweId.size() >= 12
+        && data.founderAweId.size() <= 64
+        && data.founderAweId.matches('^awe_[a-zA-Z0-9_\\-]+$')
+        && data.mirrorKind in ['sqlite-primary', 'disk-vault', 'backup-archive', 'federation-peer', 'device-netpack']
+        && data.mirrorLabel is string
+        && data.mirrorLabel.size() >= 1
+        && data.mirrorLabel.size() <= 120
+        && data.sealChecksum is string
+        && data.sealChecksum.size() >= 32
+        && data.sealChecksum.size() <= 128
+        && data.sealChecksum.matches('^[a-f0-9]+$')
+        && data.createdAt == request.time;
+    }
+
+    function isValidAdminPrivateVault(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'ownerEmail',
+          'founderAweId',
+          'primaryNodeHint',
+          'sealChecksum',
+          'immutable',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'ownerEmail',
+          'founderAweId',
+          'primaryNodeHint',
+          'sealChecksum',
+          'immutable',
+          'createdAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.ownerEmail is string
+        && data.ownerEmail.size() >= 5
+        && data.ownerEmail.size() <= 160
+        && data.ownerEmail == request.auth.token.email
+        && data.founderAweId is string
+        && data.founderAweId.size() >= 12
+        && data.founderAweId.size() <= 64
+        && data.founderAweId.matches('^awe_[a-zA-Z0-9_\\-]+$')
+        && data.primaryNodeHint is string
+        && data.primaryNodeHint.size() <= 200
+        && data.sealChecksum is string
+        && data.sealChecksum.size() >= 32
+        && data.sealChecksum.size() <= 128
+        && data.sealChecksum.matches('^[a-f0-9]+$')
+        && data.immutable is bool
+        && data.immutable == true
+        && data.createdAt == request.time;
+    }
+
+    // Boot-time connectivity probe doc
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Write-once Founder identity binding (PII strictly isolated to owner/admin only)
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isBootstrapAdmin() || (isVerifiedUser() && request.auth.uid == adminUid));
+      allow list: if isAdmin() && existing().uid == request.auth.uid;
+      allow create: if isValidId(adminUid)
+        && isBootstrapAdmin()
+        && isValidAdminIdentity(incoming(), adminUid)
+        && !exists(/databases/$(database)/documents/admins/$(adminUid));
+      allow update, delete: if false;
+    }
+
+    // Immutable public Founder Anchor (doc 'founder' only, zero PII, write-once forever)
+    match /admin_anchors/{anchorId} {
+      allow get: if isValidId(anchorId) && anchorId == 'founder';
+      allow list: if false;
+      allow create: if isValidId(anchorId)
+        && anchorId == 'founder'
+        && isAdmin()
+        && isValidFounderAnchor(incoming())
+        && !exists(/databases/$(database)/documents/admin_anchors/founder);
+      allow update, delete: if false;
+
+      // Append-only mirror receipts for every redundant non-Firebase copy (Admin read/create only, never update/delete)
+      match /mirrors/{mirrorId} {
+        allow get: if isValidId(anchorId) && isValidId(mirrorId) && anchorId == 'founder' && isAdmin();
+        allow list: if isValidId(anchorId) && anchorId == 'founder' && isAdmin() && existing().ownerUid == request.auth.uid;
+        allow create: if isValidId(anchorId)
+          && isValidId(mirrorId)
+          && anchorId == 'founder'
+          && isAdmin()
+          && isValidMirrorReceipt(incoming())
+          && exists(/databases/$(database)/documents/admin_anchors/founder)
+          && get(/databases/$(database)/documents/admin_anchors/founder).data.founderAweId == incoming().founderAweId;
+        allow update, delete: if false;
+      }
+    }
+
+    // Strictly private write-once Founder vault (only verified Admin can read/create once)
+    match /admin_vault/{vaultId} {
+      allow get: if isValidId(vaultId) && vaultId == 'founder' && isAdmin();
+      allow list: if isAdmin() && existing().ownerUid == request.auth.uid;
+      allow create: if isValidId(vaultId)
+        && vaultId == 'founder'
+        && isBootstrapAdmin()
+        && isValidAdminPrivateVault(incoming())
+        && !exists(/databases/$(database)/documents/admin_vault/founder);
+      allow update, delete: if false;
+    }
+  }
+}

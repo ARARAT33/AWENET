@@ -13,6 +13,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^3.12.0",
     "@noble/post-quantum": "^0.8.0",
     "@tailwindcss/vite": "^4.3.5",
@@ -20,7 +21,9 @@
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
+    "eslint": "^10.17.0",
     "express": "^5.3.0",
+    "firebase": "^13.5.1",
     "lucide-react": "^1.94.0",
     "motion": "^15.0.3",
     "react": "^19.0.0",

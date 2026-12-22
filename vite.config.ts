@@ -58,6 +58,7 @@ export default defineConfig({
         ]
       },
       workbox: {
+        maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
         navigateFallback: "/index.html",
         navigateFallbackDenylist: [/^\/api\//, /^\/ws/],
         globPatterns: ["**/*.{js,css,html,svg,ico,png,jpg,woff2}"],
@@ -92,5 +93,17 @@ export default defineConfig({
   server: { host: "0.0.0.0", port: 3000, allowedHosts: true },
   preview: { host: "0.0.0.0", port: 3000 },
   envPrefix: ["VITE_", "TAURI_ENV_*"],
-  build: { target: "chrome105" }
+  build: {
+    target: "chrome105",
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/firebase") || id.includes("node_modules/@firebase")) {
+            return "firebase";
+          }
+          return undefined;
+        }
+      }
+    }
+  }
 });

@@ -32,6 +32,7 @@ import { useAwenet, type ServerProposal } from "../../context/AwenetContext";
 import { apiRequest, getSessionToken } from "../../core/api";
 import { shortId } from "../../core/crypto";
 import { AdminFounderChatbot } from "../admin/AdminFounderChatbot";
+import { AdminImmutableAnchorCard } from "../admin/AdminImmutableAnchorCard";
 import { AdminUserInspector } from "../admin/AdminUserInspector";
 import type { CommandCenterPayload } from "../admin/AdminTypes";
 
@@ -846,6 +847,8 @@ export function GovernanceModule() {
                 </div>
               )}
 
+              <AdminImmutableAnchorCard isFounder={true} isHy={isHy} compact={true} />
+
               {protocolConfig && (
                 <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-4">
                   <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">Live Protocol &amp; Security Policy</h2>
@@ -1569,6 +1572,8 @@ export function GovernanceModule() {
                 </p>
               </div>
 
+              <AdminImmutableAnchorCard isFounder={true} isHy={isHy} />
+
               {/* Backups */}
               <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1942,27 +1947,30 @@ export function GovernanceModule() {
           )}
 
           {communityTab === "backups" && persistence && (
-            <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-4">
-              <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">SQLite Engine &amp; Integrity</h2>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
-                <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
-                  <div className="text-[#7E92A8]">Engine &amp; Schema</div>
-                  <div className="mt-1 font-mono font-semibold text-[#ECF1F7]">{persistence.dbEngine} · v{persistence.schemaVersion}</div>
+            <div className="space-y-4">
+              <AdminImmutableAnchorCard isFounder={false} isHy={isHy} />
+              <section className="rounded-xl border border-[#223042] bg-[#111924] p-5 space-y-4">
+                <h2 className="font-display text-sm font-semibold text-[#F3F7FC]">SQLite Engine &amp; Integrity</h2>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+                  <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                    <div className="text-[#7E92A8]">Engine &amp; Schema</div>
+                    <div className="mt-1 font-mono font-semibold text-[#ECF1F7]">{persistence.dbEngine} · v{persistence.schemaVersion}</div>
+                  </div>
+                  <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                    <div className="text-[#7E92A8]">DB Integrity</div>
+                    <div className={`mt-1 font-semibold ${persistence.integrityOk ? "text-[#4EC49F]" : "text-rose-400"}`}>{persistence.integrityOk ? "Verified OK" : "Check Needed"}</div>
+                  </div>
+                  <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                    <div className="text-[#7E92A8]">Saved Snapshots</div>
+                    <div className="mt-1 font-mono font-semibold text-[#DFC07A]">{persistence.backupCount} / 10 max</div>
+                  </div>
+                  <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
+                    <div className="text-[#7E92A8]">Founder Lock</div>
+                    <div className="mt-1 font-semibold text-[#4EC49F]">{persistence.founderLocked ? "Sealed Forever" : "Unclaimed"}</div>
+                  </div>
                 </div>
-                <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
-                  <div className="text-[#7E92A8]">DB Integrity</div>
-                  <div className={`mt-1 font-semibold ${persistence.integrityOk ? "text-[#4EC49F]" : "text-rose-400"}`}>{persistence.integrityOk ? "Verified OK" : "Check Needed"}</div>
-                </div>
-                <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
-                  <div className="text-[#7E92A8]">Saved Snapshots</div>
-                  <div className="mt-1 font-mono font-semibold text-[#DFC07A]">{persistence.backupCount} / 10 max</div>
-                </div>
-                <div className="rounded-xl border border-[#223042] bg-[#0D141D] p-3">
-                  <div className="text-[#7E92A8]">Founder Lock</div>
-                  <div className="mt-1 font-semibold text-[#4EC49F]">{persistence.founderLocked ? "Sealed Forever" : "Unclaimed"}</div>
-                </div>
-              </div>
-            </section>
+              </section>
+            </div>
           )}
         </>
       )}

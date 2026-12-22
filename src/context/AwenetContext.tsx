@@ -44,6 +44,7 @@ import {
   type BiometricCapabilities
 } from "../core/biometrics";
 import { exportNeterBundle, importNeterBundle } from "../core/neterBundle";
+import { initFirebaseAnchorOnBoot, type FounderAnchorInput } from "../core/firebaseAdminAnchor";
 import { ZeroServerMesh, type WebRtcSessionState } from "../core/mesh";
 import type { AweIdentity, KeyAlgorithm, ModuleId } from "../types/awenet";
 
@@ -312,6 +313,22 @@ export interface AdminStatus {
   lockedFounderAlias: string | null;
   lockedAt: number | null;
   envPasscodeConfigured: boolean;
+  anchor?: (FounderAnchorInput & { lockedAt: number; immutable: boolean }) | null;
+  mirrors?: {
+    sqlitePrimary: boolean;
+    diskVault: boolean;
+    backupArchive: boolean;
+    federationReady: boolean;
+  };
+  firebaseAnchor?: {
+    projectId: string;
+    databaseId: string;
+    ownerUid: string;
+    sealChecksum: string;
+    anchoredAt: number;
+  } | null;
+  anchorIntegrityOk?: boolean;
+  anchorMismatchReason?: string | null;
 }
 
 export interface FounderBroadcast {
@@ -570,6 +587,13 @@ interface AwenetContextValue {
   dismissBroadcast: (id: string) => void;
   claimOrUnlockFounder: (passcode: string) => Promise<void>;
   lockFounderForever: () => Promise<void>;
+  recordServerFirebaseAnchorReceipt: (receipt: {
+    projectId: string;
+    databaseId: string;
+    ownerUid: string;
+    sealChecksum: string;
+    anchoredAt?: number;
+  }) => Promise<void>;
   refreshAdminOverview: () => Promise<void>;
   updateProtocolConfig: (patch: Partial<ServerProtocolConfig>) => Promise<void>;
   moderateUser: (aweId: string, status: "active" | "suspended") => Promise<void>;
@@ -1258,6 +1282,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   // Boot: load local client-side keystore (private key never leaves device!), theme, appearance & server health
   useEffect(() => {
     let mounted = true;
+    initFirebaseAnchorOnBoot();
     (async () => {
       const [loadedHealth, loadedApp] = await Promise.all([refreshHealth(), refreshAppearance()]);
       const [storedKey, advPref, savedTheme, bioCaps] = await Promise.all([
@@ -2681,6 +2706,23 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     notify("Founder Admin is now permanently locked to your AWE-ID.");
   }, [adminStatus?.isFounder, lockIntegrityError, networkOffline, notify, refreshAdminOverview, refreshAdminStatus]);
 
+  const recordServerFirebaseAnchorReceipt = useCallback(
+    async (receipt: {
+      projectId: string;
+      databaseId: string;
+      ownerUid: string;
+      sealChecksum: string;
+      anchoredAt?: number;
+    }) => {
+      if (!shouldAllowAdminAction({ networkOffline, lockIntegrityError, isFounder: Boolean(adminStatus?.isFounder) })) {
+        throw new Error("Admin is locked and untouchable offline or without verified Founder authority.");
+      }
+      await apiRequest("POST", "/api/admin/anchor-receipt", receipt);
+      await Promise.all([refreshAdminStatus(), refreshAdminOverview(), refreshAudit()]);
+    },
+    [adminStatus?.isFounder, lockIntegrityError, networkOffline, refreshAdminOverview, refreshAdminStatus, refreshAudit]
+  );
+
   const updateProtocolConfig = useCallback(async (patch: Partial<ServerProtocolConfig>) => {
     if (!shouldAllowAdminAction({ networkOffline, lockIntegrityError, isFounder: Boolean(adminStatus?.isFounder) })) {
       throw new Error("Admin configuration changes are locked offline or without verified Founder authority.");
@@ -2851,6 +2893,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     dismissBroadcast,
     claimOrUnlockFounder,
     lockFounderForever,
+    recordServerFirebaseAnchorReceipt,
     refreshAdminOverview,
     updateProtocolConfig,
     moderateUser,
