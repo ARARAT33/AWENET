@@ -17,6 +17,12 @@ import { GovernanceModule } from "./components/modules/GovernanceModule";
 import { WorksModule } from "./components/modules/WorksModule";
 import { CloudModule } from "./components/modules/CloudModule";
 import { MeshNetworkModule } from "./components/modules/MeshNetworkModule";
+import { KnowledgeModule } from "./components/modules/KnowledgeModule";
+import { SocialModule } from "./components/modules/SocialModule";
+import { ComputeJobsModule } from "./components/modules/ComputeJobsModule";
+import { ProtocolPortalModule } from "./components/modules/ProtocolPortalModule";
+import { SecurityCenterModule } from "./components/modules/SecurityCenterModule";
+import { PaymentsModule } from "./components/modules/PaymentsModule";
 
 function ActiveView() {
   const { booting, authenticated, activeModule } = useAwenet();
@@ -81,6 +87,24 @@ function ActiveView() {
       break;
     case "governance":
       view = <GovernanceModule />;
+      break;
+    case "knowledge":
+      view = <KnowledgeModule />;
+      break;
+    case "social":
+      view = <SocialModule />;
+      break;
+    case "compute":
+      view = <ComputeJobsModule />;
+      break;
+    case "protocol":
+      view = <ProtocolPortalModule />;
+      break;
+    case "security":
+      view = <SecurityCenterModule />;
+      break;
+    case "payments":
+      view = <PaymentsModule />;
       break;
     case "overview":
       view = <OverviewModule />;

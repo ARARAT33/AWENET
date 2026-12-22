@@ -2,12 +2,14 @@ import React, { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
+  BookOpen,
   Briefcase,
   Check,
   Cloud,
   Code2,
   Copy,
   Cpu,
+  CreditCard,
   Download,
   FolderLock,
   Globe,
@@ -23,11 +25,13 @@ import {
   RefreshCw,
   Search,
   Shield,
+  ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
   Store,
   Sun,
   UserCircle2,
+  Users,
   Wallet,
   X
 } from "lucide-react";
@@ -53,8 +57,13 @@ export const EVERYDAY_NAV: NavItem[] = [
   { id: "marketplace", label: "Store", group: "main", icon: Store, summary: "Buy & sell with ONECOIN" },
   { id: "storage", label: "Files", group: "main", icon: FolderLock, summary: "Multi-server distributed files & vault" },
   { id: "onebank", label: "Wallet", group: "main", icon: Wallet, summary: "Balance & simple transfers" },
+  { id: "payments", label: "Payments", group: "main", icon: CreditCard, summary: "Checkout, 1–5% fees & Merchant API" },
   { id: "appstore", label: "Apps", group: "main", icon: ShoppingBag, summary: "Discover & install apps" },
+  { id: "knowledge", label: "Knowledge", group: "main", icon: BookOpen, summary: "Universal search & encyclopedia" },
+  { id: "social", label: "Social", group: "main", icon: Users, summary: "Public forums, feed & creators" },
+  { id: "compute", label: "Compute", group: "main", icon: Cpu, summary: "Verifiable compute jobs & escrow" },
   { id: "awework", label: "Office & Docs", group: "main", icon: Briefcase, summary: "Documents, slides, sheets & tasks" },
+  { id: "security", label: "Security", group: "main", icon: ShieldCheck, summary: "PQC, Genesis, recovery & QR" },
   { id: "aweid", label: "Profile", group: "main", icon: UserCircle2, summary: "UID, .netskl, passcode & passkeys" }
 ];
 
@@ -63,7 +72,8 @@ export const ADVANCED_NAV: NavItem[] = [
   { id: "overview", label: "System", group: "tools", icon: Activity, summary: "Backend health & audit trail" },
   { id: "twonode", label: "Node Dash", group: "tools", icon: Cpu, summary: "Network resources & node hosting" },
   { id: "nodesmap", label: "NODESMAP", group: "tools", icon: Network, summary: "Registered topology map" },
-  { id: "developer", label: "Developer Dash", group: "tools", icon: Code2, summary: "Publish sites, apps & teams" }
+  { id: "developer", label: "Developer Dash", group: "tools", icon: Code2, summary: "Publish sites, apps & teams" },
+  { id: "protocol", label: "Protocol v1", group: "tools", icon: Globe, summary: "Open spec, SDKs & conformance" }
 ];
 
 const MOBILE_TABS: ModuleId[] = ["browser", "messenger", "works", "cloud", "aweid"];

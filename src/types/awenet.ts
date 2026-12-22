@@ -14,6 +14,12 @@ export type ModuleId =
   | "nodesmap"
   | "aweid"
   | "storage"
+  | "knowledge"
+  | "social"
+  | "compute"
+  | "protocol"
+  | "security"
+  | "payments"
   | "governance";
 
 export type KeyAlgorithm = "Ed25519" | "ECDSA-P256";

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 10;
 
 export interface AwenetDatabase {
   db: DatabaseSync;
@@ -1006,6 +1006,448 @@ export function createDatabase(
     BEGIN
       SELECT RAISE(ABORT, 'Passkey ID, credential ID, and owner AWE-ID are permanently immutable.');
     END;
+
+    -- v8: Open Protocol Replay Protection, Decentralized Knowledge Network, Site Analytics, Peer Reputation
+    CREATE TABLE IF NOT EXISTS protocol_nonces (
+      nonce TEXT PRIMARY KEY NOT NULL,
+      sender_id TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_protocol_nonces_exp ON protocol_nonces(expires_at);
+
+    CREATE TABLE IF NOT EXISTS knowledge_entries (
+      id TEXT PRIMARY KEY NOT NULL,
+      slug TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL CHECK(length(title) BETWEEN 3 AND 160),
+      summary TEXT NOT NULL DEFAULT '' CHECK(length(summary) <= 500),
+      body TEXT NOT NULL CHECK(length(body) <= 200000),
+      category TEXT NOT NULL CHECK(category IN ('Encyclopedia', 'Science', 'Education', 'Dataset', 'Archive', 'Media', 'Protocol')),
+      license TEXT NOT NULL DEFAULT 'CC-BY-4.0' CHECK(length(license) <= 64),
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      author_id TEXT NOT NULL,
+      cid TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1),
+      signature TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY(author_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_knowledge_category ON knowledge_entries(category);
+
+    CREATE TABLE IF NOT EXISTS knowledge_revisions (
+      id TEXT PRIMARY KEY NOT NULL,
+      entry_id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK(version >= 1),
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      cid TEXT NOT NULL,
+      editor_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(entry_id) REFERENCES knowledge_entries(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_knowledge_rev_entry ON knowledge_revisions(entry_id, version DESC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_knowledge_entries_immutable_ids
+    BEFORE UPDATE ON knowledge_entries
+    WHEN NEW.id != OLD.id OR NEW.author_id != OLD.author_id OR NEW.created_at != OLD.created_at
+    BEGIN
+      SELECT RAISE(ABORT, 'Knowledge entry ID, author AWE-ID, and creation timestamp are permanently immutable.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_knowledge_revisions_immutable_update
+    BEFORE UPDATE ON knowledge_revisions
+    BEGIN
+      SELECT RAISE(ABORT, 'Knowledge revisions are append-only and permanently immutable.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_knowledge_revisions_immutable_delete
+    BEFORE DELETE ON knowledge_revisions
+    BEGIN
+      SELECT RAISE(ABORT, 'Knowledge revisions cannot be deleted.');
+    END;
+
+    CREATE TABLE IF NOT EXISTS site_analytics (
+      domain TEXT NOT NULL,
+      day_bucket TEXT NOT NULL,
+      views INTEGER NOT NULL DEFAULT 0 CHECK(views >= 0),
+      unique_visitors INTEGER NOT NULL DEFAULT 0 CHECK(unique_visitors >= 0),
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY(domain, day_bucket),
+      FOREIGN KEY(domain) REFERENCES sites(domain) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS peer_reputation_reports (
+      id TEXT PRIMARY KEY NOT NULL,
+      target_type TEXT NOT NULL CHECK(target_type IN ('node', 'identity', 'site')),
+      target_id TEXT NOT NULL,
+      reporter_id TEXT NOT NULL,
+      signal TEXT NOT NULL CHECK(signal IN ('positive', 'spam', 'malicious', 'downtime')),
+      reason TEXT NOT NULL DEFAULT '' CHECK(length(reason) <= 400),
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(reporter_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_rep_target ON peer_reputation_reports(target_type, target_id);
+
+    -- v9: Social Graph, Public Discussion Forums, Verifiable Compute Jobs, Site Versioning & Subscriptions
+    CREATE TABLE IF NOT EXISTS social_follows (
+      follower_id TEXT NOT NULL,
+      following_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(follower_id, following_id),
+      CHECK(follower_id != following_id),
+      FOREIGN KEY(follower_id) REFERENCES identities(awe_id) ON DELETE CASCADE,
+      FOREIGN KEY(following_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_follows_following ON social_follows(following_id);
+
+    CREATE TABLE IF NOT EXISTS community_posts (
+      id TEXT PRIMARY KEY NOT NULL,
+      post_type TEXT NOT NULL CHECK(post_type IN ('post', 'forum_thread')),
+      title TEXT NOT NULL DEFAULT '' CHECK(length(title) <= 160),
+      body TEXT NOT NULL CHECK(length(body) BETWEEN 1 AND 20000),
+      category TEXT NOT NULL CHECK(category IN ('General', 'Engineering', 'Governance', 'Knowledge', 'Showcase', 'Marketplace')),
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      linked_ref TEXT,
+      author_id TEXT NOT NULL,
+      cid TEXT NOT NULL,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY(author_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_posts_created ON community_posts(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_posts_type_cat ON community_posts(post_type, category);
+
+    CREATE TRIGGER IF NOT EXISTS trg_community_posts_immutable_ids
+    BEFORE UPDATE ON community_posts
+    WHEN NEW.id != OLD.id OR NEW.author_id != OLD.author_id OR NEW.created_at != OLD.created_at
+    BEGIN
+      SELECT RAISE(ABORT, 'Post ID, author AWE-ID, and creation timestamp are permanently immutable.');
+    END;
+
+    CREATE TABLE IF NOT EXISTS community_comments (
+      id TEXT PRIMARY KEY NOT NULL,
+      post_id TEXT NOT NULL,
+      parent_comment_id TEXT,
+      author_id TEXT NOT NULL,
+      body TEXT NOT NULL CHECK(length(body) BETWEEN 1 AND 4000),
+      cid TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(post_id) REFERENCES community_posts(id) ON DELETE CASCADE,
+      FOREIGN KEY(author_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_comments_post ON community_comments(post_id, created_at ASC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_community_comments_immutable_update
+    BEFORE UPDATE ON community_comments
+    BEGIN
+      SELECT RAISE(ABORT, 'Community comments are append-only and permanently immutable.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_community_comments_immutable_delete
+    BEFORE DELETE ON community_comments
+    BEGIN
+      SELECT RAISE(ABORT, 'Community comments cannot be deleted.');
+    END;
+
+    CREATE TABLE IF NOT EXISTS community_votes (
+      post_id TEXT NOT NULL,
+      voter_id TEXT NOT NULL,
+      value INTEGER NOT NULL CHECK(value IN (-1, 1)),
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(post_id, voter_id),
+      FOREIGN KEY(post_id) REFERENCES community_posts(id) ON DELETE CASCADE,
+      FOREIGN KEY(voter_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS compute_jobs (
+      id TEXT PRIMARY KEY NOT NULL,
+      requester_id TEXT NOT NULL,
+      workload TEXT NOT NULL CHECK(workload IN ('sha256_pow_batch', 'merkle_tree_build', 'text_index_stats', 'matrix_multiply')),
+      title TEXT NOT NULL CHECK(length(title) BETWEEN 2 AND 140),
+      input_json TEXT NOT NULL,
+      input_cid TEXT NOT NULL,
+      reward_minor INTEGER NOT NULL DEFAULT 0 CHECK(reward_minor >= 0),
+      escrow_entry_id TEXT,
+      status TEXT NOT NULL CHECK(status IN ('queued', 'completed', 'cancelled')) DEFAULT 'queued',
+      worker_node_id TEXT,
+      worker_owner_id TEXT,
+      result_json TEXT,
+      result_hash TEXT,
+      duration_ms REAL,
+      payout_entry_id TEXT,
+      verified_at INTEGER,
+      created_at INTEGER NOT NULL,
+      completed_at INTEGER,
+      FOREIGN KEY(requester_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_compute_jobs_status ON compute_jobs(status, created_at DESC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_compute_jobs_immutable_spec
+    BEFORE UPDATE ON compute_jobs
+    WHEN NEW.id != OLD.id OR NEW.requester_id != OLD.requester_id OR NEW.workload != OLD.workload OR NEW.input_json != OLD.input_json OR NEW.input_cid != OLD.input_cid OR NEW.reward_minor != OLD.reward_minor OR NEW.created_at != OLD.created_at
+    BEGIN
+      SELECT RAISE(ABORT, 'Compute job specification, requester, reward, and timestamp are permanently immutable.');
+    END;
+
+    CREATE TABLE IF NOT EXISTS site_versions (
+      id TEXT PRIMARY KEY NOT NULL,
+      domain TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK(version >= 1),
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'General',
+      html TEXT NOT NULL,
+      cid TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '' CHECK(length(note) <= 240),
+      author_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      UNIQUE(domain, version),
+      FOREIGN KEY(domain) REFERENCES sites(domain) ON DELETE CASCADE,
+      FOREIGN KEY(author_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_site_versions_domain ON site_versions(domain, version DESC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_site_versions_immutable_update
+    BEFORE UPDATE ON site_versions
+    BEGIN
+      SELECT RAISE(ABORT, 'Site version snapshots are append-only and permanently immutable.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_site_versions_immutable_delete
+    BEFORE DELETE ON site_versions
+    BEGIN
+      SELECT RAISE(ABORT, 'Site version snapshots cannot be deleted.');
+    END;
+
+    CREATE TABLE IF NOT EXISTS site_subscriptions (
+      domain TEXT NOT NULL,
+      subscriber_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(domain, subscriber_id),
+      FOREIGN KEY(domain) REFERENCES sites(domain) ON DELETE CASCADE,
+      FOREIGN KEY(subscriber_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    -- =====================================================================
+    -- SCHEMA v10: Genesis Authority, PQC Keys, Recovery/QR, ONECOIN Payments
+    -- =====================================================================
+    CREATE TABLE IF NOT EXISTS genesis_authority (
+      id TEXT PRIMARY KEY NOT NULL CHECK(id = 'genesis_root'),
+      root_awe_id TEXT NOT NULL,
+      algorithm TEXT NOT NULL,
+      root_public_key_json TEXT NOT NULL,
+      pqc_public_key_b64 TEXT NOT NULL,
+      manifest_json TEXT NOT NULL,
+      manifest_hash TEXT NOT NULL,
+      classical_signature TEXT NOT NULL,
+      pqc_signature TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(root_awe_id) REFERENCES identities(awe_id) ON DELETE RESTRICT
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_genesis_authority_no_update
+    BEFORE UPDATE ON genesis_authority
+    BEGIN
+      SELECT RAISE(ABORT, 'Genesis authority manifest is permanently immutable once anchored.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_genesis_authority_no_delete
+    BEFORE DELETE ON genesis_authority
+    BEGIN
+      SELECT RAISE(ABORT, 'Genesis authority manifest cannot be deleted.');
+    END;
+
+    CREATE TABLE IF NOT EXISTS operational_keys (
+      id TEXT PRIMARY KEY NOT NULL,
+      awe_id TEXT NOT NULL,
+      purpose TEXT NOT NULL CHECK(purpose IN ('signing', 'encryption', 'kem', 'admin_ops', 'recovery')),
+      algorithm TEXT NOT NULL,
+      public_key_b64 TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'rotated', 'revoked')),
+      replaces_key_id TEXT,
+      created_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      FOREIGN KEY(awe_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_op_keys_awe ON operational_keys(awe_id, status);
+
+    CREATE TABLE IF NOT EXISTS revoked_keys (
+      key_fingerprint TEXT PRIMARY KEY NOT NULL,
+      awe_id TEXT NOT NULL,
+      reason TEXT NOT NULL CHECK(length(reason) <= 240),
+      revoked_by TEXT NOT NULL,
+      revoked_at INTEGER NOT NULL
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_revoked_keys_no_delete
+    BEFORE DELETE ON revoked_keys
+    BEGIN
+      SELECT RAISE(ABORT, 'Revoked key records are permanently retained for security auditing.');
+    END;
+
+    CREATE TABLE IF NOT EXISTS signed_network_rules (
+      id TEXT PRIMARY KEY NOT NULL,
+      version INTEGER NOT NULL,
+      rules_json TEXT NOT NULL,
+      rules_hash TEXT NOT NULL,
+      classical_signature TEXT NOT NULL,
+      pqc_signature TEXT NOT NULL,
+      signer_awe_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_signed_rules_no_update
+    BEFORE UPDATE ON signed_network_rules
+    BEGIN
+      SELECT RAISE(ABORT, 'Signed network rule snapshots are append-only.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_signed_rules_no_delete
+    BEFORE DELETE ON signed_network_rules
+    BEGIN
+      SELECT RAISE(ABORT, 'Signed network rule snapshots cannot be deleted.');
+    END;
+
+    CREATE TABLE IF NOT EXISTS recovery_codes (
+      id TEXT PRIMARY KEY NOT NULL,
+      awe_id TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      hint TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      used_at INTEGER,
+      FOREIGN KEY(awe_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_recovery_codes_awe ON recovery_codes(awe_id, used_at);
+
+    CREATE TABLE IF NOT EXISTS qr_login_challenges (
+      code TEXT PRIMARY KEY NOT NULL,
+      device_label TEXT NOT NULL CHECK(length(device_label) BETWEEN 1 AND 80),
+      platform TEXT NOT NULL CHECK(length(platform) BETWEEN 1 AND 64),
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'consumed', 'expired')),
+      approved_by_awe_id TEXT,
+      session_token_enc TEXT,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      consumed_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS user_security_limits (
+      awe_id TEXT PRIMARY KEY NOT NULL,
+      daily_limit_minor INTEGER NOT NULL DEFAULT 10000000 CHECK(daily_limit_minor >= 1000),
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY(awe_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS merchant_accounts (
+      id TEXT PRIMARY KEY NOT NULL,
+      owner_id TEXT NOT NULL,
+      name TEXT NOT NULL CHECK(length(name) BETWEEN 2 AND 80),
+      domain TEXT NOT NULL DEFAULT '' CHECK(length(domain) <= 120),
+      environment TEXT NOT NULL DEFAULT 'sandbox' CHECK(environment IN ('sandbox', 'production')),
+      api_key_prefix TEXT NOT NULL,
+      api_key_hash TEXT UNIQUE NOT NULL,
+      webhook_url TEXT NOT NULL DEFAULT '' CHECK(length(webhook_url) <= 300),
+      webhook_secret TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(owner_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_merchants_owner ON merchant_accounts(owner_id);
+
+    CREATE TABLE IF NOT EXISTS payment_intents (
+      id TEXT PRIMARY KEY NOT NULL,
+      idempotency_key TEXT UNIQUE NOT NULL,
+      merchant_id TEXT NOT NULL,
+      buyer_id TEXT,
+      environment TEXT NOT NULL CHECK(environment IN ('sandbox', 'production')),
+      payment_type TEXT NOT NULL DEFAULT 'checkout' CHECK(payment_type IN ('checkout', 'subscription', 'invoice', 'qr')),
+      description TEXT NOT NULL DEFAULT '' CHECK(length(description) <= 240),
+      amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
+      fee_bps INTEGER NOT NULL CHECK(fee_bps BETWEEN 100 AND 500),
+      fee_minor INTEGER NOT NULL CHECK(fee_minor >= 0),
+      net_minor INTEGER NOT NULL CHECK(net_minor > 0),
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'paid', 'refunded', 'disputed', 'cancelled')),
+      finality_status TEXT NOT NULL DEFAULT 'pending' CHECK(finality_status IN ('pending', 'locally_verified')),
+      qr_payload TEXT NOT NULL,
+      ledger_entry_id TEXT,
+      refund_entry_id TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      paid_at INTEGER,
+      FOREIGN KEY(merchant_id) REFERENCES merchant_accounts(id) ON DELETE RESTRICT
+    );
+    CREATE INDEX IF NOT EXISTS idx_pay_intents_merchant ON payment_intents(merchant_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_pay_intents_buyer ON payment_intents(buyer_id, created_at DESC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_payment_intents_amounts_immutable
+    BEFORE UPDATE ON payment_intents
+    WHEN NEW.id != OLD.id
+      OR NEW.merchant_id != OLD.merchant_id
+      OR NEW.environment != OLD.environment
+      OR NEW.payment_type != OLD.payment_type
+      OR NEW.amount_minor != OLD.amount_minor
+      OR NEW.fee_bps != OLD.fee_bps
+      OR NEW.fee_minor != OLD.fee_minor
+      OR NEW.net_minor != OLD.net_minor
+      OR NEW.created_at != OLD.created_at
+    BEGIN
+      SELECT RAISE(ABORT, 'Payment intent amount, fee, and identity fields are permanently immutable.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_payment_intents_no_delete
+    BEFORE DELETE ON payment_intents
+    BEGIN
+      SELECT RAISE(ABORT, 'Payment intents cannot be deleted.');
+    END;
+
+    CREATE TABLE IF NOT EXISTS payment_subscriptions (
+      id TEXT PRIMARY KEY NOT NULL,
+      merchant_id TEXT NOT NULL,
+      subscriber_id TEXT NOT NULL,
+      plan_name TEXT NOT NULL CHECK(length(plan_name) BETWEEN 2 AND 80),
+      amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
+      fee_bps INTEGER NOT NULL CHECK(fee_bps BETWEEN 100 AND 500),
+      interval_days INTEGER NOT NULL CHECK(interval_days BETWEEN 1 AND 365),
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'cancelled')),
+      next_charge_at INTEGER NOT NULL,
+      last_charged_at INTEGER,
+      charge_count INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(merchant_id) REFERENCES merchant_accounts(id) ON DELETE CASCADE,
+      FOREIGN KEY(subscriber_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS payment_disputes (
+      id TEXT PRIMARY KEY NOT NULL,
+      payment_intent_id TEXT NOT NULL,
+      opened_by TEXT NOT NULL,
+      reason TEXT NOT NULL CHECK(length(reason) BETWEEN 3 AND 600),
+      evidence TEXT NOT NULL DEFAULT '' CHECK(length(evidence) <= 1200),
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'resolved_refund', 'resolved_release', 'rejected')),
+      resolution_note TEXT NOT NULL DEFAULT '' CHECK(length(resolution_note) <= 600),
+      resolved_by TEXT,
+      created_at INTEGER NOT NULL,
+      resolved_at INTEGER,
+      FOREIGN KEY(payment_intent_id) REFERENCES payment_intents(id) ON DELETE RESTRICT,
+      FOREIGN KEY(opened_by) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS payment_webhooks (
+      id TEXT PRIMARY KEY NOT NULL,
+      merchant_id TEXT NOT NULL,
+      payment_intent_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      signature_hmac TEXT NOT NULL,
+      delivery_status TEXT NOT NULL CHECK(delivery_status IN ('sandbox_logged', 'delivered', 'blocked_ssrf', 'failed')),
+      http_status INTEGER,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(merchant_id) REFERENCES merchant_accounts(id) ON DELETE CASCADE
+    );
   `);
 
   db.prepare(
@@ -1022,6 +1464,9 @@ export function createDatabase(
   ).run(now);
   db.prepare(
     "INSERT OR IGNORE INTO accounts(id, owner_id, kind, currency, created_at) VALUES('acct_works_escrow', NULL, 'escrow', 'ONECOIN', ?)"
+  ).run(now);
+  db.prepare(
+    "INSERT OR IGNORE INTO accounts(id, owner_id, kind, currency, created_at) VALUES('acct_compute_escrow', NULL, 'escrow', 'ONECOIN', ?)"
   ).run(now);
 
   // Ensure default protocol & appearance configs exist

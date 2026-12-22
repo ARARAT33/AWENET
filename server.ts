@@ -29,6 +29,13 @@ import { createRateLimiter } from "./server/rateLimit.ts";
 import { registerExtras } from "./server/extras.ts";
 import { registerAdminCommandCenter } from "./server/adminCommandCenter.ts";
 import { generateUniqueUid, registerEcosystem, validateAndNormalizeAwenetDomain } from "./server/ecosystem.ts";
+import { registerProtocolGateway } from "./server/protocol.ts";
+import { registerSearchAndKnowledge } from "./server/search.ts";
+import { registerSocialNetwork } from "./server/social.ts";
+import { registerComputeJobs } from "./server/computeJobs.ts";
+import { registerWebOps } from "./server/webops.ts";
+import { registerSecurityCenter } from "./server/securityCenter.ts";
+import { registerPaymentsModule } from "./server/payments.ts";
 import {
   BUILTIN_STORAGE_SERVERS,
   getServerStorageInventory,
@@ -2968,6 +2975,20 @@ export function createAwenetServer(opts?: {
   registerAdminCommandCenter(app, store, hub, requireAuth, requireFounder);
   // Ecosystem routes (UID, AWENET-only TLDs, file-upload publish, replication/healing, Node->DC->DGroup->Center, Cloud metering, WORKS escrow)
   registerEcosystem(app, store, hub, requireAuth, requireFounder);
+  // Open Protocol v1.0 Interoperability Gateway (manifest, feature registry, test vectors, version negotiation, replay-protected packet verify, threat model)
+  registerProtocolGateway(app, store, requireAuth);
+  // Real cross-ecosystem search engine, Decentralized Knowledge Network, site analytics & ownership proof, peer reputation
+  registerSearchAndKnowledge(app, store, requireAuth);
+  // Social Graph, Community Posts, Public Discussion Forums, Threaded Comments & Creators Leaderboard
+  registerSocialNetwork(app, store, hub, requireAuth);
+  // Verifiable Distributed Compute Job Scheduler with Atomic ONECOIN Escrow & Proof Verification
+  registerComputeJobs(app, store, hub, requireAuth);
+  // Decentralized DNS Resolution, Immutable Site Version Snapshots, Rollback, Backups & Subscriptions
+  registerWebOps(app, store, requireAuth);
+  // Post-Quantum Crypto-Agility (FIPS 203/204/205), Genesis Authority, Key Rotation/Revocation, Recovery Codes & QR Pairing
+  registerSecurityCenter(app, store, requireAuth, requireFounder, issueSession);
+  // Reusable ONECOIN Payment Module, Merchant API, Transparent 1-5% ONEBANK Fees, Refunds, Disputes & HMAC Webhooks
+  registerPaymentsModule(app, store, hub, requireAuth, requireFounder);
 
   // Unknown API routes return 404 JSON
   app.all("/api/{*splat}", (_req, res) => {
