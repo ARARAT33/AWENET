@@ -2,8 +2,10 @@ import React, { useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Download,
+  Eye,
   FileEdit,
   FileText,
+  Film,
   HardDrive,
   Plus,
   RefreshCw,
@@ -16,6 +18,9 @@ import {
 } from "lucide-react";
 import { useAwenet, type ServerFile } from "../../context/AwenetContext";
 import { shortId } from "../../core/crypto";
+import { classifyMediaFile } from "../../core/visualEffects";
+import { MediaEffectsModal } from "../media/MediaEffectsModal";
+import { VideoStudioModal } from "../media/VideoStudioModal";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -61,6 +66,8 @@ export function StorageModule() {
   const [searchQuery, setSearchQuery] = useState("");
   const [replicationTarget, setReplicationTarget] = useState(3);
   const [dragActive, setDragActive] = useState(false);
+  const [previewFile, setPreviewFile] = useState<ServerFile | null>(null);
+  const [studioOpen, setStudioOpen] = useState(false);
 
   const maxTarget = Math.max(3, Math.min(8, storageServers.length || 4));
 
@@ -168,8 +175,16 @@ export function StorageModule() {
           </label>
           <button
             type="button"
+            onClick={() => setStudioOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#4EC49F]/50 bg-[#111924] px-3.5 py-2 text-xs font-medium text-[#4EC49F] hover:bg-[#16202E] transition-colors whitespace-nowrap shrink-0"
+          >
+            <Film className="h-3.5 w-3.5" />
+            Video FX Studio
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveModule("awework")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3C52] bg-[#111924] px-3.5 py-2 text-xs font-medium text-[#ECF1F7] hover:border-[#DFC07A]/60 transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3C52] bg-[#111924] px-3.5 py-2 text-xs font-medium text-[#ECF1F7] hover:border-[#DFC07A]/60 transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="h-3.5 w-3.5 text-[#DFC07A]" />
             New Doc / Slide
@@ -304,6 +319,8 @@ export function StorageModule() {
             const needsHeal = totalCount > 0 && healthyCount < totalCount;
             const isExpanded = expandedFileId === file.id;
             const canEdit = isEditableInAwenet(file);
+            const mediaKind = classifyMediaFile(file.name, file.mimeType);
+            const canPreviewFx = mediaKind !== "other";
             const busy = busyFileId === file.id;
 
             return (
@@ -357,12 +374,22 @@ export function StorageModule() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {canPreviewFx && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewFile(file)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#4EC49F]/50 bg-[#16202E] px-3 py-1.5 text-xs font-medium text-[#4EC49F] hover:bg-[#1D2A3C] whitespace-nowrap"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        Watch / Effects
+                      </button>
+                    )}
                     {canEdit && (
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => void handleOpenEditor(file)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFC07A]/45 bg-[#16202E] px-3 py-1.5 text-xs font-medium text-[#DFC07A] hover:bg-[#1D2A3C] disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFC07A]/45 bg-[#16202E] px-3 py-1.5 text-xs font-medium text-[#DFC07A] hover:bg-[#1D2A3C] disabled:opacity-50 whitespace-nowrap"
                       >
                         <FileEdit className="h-3.5 w-3.5" />
                         Edit in AWENET
@@ -480,6 +507,23 @@ export function StorageModule() {
             );
           })}
         </div>
+      )}
+
+      {previewFile && (
+        <MediaEffectsModal
+          file={previewFile}
+          onClose={() => setPreviewFile(null)}
+        />
+      )}
+
+      {studioOpen && (
+        <VideoStudioModal
+          replicationTarget={Math.min(replicationTarget, maxTarget)}
+          onSavedToFiles={id => {
+            if (id) setExpandedFileId(id);
+          }}
+          onClose={() => setStudioOpen(false)}
+        />
       )}
     </div>
   );

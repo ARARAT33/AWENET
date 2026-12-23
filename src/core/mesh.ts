@@ -91,11 +91,20 @@ export class ZeroServerMesh {
     };
   }
 
-  private createPeerConnection(): RTCPeerConnection {
+  private async fetchIceServers(): Promise<RTCIceServer[]> {
+    try {
+      const res = await fetch("/api/webrtc/ice-servers");
+      if (!res.ok) return [];
+      const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+      return Array.isArray(data.iceServers) ? data.iceServers : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private createPeerConnection(iceServers: RTCIceServer[]): RTCPeerConnection {
     this.closeRtc();
-    const pc = new RTCPeerConnection({
-      iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
-    });
+    const pc = new RTCPeerConnection({ iceServers });
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
         this.emitRtc({ status: "failed", error: `Peer connection state: ${pc.connectionState}` });
@@ -120,7 +129,8 @@ export class ZeroServerMesh {
 
   public async createOffer(): Promise<string> {
     this.emitRtc({ status: "creating-offer" });
-    const pc = this.createPeerConnection();
+    const iceServers = await this.fetchIceServers();
+    const pc = this.createPeerConnection(iceServers);
     const dc = pc.createDataChannel("awenet-direct", { ordered: true });
     this.attachDataChannel(dc);
     const offer = await pc.createOffer();
@@ -133,7 +143,8 @@ export class ZeroServerMesh {
 
   public async acceptOfferAndCreateAnswer(encodedOffer: string): Promise<string> {
     this.emitRtc({ status: "creating-answer" });
-    const pc = this.createPeerConnection();
+    const iceServers = await this.fetchIceServers();
+    const pc = this.createPeerConnection(iceServers);
     pc.ondatachannel = ev => this.attachDataChannel(ev.channel);
     const offer = JSON.parse(atob(encodedOffer.trim())) as RTCSessionDescriptionInit;
     await pc.setRemoteDescription(offer);

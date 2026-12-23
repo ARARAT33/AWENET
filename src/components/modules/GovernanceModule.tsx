@@ -39,6 +39,8 @@ import { AdminApiPulsePanel } from "../admin/AdminApiPulsePanel";
 import { SurfaceModeSwitch } from "../SurfaceModeSwitch";
 import { AdminImmutableAnchorCard } from "../admin/AdminImmutableAnchorCard";
 import { AdminUserInspector } from "../admin/AdminUserInspector";
+import { AdminComplaintsPanel } from "../admin/AdminComplaintsPanel";
+import { AdminGeoControlPanel } from "../admin/AdminGeoControlPanel";
 import type { CommandCenterPayload } from "../admin/AdminTypes";
 import { BOOTSTRAP_ADMIN_EMAIL, signInAdminWithGoogle } from "../../core/firebaseAdminAnchor";
 
@@ -114,7 +116,7 @@ interface PersistenceInfo {
   zeroLossMigrations: boolean;
 }
 
-type FounderTab = "overview" | "users" | "treasury" | "network" | "fabric" | "pulse" | "moderation" | "broadcasts" | "security" | "ai";
+type FounderTab = "overview" | "users" | "treasury" | "network" | "fabric" | "pulse" | "geomap" | "complaints" | "moderation" | "broadcasts" | "security" | "ai";
 type CommunityTab = "bounties" | "economy" | "rules" | "proposals" | "nodes" | "backups";
 
 export function GovernanceModule() {
@@ -547,6 +549,8 @@ export function GovernanceModule() {
     { id: "network", label: isHy ? "Հանգույցներ, Cloud, Կայքեր" : "Nodes, Cloud & Sites", icon: Server },
     { id: "fabric", label: isHy ? "Ցանցային ֆաբրիկ և Backend" : "Network Fabric", icon: Layers },
     { id: "pulse", label: isHy ? "API իմպուլս և Գրաֆ" : "API Pulse & Graph", icon: GitBranch },
+    { id: "geomap", label: isHy ? "Քարտեզ, Ազգային Քաղաքականություն և UI" : "Regional Geo Map & UI", icon: Globe },
+    { id: "complaints", label: isHy ? "Բողոքներ և Դիմումներ" : "Complaints Queue", icon: MessageSquare },
     { id: "moderation", label: isHy ? "Հավելվածներ և քվեարկություն" : "Apps, Store & Votes", icon: Store },
     { id: "broadcasts", label: isHy ? "Հայտարարություններ և կանոններ" : "Broadcasts & Rules", icon: Megaphone },
     { id: "security", label: isHy ? "Անվտանգություն, աուդիտ, backup" : "Security, Audit & Backups", icon: Shield },
@@ -1799,6 +1803,12 @@ export function GovernanceModule() {
 
           {/* F9. LIVE API PULSE, TOPOLOGY GRAPH, WEBHOOKS & BRIDGES */}
           {founderTab === "pulse" && <AdminApiPulsePanel notify={notify} />}
+
+          {/* F9b. INTERACTIVE WORLD MAP, REGIONAL FIREWALL, PERKS & SEASONAL/AI UI */}
+          {founderTab === "geomap" && <AdminGeoControlPanel notify={notify} lang={adminLang} />}
+
+          {/* F9c. DISCRETIONARY USER COMPLAINTS QUEUE */}
+          {founderTab === "complaints" && <AdminComplaintsPanel notify={notify} lang={adminLang} />}
 
           {/* F10. PERSISTENT FOUNDER AI CHATBOT */}
           {founderTab === "ai" && <AdminFounderChatbot metrics={m} notify={notify} lang={adminLang} />}

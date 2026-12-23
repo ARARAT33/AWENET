@@ -23,6 +23,7 @@ import { ComputeJobsModule } from "./components/modules/ComputeJobsModule";
 import { ProtocolPortalModule } from "./components/modules/ProtocolPortalModule";
 import { SecurityCenterModule } from "./components/modules/SecurityCenterModule";
 import { PaymentsModule } from "./components/modules/PaymentsModule";
+import { AwenetAnimatedLogo } from "./components/AwenetAnimatedLogo";
 
 function ActiveView() {
   const { booting, authenticated, activeModule } = useAwenet();
@@ -30,7 +31,7 @@ function ActiveView() {
   if (booting) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#0A0F16] text-center">
-        <img src="/awenet.svg" alt="AWENET" referrerPolicy="no-referrer" className="h-12 w-12 rounded-xl border border-[#2A3A4F]" />
+        <AwenetAnimatedLogo size="lg" />
         <h1 className="font-display text-lg font-semibold text-[#ECF1F7]">Connecting to AWENET backend</h1>
         <p className="text-xs text-[#8FA2B7]">Checking SQLite database &amp; local cryptographic keystore…</p>
       </div>

@@ -1,0 +1,15 @@
+{
+  "founderAweId": "awe_ed79dd1f78034f2114f847d9",
+  "founderUid": "ararat33",
+  "founderAlias": "AraratAdmin_2069",
+  "founderAlgorithm": "Ed25519",
+  "founderFingerprint": "ed79:dd1f:7803:4f21",
+  "publicKeySummary": {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "x": "rROv-6WOOWncEdOXJ3eHtc6VH_iUNkox8PBs25Q645I"
+  },
+  "lockedAt": 1798040521842,
+  "sealChecksum": "278d66f2d501c25b89bcfbe58616c76352637b1a6f64d79d58063a9ac972a018",
+  "immutable": true
+}

@@ -69,13 +69,21 @@ export function validatePeerUrl(raw: string): { ok: true; normalized: string } |
 }
 
 function getIceServersConfig() {
-  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
-    { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }
-  ];
+  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [];
+  const stunUrl = (process.env.AWENET_STUN_URL || "").trim();
   const turnUrl = (process.env.TURN_URL || "").trim();
   const turnUsername = (process.env.TURN_USERNAME || "").trim();
   const turnCredential = (process.env.TURN_CREDENTIAL || "").trim();
+  let stunConfigured = false;
   let turnConfigured = false;
+
+  if (stunUrl && /^(stuns?:)/i.test(stunUrl)) {
+    const urls = stunUrl.split(",").map(s => s.trim()).filter(Boolean);
+    if (urls.length > 0) {
+      iceServers.push({ urls });
+      stunConfigured = true;
+    }
+  }
 
   if (turnUrl && /^(turns?:)/i.test(turnUrl)) {
     const entry: { urls: string[]; username?: string; credential?: string } = {
@@ -83,11 +91,19 @@ function getIceServersConfig() {
     };
     if (turnUsername) entry.username = turnUsername;
     if (turnCredential) entry.credential = turnCredential;
-    iceServers.push(entry);
-    turnConfigured = true;
+    if (entry.urls.length > 0) {
+      iceServers.push(entry);
+      turnConfigured = true;
+    }
   }
 
-  return { iceServers, turnConfigured };
+  const mode: "turn_relay" | "stun_assisted" | "local_lan_only" = turnConfigured
+    ? "turn_relay"
+    : stunConfigured
+    ? "stun_assisted"
+    : "local_lan_only";
+
+  return { iceServers, stunConfigured, turnConfigured, mode };
 }
 
 function buildFederationManifest(store: AwenetDatabase) {
@@ -125,7 +141,9 @@ function buildFederationManifest(store: AwenetDatabase) {
     schemaVersion: store.schemaVersion,
     pqcEnabled: true,
     pqcAlgorithms: ["ML-KEM-768", "ML-DSA-65", "SLH-DSA-SHA2-128f"],
+    stunConfigured: ice.stunConfigured,
     turnConfigured: ice.turnConfigured,
+    iceMode: ice.mode,
     counts,
     peerDigest,
     adminAnchor: {
@@ -164,12 +182,14 @@ export function registerNetworkSync(app: Express, store: AwenetDatabase, require
     res.json(buildFederationManifest(store));
   });
 
-  // Dynamic WebRTC ICE server config (public STUN + optional env TURN relay)
+  // Dynamic WebRTC ICE server config (strictly self-hosted AWENET_STUN_URL / TURN_URL; no external defaults)
   app.get("/api/webrtc/ice-servers", (_req, res) => {
     const cfg = getIceServersConfig();
     res.json({
       iceServers: cfg.iceServers,
+      stunConfigured: cfg.stunConfigured,
       turnConfigured: cfg.turnConfigured,
+      mode: cfg.mode,
       iceTransportPolicy: "all"
     });
   });

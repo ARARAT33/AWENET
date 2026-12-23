@@ -130,6 +130,8 @@ export function createRealtimeHub(httpServer: HttpServer, store: AwenetDatabase)
             audioEnabled?: boolean;
             videoEnabled?: boolean;
             screenSharing?: boolean;
+            reaction?: string;
+            effectPreset?: string;
             alias?: string;
           };
           const allowed = new Set([
@@ -157,7 +159,9 @@ export function createRealtimeHub(httpServer: HttpServer, store: AwenetDatabase)
               candidate: sig.candidate,
               audioEnabled: typeof sig.audioEnabled === "boolean" ? sig.audioEnabled : undefined,
               videoEnabled: typeof sig.videoEnabled === "boolean" ? sig.videoEnabled : undefined,
-              screenSharing: typeof sig.screenSharing === "boolean" ? sig.screenSharing : undefined
+              screenSharing: typeof sig.screenSharing === "boolean" ? sig.screenSharing : undefined,
+              reaction: typeof sig.reaction === "string" ? sig.reaction.slice(0, 16) : undefined,
+              effectPreset: typeof sig.effectPreset === "string" ? sig.effectPreset.slice(0, 32) : undefined
             },
             ts: Date.now()
           });

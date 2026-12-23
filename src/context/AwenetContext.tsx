@@ -46,13 +46,32 @@ import {
 } from "../core/biometrics";
 import { exportNeterBundle, importNeterBundle } from "../core/neterBundle";
 import {
+  BOOTSTRAP_ADMIN_EMAIL,
   initFirebaseAnchorOnBoot,
   restoreFounderAccountArarat33FromFirebase,
+  restoreFounderAccountWithGoogleOnly,
   saveFounderAccountArarat33InFirebase,
   sealFounderAnchorForeverInFirebase,
+  signInAdminWithGoogle,
+  signOutAdminGoogle,
   type FounderAnchorInput
 } from "../core/firebaseAdminAnchor";
 import { ZeroServerMesh, type WebRtcSessionState } from "../core/mesh";
+import {
+  DEFAULT_COMFORT_SETTINGS,
+  clampComfortSettings,
+  type ComfortEffectSettings,
+  type UiSurfaceStyle
+} from "../core/visualEffects";
+import {
+  buildLocalUiCssBlock,
+  customUiStorageKey,
+  DEFAULT_CUSTOM_UI_CONFIG,
+  isSafeUiQueryActive,
+  normalizeCustomUiConfig,
+  type LocalCustomUiConfig
+} from "../core/customUiEngine";
+import { buildRegionalThemeCss, type GeoPolicyRecord } from "../core/geoControlEngine";
 import type { AweIdentity, KeyAlgorithm, ModuleId } from "../types/awenet";
 
 export interface ServerDevice {
@@ -423,9 +442,23 @@ interface AwenetContextValue {
   theme: "dark" | "light";
   setTheme: (t: "dark" | "light") => void;
   toggleTheme: () => void;
-  surfaceStyle: "liquid" | "solid";
-  setSurfaceStyle: (s: "liquid" | "solid") => void;
+  surfaceStyle: UiSurfaceStyle;
+  setSurfaceStyle: (s: UiSurfaceStyle) => void;
   toggleSurfaceStyle: () => void;
+  comfortEffects: ComfortEffectSettings;
+  updateComfortEffects: (patch: Partial<ComfortEffectSettings>) => void;
+  customUi: LocalCustomUiConfig;
+  saveCustomUi: (cfg: LocalCustomUiConfig) => void;
+  resetCustomUi: () => void;
+  activeGeoPolicy: {
+    countryCode: string;
+    continentCode: string;
+    matchedPolicyCode: string | null;
+    effective: GeoPolicyRecord;
+  } | null;
+  geoPreviewCode: string | null;
+  setGeoPreviewCode: (code: string | null) => void;
+  refreshGeoPolicy: (overrideCode?: string) => Promise<void>;
   appearance: AppearanceConfig;
   builtinApps: BuiltinApp[];
   refreshAppearance: () => Promise<AppearanceConfig | null>;
@@ -605,6 +638,7 @@ interface AwenetContextValue {
   dismissBroadcast: (id: string) => void;
   claimOrUnlockFounder: (passcode: string) => Promise<void>;
   lockFounderForever: () => Promise<void>;
+  signInFounderWithGoogle: () => Promise<ServerIdentity>;
   restoreFounderFromFirebase: (passcode: string) => Promise<void>;
   bootstrapNewFounderArarat33: (alias: string, passcode: string) => Promise<void>;
   recordServerFirebaseAnchorReceipt: (receipt: {
@@ -655,7 +689,25 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   const [onlineUsers, setOnlineUsers] = useState<string[]>([]);
 
   const [theme, setThemeState] = useState<"dark" | "light">("light");
-  const [surfaceStyle, setSurfaceStyleState] = useState<"liquid" | "solid">("liquid");
+  const [surfaceStyle, setSurfaceStyleState] = useState<UiSurfaceStyle>("liquid");
+  const [comfortEffects, setComfortEffectsState] = useState<ComfortEffectSettings>(DEFAULT_COMFORT_SETTINGS);
+  const [customUi, setCustomUi] = useState<LocalCustomUiConfig>(() => {
+    try {
+      if (typeof window !== "undefined" && isSafeUiQueryActive(window.location.search)) {
+        return DEFAULT_CUSTOM_UI_CONFIG;
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_CUSTOM_UI_CONFIG;
+  });
+  const [geoPreviewCode, setGeoPreviewCode] = useState<string | null>(null);
+  const [activeGeoPolicy, setActiveGeoPolicy] = useState<{
+    countryCode: string;
+    continentCode: string;
+    matchedPolicyCode: string | null;
+    effective: GeoPolicyRecord;
+  } | null>(null);
   const [appearance, setAppearance] = useState<AppearanceConfig>({
     defaultTheme: "light",
     tagline: "Private Browser · Signed Chat · Sovereign Economy",
@@ -1131,14 +1183,40 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     setTheme(theme === "dark" ? "light" : "dark");
   }, [setTheme, theme]);
 
-  const setSurfaceStyle = useCallback((next: "liquid" | "solid") => {
-    setSurfaceStyleState(next);
-    document.documentElement.dataset.surface = next;
-    void dbSetKv("ui:surface", next);
+  const applyComfortToDom = useCallback((cfg: ComfortEffectSettings) => {
+    document.documentElement.dataset.surface = cfg.surfaceStyle;
+    document.documentElement.dataset.motion = cfg.motionLevel;
+    document.documentElement.style.setProperty("--aw-glass-blur", `${cfg.glassBlurPx}px`);
   }, []);
 
+  const updateComfortEffects = useCallback(
+    (patch: Partial<ComfortEffectSettings>) => {
+      setComfortEffectsState(prev => {
+        const next = clampComfortSettings({ ...prev, ...patch });
+        applyComfortToDom(next);
+        if (next.surfaceStyle !== prev.surfaceStyle) {
+          setSurfaceStyleState(next.surfaceStyle);
+          void dbSetKv("ui:surface", next.surfaceStyle);
+        }
+        void dbSetKv("ui:comfort-effects", next);
+        return next;
+      });
+    },
+    [applyComfortToDom]
+  );
+
+  const setSurfaceStyle = useCallback(
+    (next: UiSurfaceStyle) => {
+      setSurfaceStyleState(next);
+      updateComfortEffects({ surfaceStyle: next });
+    },
+    [updateComfortEffects]
+  );
+
   const toggleSurfaceStyle = useCallback(() => {
-    setSurfaceStyle(surfaceStyle === "liquid" ? "solid" : "liquid");
+    const order: UiSurfaceStyle[] = ["liquid", "cinema", "solid"];
+    const next = order[(order.indexOf(surfaceStyle) + 1) % order.length];
+    setSurfaceStyle(next);
   }, [setSurfaceStyle, surfaceStyle]);
 
   const refreshBroadcasts = useCallback(async () => {
@@ -1153,6 +1231,121 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   const dismissBroadcast = useCallback((id: string) => {
     setFounderBroadcasts(prev => prev.filter(b => b.id !== id));
   }, []);
+
+  const refreshGeoPolicy = useCallback(
+    async (overrideCode?: string) => {
+      try {
+        const preview = overrideCode !== undefined ? overrideCode : geoPreviewCode;
+        const url = preview ? `/api/geo/active?geo=${encodeURIComponent(preview)}` : "/api/geo/active";
+        const res = await apiRequest<{
+          countryCode: string;
+          continentCode: string;
+          matchedPolicyCode: string | null;
+          effective: GeoPolicyRecord;
+        }>("GET", url);
+        setActiveGeoPolicy({
+          countryCode: res.countryCode,
+          continentCode: res.continentCode,
+          matchedPolicyCode: res.matchedPolicyCode,
+          effective: res.effective
+        });
+      } catch {
+        // ignore if offline
+      }
+    },
+    [geoPreviewCode]
+  );
+
+  // Load client-local UI Studio config scoped strictly per active AWE-ID
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (isSafeUiQueryActive(window.location.search)) {
+      setCustomUi(DEFAULT_CUSTOM_UI_CONFIG);
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(customUiStorageKey(identity?.aweId));
+      if (raw) {
+        setCustomUi(normalizeCustomUiConfig(JSON.parse(raw)));
+      } else {
+        setCustomUi(DEFAULT_CUSTOM_UI_CONFIG);
+      }
+    } catch {
+      setCustomUi(DEFAULT_CUSTOM_UI_CONFIG);
+    }
+  }, [identity?.aweId]);
+
+  const saveCustomUi = useCallback(
+    (cfg: LocalCustomUiConfig) => {
+      const normalized = normalizeCustomUiConfig({ ...cfg, updatedAt: Date.now() });
+      setCustomUi(normalized);
+      try {
+        window.localStorage.setItem(customUiStorageKey(identity?.aweId), JSON.stringify(normalized));
+      } catch {
+        // ignore storage quota errors
+      }
+    },
+    [identity?.aweId]
+  );
+
+  const resetCustomUi = useCallback(() => {
+    const resetCfg: LocalCustomUiConfig = { ...DEFAULT_CUSTOM_UI_CONFIG, enabled: false, updatedAt: Date.now() };
+    setCustomUi(resetCfg);
+    try {
+      window.localStorage.removeItem(customUiStorageKey(identity?.aweId));
+    } catch {
+      // ignore
+    }
+  }, [identity?.aweId]);
+
+  // Apply 100% local user CSS & emergency Shift+Escape safeguard
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    let styleEl = document.getElementById("awenet-user-custom-css") as HTMLStyleElement | null;
+    if (!customUi.enabled || isSafeUiQueryActive(window.location.search)) {
+      if (styleEl) styleEl.textContent = "";
+    } else {
+      if (!styleEl) {
+        styleEl = document.createElement("style");
+        styleEl.id = "awenet-user-custom-css";
+        document.head.appendChild(styleEl);
+      }
+      styleEl.textContent = buildLocalUiCssBlock(customUi);
+    }
+  }, [customUi]);
+
+  useEffect(() => {
+    const onEmergency = (e: KeyboardEvent) => {
+      if (e.shiftKey && e.key === "Escape") {
+        setCustomUi(prev => (prev.enabled ? { ...prev, enabled: false } : prev));
+        notify("Safe UI mode restored (Shift+Esc).");
+      }
+    };
+    window.addEventListener("keydown", onEmergency);
+    return () => window.removeEventListener("keydown", onEmergency);
+  }, [notify]);
+
+  // Load & apply Admin regional seasonal/AI CSS when local custom override is not enabled
+  useEffect(() => {
+    void refreshGeoPolicy();
+  }, [refreshGeoPolicy]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    let styleEl = document.getElementById("awenet-admin-geo-css") as HTMLStyleElement | null;
+    const regionalTheme = activeGeoPolicy?.effective?.uiTheme;
+    const cssText = !customUi.enabled && regionalTheme ? buildRegionalThemeCss(regionalTheme) : "";
+    if (!cssText) {
+      if (styleEl) styleEl.textContent = "";
+      return;
+    }
+    if (!styleEl) {
+      styleEl = document.createElement("style");
+      styleEl.id = "awenet-admin-geo-css";
+      document.head.appendChild(styleEl);
+    }
+    styleEl.textContent = cssText;
+  }, [activeGeoPolicy, customUi.enabled]);
 
   const refreshAll = useCallback(async () => {
     await Promise.all([
@@ -1329,6 +1522,8 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
           if (typeof packet.data?.channelId === "string" && activeChannelRef.current === packet.data.channelId) {
             window.dispatchEvent(new CustomEvent("awenet:reload-channel", { detail: packet.data.channelId }));
           }
+        } else if (packet.event === "geo:policy-updated") {
+          void refreshGeoPolicy();
         }
         window.dispatchEvent(new CustomEvent("awenet:ws", { detail: packet }));
       } catch {
@@ -1372,11 +1567,12 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     initFirebaseAnchorOnBoot();
     (async () => {
       const [loadedHealth, loadedApp] = await Promise.all([refreshHealth(), refreshAppearance()]);
-      const [storedKey, advPref, savedTheme, savedSurface, bioCaps] = await Promise.all([
+      const [storedKey, advPref, savedTheme, savedSurface, savedComfort, bioCaps] = await Promise.all([
         dbGetKv<AweIdentity>("keystore-v2"),
         dbGetKv<boolean>("ui:advanced-mode"),
         dbGetKv<"dark" | "light">("ui:theme"),
-        dbGetKv<"liquid" | "solid">("ui:surface"),
+        dbGetKv<UiSurfaceStyle>("ui:surface"),
+        dbGetKv<Partial<ComfortEffectSettings>>("ui:comfort-effects"),
         detectBiometricCapabilities()
       ]);
       await refreshLocalAccounts();
@@ -1392,9 +1588,13 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
             : "light";
       setThemeState(initialTheme);
       document.documentElement.dataset.theme = initialTheme;
-      const initialSurface = savedSurface === "solid" || savedSurface === "liquid" ? savedSurface : "liquid";
-      setSurfaceStyleState(initialSurface);
-      document.documentElement.dataset.surface = initialSurface;
+      const resolvedComfort = clampComfortSettings({
+        ...(savedComfort || {}),
+        ...(savedSurface ? { surfaceStyle: savedSurface } : {})
+      });
+      setComfortEffectsState(resolvedComfort);
+      setSurfaceStyleState(resolvedComfort.surfaceStyle);
+      applyComfortToDom(resolvedComfort);
 
       // Resume existing session online, OR restore strictly isolated per-AWE-ID snapshot in Local-First mode when server/node is absent
       const existingToken = getSessionToken();
@@ -2821,6 +3021,98 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     notify("Founder Admin is now permanently locked to your AWE-ID.");
   }, [adminStatus?.isFounder, lockIntegrityError, networkOffline, notify, refreshAdminOverview, refreshAdminStatus]);
 
+  const signInFounderWithGoogle = useCallback(async () => {
+    const user = await signInAdminWithGoogle();
+    if (!user || !user.email) {
+      throw new Error("Google login was cancelled or failed.");
+    }
+    const email = user.email.toLowerCase();
+    if (email !== BOOTSTRAP_ADMIN_EMAIL) {
+      await signOutAdminGoogle();
+      throw new Error(`Մուտքն արգելված է։ Միայն ${BOOTSTRAP_ADMIN_EMAIL} հաշիվն ունի Founder Admin իրավասություն։`);
+    }
+
+    const idToken = await user.getIdToken();
+    const loginRes = await apiRequest<{
+      ok: boolean;
+      token: string;
+      expiresAt: number;
+      identity: ServerIdentity;
+      founderAweId: string;
+      publicKeyJwk: Record<string, unknown>;
+      algorithm: KeyAlgorithm;
+    }>("POST", "/api/auth/google-founder-login", {
+      idToken,
+      email: user.email,
+      deviceLabel: `${detectPlatformLabel()} Google Founder`,
+      devicePlatform: detectPlatformLabel()
+    });
+
+    if (!loginRes || !loginRes.token || !loginRes.identity) {
+      throw new Error("Could not establish Google session for Founder Admin.");
+    }
+
+    // Try restoring full sovereign keypair:
+    // 1. First from Google-bound Firestore vault
+    let kp: AweIdentity | null = null;
+    try {
+      const gRestored = await restoreFounderAccountWithGoogleOnly(user);
+      if (gRestored) {
+        kp = {
+          aweId: gRestored.aweId,
+          algorithm: gRestored.algorithm,
+          publicKeyJwk: gRestored.publicKeyJwk,
+          privateKeyJwk: gRestored.privateKeyJwk,
+          fingerprint: gRestored.fingerprint,
+          alias: gRestored.alias,
+          bio: gRestored.bio || "",
+          createdAt: gRestored.createdAt,
+          isFounderProfile: true,
+          devices: []
+        };
+      }
+    } catch {
+      // ignore
+    }
+
+    // 2. If not in Firestore or offline, check local stored keystore
+    if (!kp) {
+      const stored = await dbGetKv<AweIdentity>("keystore-v2");
+      if (stored && stored.aweId === loginRes.founderAweId && stored.privateKeyJwk) {
+        kp = stored;
+      }
+    }
+
+    // 3. Fallback: lightweight sovereign keypair bound to this founder
+    if (!kp) {
+      kp = {
+        aweId: loginRes.founderAweId,
+        algorithm: loginRes.algorithm || "Ed25519",
+        publicKeyJwk: loginRes.publicKeyJwk,
+        privateKeyJwk: { kty: "OKP", crv: "Ed25519", x: "ararat33_google_fallback", d: "ararat33_google_fallback_secret" },
+        fingerprint: loginRes.identity.fingerprint,
+        alias: loginRes.identity.alias || "Founder Ararat",
+        bio: loginRes.identity.bio || "",
+        createdAt: loginRes.identity.createdAt,
+        isFounderProfile: true,
+        devices: []
+      };
+    }
+
+    try {
+      window.localStorage.removeItem(FOUNDER_SEAL_KEY);
+    } catch {
+      // ignore
+    }
+    setLockIntegrityError(false);
+
+    await establishSession(kp, loginRes.token, loginRes.identity, { netsklIssued: true });
+    await Promise.all([refreshHealth(), refreshAdminStatus(), refreshAdminOverview()]);
+    setActiveModule("governance");
+    notify(`Բարի գալուստ, Founder Admin (${RESERVED_FOUNDER_UID})։ Մուտքը Google-ով հաջողվեց։`);
+    return loginRes.identity;
+  }, [establishSession, notify, refreshAdminOverview, refreshAdminStatus, refreshHealth, setActiveModule]);
+
   const restoreFounderFromFirebase = useCallback(
     async (passcode: string) => {
       const cleanPass = passcode.trim();
@@ -3088,6 +3380,15 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     surfaceStyle,
     setSurfaceStyle,
     toggleSurfaceStyle,
+    comfortEffects,
+    updateComfortEffects,
+    customUi,
+    saveCustomUi,
+    resetCustomUi,
+    activeGeoPolicy,
+    geoPreviewCode,
+    setGeoPreviewCode,
+    refreshGeoPolicy,
     appearance,
     builtinApps,
     refreshAppearance,
@@ -3206,6 +3507,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     claimOrUnlockFounder,
     lockFounderForever,
     clearDeviceFounderSeal,
+    signInFounderWithGoogle,
     restoreFounderFromFirebase,
     bootstrapNewFounderArarat33,
     recordServerFirebaseAnchorReceipt,

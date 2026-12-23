@@ -661,6 +661,7 @@ export async function saveFounderAccountArarat33InFirebase(params: {
   const alias = (params.identity.alias || "Founder").trim().slice(0, 64) || "Founder";
   const bio = (params.identity.bio || "").trim().slice(0, 400);
   const encryptedVault = await encryptFounderVaultEnvelope(params.identity, params.passcode);
+  const googleVault = await encryptGoogleVaultEnvelope(params.identity, user.uid);
 
   const publicKeyJwk: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(params.identity.publicKeyJwk || {}).slice(0, 10)) {
@@ -700,6 +701,7 @@ export async function saveFounderAccountArarat33InFirebase(params: {
         fingerprint: params.identity.fingerprint.slice(0, 64),
         publicKeyJwk,
         encryptedVault,
+        googleVault,
         sealChecksum,
         immutableUid: true,
         createdAt: serverTimestamp(),
@@ -712,6 +714,7 @@ export async function saveFounderAccountArarat33InFirebase(params: {
           alias,
           bio,
           encryptedVault,
+          googleVault,
           sealChecksum,
           updatedAt: serverTimestamp()
         },
@@ -762,5 +765,117 @@ export async function restoreFounderAccountArarat33FromFirebase(
     alias: data.alias || restored.alias,
     bio: data.bio ?? restored.bio
   };
+}
+
+export async function deriveKeyFromGoogleUid(userUid: string): Promise<CryptoKey> {
+  const seed = `${userUid}:${BOOTSTRAP_ADMIN_EMAIL}:awenet_founder_v1`;
+  const km = await crypto.subtle.importKey("raw", toAb(enc.encode(seed)), "PBKDF2", false, ["deriveKey"]);
+  const fixedSalt = enc.encode("awenet_google_founder_salt_v1");
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: toAb(fixedSalt), iterations: 100_000, hash: "SHA-256" },
+    km,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+export async function encryptGoogleVaultEnvelope(identity: AweIdentity, userUid: string): Promise<EncryptedVaultEnvelope> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKeyFromGoogleUid(userUid);
+  const payload = JSON.stringify({
+    v: 1,
+    aweId: identity.aweId,
+    uid: RESERVED_FOUNDER_UID,
+    alias: identity.alias,
+    bio: identity.bio,
+    algorithm: identity.algorithm,
+    publicKeyJwk: identity.publicKeyJwk,
+    privateKeyJwk: identity.privateKeyJwk,
+    fingerprint: identity.fingerprint,
+    createdAt: identity.createdAt
+  });
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv: toAb(iv) }, key, toAb(enc.encode(payload)));
+  return {
+    alg: "AES-256-GCM",
+    kdf: "PBKDF2-SHA256",
+    iterations: 100_000,
+    salt: bytesToB64(enc.encode("awenet_google_founder_salt_v1")),
+    iv: bytesToB64(iv),
+    ciphertext: bytesToB64(new Uint8Array(encrypted))
+  };
+}
+
+export async function decryptGoogleVaultEnvelope(
+  envelope: EncryptedVaultEnvelope,
+  userUid: string
+): Promise<AweIdentity & { uid: string }> {
+  const iv = b64ToBytes(envelope.iv);
+  const cipher = b64ToBytes(envelope.ciphertext);
+  const key = await deriveKeyFromGoogleUid(userUid);
+  const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: toAb(iv) }, key, toAb(cipher));
+  const parsed = JSON.parse(dec.decode(plainBuf)) as {
+    aweId: string;
+    uid?: string;
+    alias: string;
+    bio?: string;
+    algorithm: KeyAlgorithm;
+    publicKeyJwk: JsonWebKey;
+    privateKeyJwk: JsonWebKey;
+    fingerprint: string;
+    createdAt: number;
+  };
+  return {
+    aweId: parsed.aweId,
+    uid: RESERVED_FOUNDER_UID,
+    alias: parsed.alias || "Founder",
+    bio: parsed.bio || "",
+    algorithm: parsed.algorithm === "Ed25519" ? "Ed25519" : "ECDSA-P256",
+    publicKeyJwk: parsed.publicKeyJwk,
+    privateKeyJwk: parsed.privateKeyJwk,
+    fingerprint: parsed.fingerprint,
+    createdAt: parsed.createdAt,
+    isFounderProfile: true,
+    devices: []
+  };
+}
+
+export async function restoreFounderAccountWithGoogleOnly(
+  user: User
+): Promise<(AweIdentity & { uid: string }) | null> {
+  if (!user || !user.email) return null;
+  if (!user.emailVerified || user.email.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL) {
+    throw new Error(`Only verified Founder (${BOOTSTRAP_ADMIN_EMAIL}) can restore Admin ${RESERVED_FOUNDER_UID}.`);
+  }
+  const { db } = ensureFirebase();
+  const acctRef = doc(db, "admin_accounts", RESERVED_FOUNDER_UID);
+  let snap;
+  try {
+    snap = await getDoc(acctRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `admin_accounts/${RESERVED_FOUNDER_UID}`);
+    return null;
+  }
+  if (!snap.exists()) return null;
+  const data = snap.data() as {
+    googleVault?: EncryptedVaultEnvelope;
+    founderUid?: string;
+    alias?: string;
+    bio?: string;
+  };
+  if (data.googleVault) {
+    try {
+      const restored = await decryptGoogleVaultEnvelope(data.googleVault, user.uid);
+      return {
+        ...restored,
+        uid: RESERVED_FOUNDER_UID,
+        alias: data.alias || restored.alias,
+        bio: data.bio ?? restored.bio
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 

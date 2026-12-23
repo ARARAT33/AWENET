@@ -24,6 +24,7 @@ import { apiRequest } from "../../core/api";
 import { shortId } from "../../core/crypto";
 import { usePWAInstall } from "../../hooks/usePWAInstall";
 import { PWAInstallButton } from "../PWAInstallButton";
+import { AwenetAnimatedLogo } from "../AwenetAnimatedLogo";
 
 interface ProbeResult {
   url: string;
@@ -370,9 +371,12 @@ export function BrowserModule() {
 
       {/* Calm centered wordmark matching screenshot aesthetic */}
       <div className="w-full space-y-6 text-center">
-        <h1 className="font-display text-5xl font-bold tracking-tight text-[#DFC07A] sm:text-6xl select-none">
-          AWENET <span className="text-[0.42em] align-middle font-mono tracking-[0.18em] text-[#DFC07A]">NET</span>
-        </h1>
+        <div className="flex flex-col items-center justify-center gap-3">
+          <AwenetAnimatedLogo size="lg" />
+          <h1 className="font-display text-5xl font-bold tracking-tight text-[#DFC07A] sm:text-6xl select-none">
+            AWENET <span className="text-[0.42em] align-middle font-mono tracking-[0.18em] text-[#DFC07A]">NET</span>
+          </h1>
+        </div>
 
         {/* Clean airy white rounded-full search bar with + on left and action button on right */}
         <form

@@ -29,6 +29,7 @@ import {
 import { evaluatePasscodeStrength, RESERVED_FOUNDER_UID } from "../../core/localAccountVault";
 import { PWAInstallButton } from "../PWAInstallButton";
 import { usePWAInstall } from "../../hooks/usePWAInstall";
+import { UserComplaintsPanel } from "../complaints/UserComplaintsPanel";
 
 function base64UrlEncode(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -792,6 +793,10 @@ export function AweIdModule() {
           />
         )}
       </form>
+
+      <div id="aw-complaints-section">
+        <UserComplaintsPanel />
+      </div>
     </div>
   );
 }

@@ -276,63 +276,190 @@ export async function buildNetsklKeyfile(identity: AweIdentity, secretPassphrase
   );
 }
 
+export function normalizeKeyfileContent(fileContent: string): { rawJson: string; parsed: Record<string, unknown> } | null {
+  if (!fileContent || typeof fileContent !== "string") return null;
+  const clean = fileContent.replace(/^\uFEFF/, "").trim();
+  if (!clean) return null;
+
+  try {
+    const obj = JSON.parse(clean) as Record<string, unknown>;
+    if (obj && typeof obj === "object") {
+      return { rawJson: clean, parsed: obj };
+    }
+  } catch {
+    // not direct json
+  }
+
+  // Try base64 decoding
+  try {
+    const decoded = atob(clean);
+    if (decoded && (decoded.trim().startsWith("{") || decoded.trim().startsWith("["))) {
+      const obj = JSON.parse(decoded.trim()) as Record<string, unknown>;
+      if (obj && typeof obj === "object") {
+        return { rawJson: decoded.trim(), parsed: obj };
+      }
+    }
+  } catch {
+    // not base64
+  }
+
+  return null;
+}
+
 export function inspectKeyfile(fileContent: string): {
-  kind: "netskl" | "vault" | "plain" | "invalid";
+  kind: "netskl" | "vault" | "plain" | "netpack" | "invalid";
   aweId?: string;
   algorithm?: string;
   encrypted: boolean;
+  unwrappedJson?: string;
 } {
-  try {
-    const parsed = JSON.parse(fileContent) as Record<string, unknown>;
-    if (parsed.format === "AWENET-NETSKL-V1" && parsed.salt && parsed.iv && parsed.payload) {
-      return {
-        kind: "netskl",
-        aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
-        algorithm: typeof parsed.algorithm === "string" ? parsed.algorithm : undefined,
-        encrypted: true
-      };
-    }
-    if (parsed.format === "awenet-encrypted-identity-v1" && parsed.salt && parsed.iv && parsed.ciphertext) {
-      return {
-        kind: "vault",
-        aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
-        encrypted: true
-      };
-    }
-    if (parsed.aweId && parsed.publicKeyJwk && parsed.privateKeyJwk) {
-      return {
-        kind: "plain",
-        aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
-        algorithm: typeof parsed.algorithm === "string" ? parsed.algorithm : undefined,
-        encrypted: false
-      };
-    }
-    return { kind: "invalid", encrypted: false };
-  } catch {
+  if (!fileContent || typeof fileContent !== "string") {
     return { kind: "invalid", encrypted: false };
   }
+  const clean = fileContent.replace(/^\uFEFF/, "").trim();
+  if (clean.startsWith("NETER1:")) {
+    return { kind: "netpack", encrypted: true };
+  }
+
+  const normalized = normalizeKeyfileContent(clean);
+  if (!normalized) {
+    return { kind: "invalid", encrypted: false };
+  }
+
+  let parsed = normalized.parsed;
+  let rawJson = normalized.rawJson;
+
+  // Unwrap wrapper object if wrapped in { identity }, { keypair }, { account }, { vault }, or { data }
+  if (parsed.identity && typeof parsed.identity === "object" && !Array.isArray(parsed.identity)) {
+    parsed = parsed.identity as Record<string, unknown>;
+    rawJson = JSON.stringify(parsed);
+  } else if (parsed.keypair && typeof parsed.keypair === "object" && !Array.isArray(parsed.keypair)) {
+    parsed = parsed.keypair as Record<string, unknown>;
+    rawJson = JSON.stringify(parsed);
+  } else if (parsed.account && typeof parsed.account === "object" && !Array.isArray(parsed.account)) {
+    parsed = parsed.account as Record<string, unknown>;
+    rawJson = JSON.stringify(parsed);
+  } else if (parsed.vault && typeof parsed.vault === "object" && !Array.isArray(parsed.vault)) {
+    parsed = parsed.vault as Record<string, unknown>;
+    rawJson = JSON.stringify(parsed);
+  }
+
+  if (
+    parsed.format === "awenet-net-portable-v1" ||
+    parsed.neterBundle === true ||
+    (parsed.bundleVersion && parsed.account)
+  ) {
+    return {
+      kind: "netpack",
+      aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
+      encrypted: true,
+      unwrappedJson: rawJson
+    };
+  }
+
+  if (
+    (parsed.format === "AWENET-NETSKL-V1" || parsed.cipher?.toString().includes("PBKDF2")) &&
+    parsed.salt &&
+    parsed.iv &&
+    (parsed.payload || parsed.ciphertext)
+  ) {
+    return {
+      kind: "netskl",
+      aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
+      algorithm: typeof parsed.algorithm === "string" ? parsed.algorithm : undefined,
+      encrypted: true,
+      unwrappedJson: rawJson
+    };
+  }
+
+  if (parsed.format === "awenet-encrypted-identity-v1" && parsed.salt && parsed.iv && parsed.ciphertext) {
+    return {
+      kind: "vault",
+      aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
+      encrypted: true,
+      unwrappedJson: rawJson
+    };
+  }
+
+  if (parsed.salt && parsed.iv && (parsed.ciphertext || parsed.payload)) {
+    return {
+      kind: parsed.payload ? "netskl" : "vault",
+      aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
+      encrypted: true,
+      unwrappedJson: rawJson
+    };
+  }
+
+  const pubJwk = (parsed.publicKeyJwk || parsed.public_key_jwk || parsed.publicKey) as JsonWebKey | undefined;
+  const privJwk = (parsed.privateKeyJwk || parsed.private_key_jwk || parsed.privateKey || parsed.secretKeyJwk) as JsonWebKey | undefined;
+  if (pubJwk && privJwk) {
+    return {
+      kind: "plain",
+      aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
+      algorithm: typeof parsed.algorithm === "string" ? parsed.algorithm : (pubJwk.crv === "Ed25519" ? "Ed25519" : "ECDSA-P256"),
+      encrypted: false,
+      unwrappedJson: rawJson
+    };
+  }
+
+  if (parsed.aweId && (parsed.publicKeyJwk || parsed.privateKeyJwk)) {
+    return {
+      kind: "plain",
+      aweId: typeof parsed.aweId === "string" ? parsed.aweId : undefined,
+      algorithm: typeof parsed.algorithm === "string" ? parsed.algorithm : undefined,
+      encrypted: false,
+      unwrappedJson: rawJson
+    };
+  }
+
+  return { kind: "invalid", encrypted: false };
 }
 
 export async function parseNetsklKeyfile(fileContent: string, secretPassphrase: string): Promise<AweIdentity> {
   const info = inspectKeyfile(fileContent);
   if (info.kind === "invalid") {
-    throw new Error("This file is not a valid AWENET .netskl or JSON keyfile.");
+    throw new Error("This file is not a valid AWENET .netskl, .netpack, or JSON keyfile.");
   }
+  const contentToUse = info.unwrappedJson || fileContent.replace(/^\uFEFF/, "").trim();
+
   if (info.kind === "plain") {
-    return decryptVault(fileContent, "");
+    const raw = JSON.parse(contentToUse) as Record<string, unknown>;
+    const pub = (raw.publicKeyJwk || raw.public_key_jwk || raw.publicKey) as JsonWebKey;
+    const priv = (raw.privateKeyJwk || raw.private_key_jwk || raw.privateKey || raw.secretKeyJwk) as JsonWebKey;
+    const canonical = JSON.stringify(sortJwkKeys(pub));
+    const fullHash = await sha256Hex(canonical);
+    const computedAweId = `awe_${fullHash.slice(0, 24)}`;
+    const computedFingerprint = fullHash.slice(0, 16).match(/.{1,4}/g)?.join(":") ?? fullHash.slice(0, 16);
+
+    return {
+      aweId: typeof raw.aweId === "string" && raw.aweId ? raw.aweId : computedAweId,
+      algorithm: (raw.algorithm as KeyAlgorithm) || (pub.crv === "Ed25519" ? "Ed25519" : "ECDSA-P256"),
+      publicKeyJwk: pub,
+      privateKeyJwk: priv,
+      fingerprint: typeof raw.fingerprint === "string" && raw.fingerprint ? raw.fingerprint : computedFingerprint,
+      alias: typeof raw.alias === "string" && raw.alias ? raw.alias : "NETER",
+      bio: typeof raw.bio === "string" ? raw.bio : "",
+      createdAt: typeof raw.createdAt === "number" ? raw.createdAt : Date.now(),
+      isFounderProfile: Boolean(raw.isFounderProfile),
+      devices: []
+    };
   }
+
   if (!secretPassphrase.trim()) {
     throw new Error("Enter the secret passphrase used to encrypt this keyfile.");
   }
-  const parsed = JSON.parse(fileContent) as {
+
+  const parsed = JSON.parse(contentToUse) as {
     format?: string;
     salt?: string;
     iv?: string;
     payload?: string;
     ciphertext?: string;
   };
+
   try {
-    if (parsed.format === "AWENET-NETSKL-V1" && parsed.salt && parsed.iv && parsed.payload) {
+    const cipherPayload = parsed.payload || parsed.ciphertext;
+    if (parsed.salt && parsed.iv && cipherPayload) {
       const baseKey = await crypto.subtle.importKey("raw", toArrayBuffer(enc.encode(secretPassphrase)), "PBKDF2", false, [
         "deriveKey"
       ]);
@@ -346,11 +473,11 @@ export async function parseNetsklKeyfile(fileContent: string, secretPassphrase: 
       const plain = await crypto.subtle.decrypt(
         { name: "AES-GCM", iv: toArrayBuffer(fromBase64(parsed.iv)) },
         aesKey,
-        toArrayBuffer(fromBase64(parsed.payload))
+        toArrayBuffer(fromBase64(cipherPayload))
       );
       return JSON.parse(dec.decode(plain)) as AweIdentity;
     }
-    return await decryptVault(fileContent, secretPassphrase);
+    return await decryptVault(contentToUse, secretPassphrase);
   } catch {
     throw new Error("Wrong decryption secret for this keyfile. Double-check the passphrase and try again.");
   }

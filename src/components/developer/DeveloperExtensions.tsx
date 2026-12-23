@@ -701,7 +701,9 @@ interface FederationManifest {
   protocol: string;
   schemaVersion: number;
   pqcEnabled: boolean;
+  stunConfigured?: boolean;
   turnConfigured: boolean;
+  iceMode?: "turn_relay" | "stun_assisted" | "local_lan_only";
   peerDigest: string;
   counts: Record<string, number>;
 }
@@ -802,7 +804,16 @@ export function DevFederationPanel({ notify }: { notify: (msg: string) => void }
             <div>Node ID: <span className="font-mono text-[#ECF1F7]">{localNode.nodeId}</span></div>
             <div>Region: <span className="font-mono text-[#ECF1F7]">{localNode.region}</span></div>
             <div>PQC: <span className="font-mono text-[#4EC49F]">{localNode.pqcEnabled ? "FIPS 203/204/205" : "Off"}</span></div>
-            <div>TURN Relay: <span className="font-mono text-[#ECF1F7]">{localNode.turnConfigured ? "Configured" : "STUN only"}</span></div>
+            <div>
+              ICE / Relay:{" "}
+              <span className="font-mono text-[#ECF1F7]">
+                {localNode.turnConfigured
+                  ? "TURN Relay"
+                  : localNode.stunConfigured
+                  ? "AWENET STUN"
+                  : "LAN / Host only"}
+              </span>
+            </div>
           </div>
           <div className="font-mono text-[10px] text-[#7E92A8] break-all">
             Digest: {localNode.peerDigest}

@@ -1,48 +1,54 @@
-# Implementation Status / Իրականացման վիճակ
+# AWENET — Implementation Status / Իրականացման վիճակ
 
-Last updated: 2026-12-19. Latest implementation commit: `06b77d35d85da268ea9f1efdf084cbeac2d345c83e3016e2af46af1eede52308` (libp2p Ed25519 feature enabled).
+Last updated: 2026-12-23  
+Runtime verified: Node.js v22, Express 5, SQLite WAL (`node:sqlite`, **Schema v14**), React 19, Vite 6, TypeScript 5.7, `@noble/post-quantum` v0.8.0.
 
-A source module or build workflow existing does not mean its end-to-end feature works. The native API contract is documented in [NETWORK_API_CONTRACT.md](NETWORK_API_CONTRACT.md). Only explicitly implemented commands below may be called by the frontend.
+> **Engineering truth rule:** A UI screen, source module, or CI workflow does not prove end-to-end production readiness. Only items marked `implemented` below have working UI + API + SQLite persistence + passing automated tests in this environment.
 
-| Area | Current state | Required proof / Հաստատման պահանջ |
-|---|---|---|
-| React UI | Existing UI retained; Agent 1 owns frontend integration | UI regression, responsive and accessibility checks |
-| PWA | Manifest, app icon and Workbox service-worker integration added | Successful HTTPS deployment and install test on Android/iOS/desktop |
-| Tauri desktop | Desktop shell; startup now initializes local app database | Successful clean build and install/uninstall on each OS |
-| Build automation | GitHub Actions for web plus Windows/Linux/macOS desktop builds; `.github/workflows/native-rust.yml` adds Rust check/tests on all three OS families | Green Actions runs and downloadable artifacts |
-| Rust Core | Status command plus native Ed25519 identity commands and SQLite initialization | Clean Rust build and command-level tests |
-| Identity | Ed25519 keypair; private key stored in OS credential store; public metadata only exposed; bounded domain-separated peer challenge sign/verify primitives | Verify Windows Credential Manager, macOS Keychain, Linux Secret Service; persistence/restart and trust-pinning tests |
-| P2P | Initial libp2p TCP + Noise + Yamux transport, Identify/Ping, listener, local PeerId reporting, explicit PeerId dial and live peer list; no DHT/NAT/relay/reconnect | CI build and two-device LAN/internet tests |
-| DHT / NAT / relay | Not implemented | Multi-network NAT and relay tests |
-| Local Storage | Versioned SQLite database initializes at desktop startup; peer metadata, encrypted-envelope slots and file-transfer metadata schema | Migration, backup/restore, filesystem permission and data recovery tests; SQLCipher not enabled |
-| Messenger | Not implemented; no message API or encryption protocol | E2E private/group delivery and offline queue |
-| Voice/video | Not implemented | WebRTC and TURN fallback tests |
-| ONECOIN | Not implemented | Chain choice, audited contract, signing, testnet validation |
-| Resource market | Not implemented | Verifiable jobs, abuse prevention, accounting |
-| App Store | Not implemented | Signed packages, sandbox, permissions, update/rollback |
-| Admin | Not implemented | RBAC, audit trail, key isolation |
-| Updater | Not implemented | Signed update and rollback validation |
+## Reality Map (Module-by-Module)
 
-## Implemented native foundation
+| Area | Status | UI | API | Persistence | Real Native/WAN Integration | Test Proof |
+|---|---|---|---|---|---|---|
+| Package scripts & CI alignment | `implemented` | n/a | n/a | n/a | Aligned (`npm test` runs all 15 files) | `npm run typecheck && npm run lint && npm test` (`28/28` pass) |
+| Identity & AWE-ID Auth (Web/Node) | `implemented` | Yes | Yes | SQLite WAL + `.netskl` | Browser Web Crypto only (no OS keychain in web) | `tests/api.test.ts`, `tests/localAccountVault.test.ts`, `tests/securityAndPayments.test.ts` |
+| Auth Shield (TOTP 2FA, policies, panic lock) | `implemented` | Yes | Yes | SQLite WAL (AES-256-GCM secrets) | Server-side RFC 6238 | `tests/authShieldAndPlatforms.test.ts` |
+| Admin Anchor (Founder lock + optional Firebase) | `implemented` | Yes | Yes | SQLite + write-once disk seals + optional Firestore | **Firebase is strictly confined to Admin Anchor only** | `tests/adminAnchor.test.ts` |
+| WORKS Network Treasury Authority | `implemented` | Yes | Yes | SQLite + append-only ledger + proof table | Detached Ed25519 signature + optional `AWENET_PINNED_FOUNDER_PUBKEY_X` | `tests/worksTreasuryAuthority.test.ts` |
+| ONECOIN Local Ledger & Payments | `implemented` (local only) | Yes | Yes | SQLite append-only double-entry hash chain | **No external blockchain / audited contract** (`locally_verified` only) | `tests/api.test.ts`, `tests/securityAndPayments.test.ts` |
+| Messenger & Bots (Web/Node) | `partial` | Yes | Yes | SQLite WAL | Real WS delivery & server bot runtime; **no audited Signal/MLS E2E yet** | `tests/messengerAndDev.test.ts`, `tests/messengerBotsAndManager.test.ts` |
+| WebRTC Calls & Mesh ICE | `partial` | Yes | Yes (`/api/webrtc/ice-servers`) | Signaling only | **Zero external STUN defaults** (`local_lan_only` unless `AWENET_STUN_URL`/`TURN_URL` set); multi-network NAT/TURN unverified | `tests/cliAndFederation.test.ts` |
+| Multi-Server File Shards & Office | `implemented` (single host) | Yes | Yes | SQLite + disk shard dirs | Local multi-directory shard failover; **not cross-host distributed replication** | `tests/officeAndShards.test.ts` |
+| Node Groups, Sharing Splits & Backend Services | `implemented` (node-local) | Yes | Yes | SQLite WAL | Local Express dispatch (`/api/backend/:slug`) + CLI parity | `tests/networkFabricAndBackends.test.ts` |
+| Powerful API Hub & Telemetry | `implemented` | Yes | Yes | SQLite telemetry | HMAC webhooks + SSRF guard + batch/graph | `tests/networkFabricAndBackends.test.ts` |
+| Federation Sync (HTTP/HTTPS) | `partial` | Yes | Yes | SQLite peers | Two-server HTTP sync tested in-process; **no BFT consensus or WAN mesh** | `tests/cliAndFederation.test.ts` |
+| Browser Module | `partial` | Yes | Yes (probe) | SQLite bookmarks/sites | System WebView / external preview + AWENET site adapter (**not a custom browser engine**) | `tests/api.test.ts` |
+| PWA Packaging | `partial` | Yes | n/a | Workbox app-shell cache | Caches UI shell; does **not** make backend features fully offline | `npm run build` |
+| Tauri 2 Desktop & Native Rust Core | `blocked` / `unverified` | Bridge stub (`src/lib/tauri.ts`) | Commands declared in Rust | Rust SQLite init (source present) | `rustc`/`cargo` not installed in this container; no verified installer artifact | Source uncompiled here |
+| libp2p DHT / NAT Traversal / Relay | `planned` / `blocked` | No | No | No | Requires Rust toolchain + multi-host WAN testbed | Not tested |
+| App Store Sandboxed Runtime (WASM) | `planned` | Catalog UI | Metadata API | SQLite catalog | No Wasmtime execution sandbox or signed OS rollback | Metadata only |
+| External Blockchain / Real Money ONECOIN | `planned` | No | No | No | Chain selection, audited contracts, testnet/mainnet pending | Not implemented |
 
-- Initial P2P transport: libp2p TCP, Noise authenticated encryption, Yamux multiplexing, Identify and Ping. A dial requires an explicit /p2p/ PeerId and is listed only after a live transport connection. This is not DHT discovery, NAT traversal, relay, automatic reconnect or application-level messaging.
+## Important Architectural Distinctions
 
-- Tauri commands: identity_create, identity_public, get_core_status, network_start, network_status, peer_connect, peer_list.
-- Identity algorithm: Ed25519. Secret material stays in the OS credential store.
-- Internal challenge-proof helpers use a domain-separated signature transcript and bounded input. They are not a peer connection protocol or a trust decision.
-- SQLite schema initializes under Tauri's app data directory. WAL, foreign keys and secure-delete are enabled; Unix database file permissions are set to 0600. Startup refuses schema versions newer than the binary supports and runs `PRAGMA integrity_check` before marking storage ready.
-- Storage tests cover repeat initialization, schema version preservation on a newer-version refusal, SQLite integrity verification, peer foreign-key enforcement, and encrypted-envelope size/non-empty constraints.
-- SQLite currently stores metadata and has a slot for encrypted message envelopes; no plaintext-message API is implemented. The database itself is not SQLCipher-encrypted.
-- Frontend bridge remains unchanged pending Agent 1 coordination.
+- **Local SQLite ledger ≠ blockchain.** `ONECOIN` balances are enforced by an ACID double-entry hash-chained SQLite ledger (`locally_verified`). No external blockchain or BFT quorum exists.
+- **Standalone SQLite nodes ≠ consensus cluster.** Three Docker Compose containers run independent SQLite databases; there is no automatic leader election or distributed consensus.
+- **Transport TLS ≠ application-level E2E encryption.** Messenger messages currently rely on authenticated server storage/WS transport encryption; audited client-side E2E (Signal/MLS/X3DH) with device-to-device key ratchet is planned for Phase 2.
+- **PWA cache ≠ full offline ecosystem.** Workbox caches the UI shell, and selected actions queue locally; network services require reachable AWENET servers.
+- **Browser module ≠ browser engine.** External websites rely on system WebView / iframe preview and `.awe`/`.netx` rendering uses an internal site adapter.
+- **Zero external non-admin defaults.** Firebase is used exclusively for the optional Admin Anchor (`src/core/firebaseAdminAnchor.ts`). Hardcoded Google STUN servers (`stun.l.google.com`) and hardcoded preview hub URLs have been removed; WebRTC defaults to `local_lan_only` until the operator configures `AWENET_STUN_URL` or `TURN_URL` on AWENET's own servers. Note: `index.html` still contains optional Google Fonts `<link>` tags for web typography.
 
-## Verification status
+## Contradictions Resolved in Phase 0 (2026-12-23)
 
-The latest observed native Rust Actions runs failed during actions/checkout on all matrix operating systems, before Rust setup or cargo commands. The P2P source is therefore not yet build-verified. Frontend workflow success does not validate Rust. Unit tests were added for identity public metadata, peer challenge binding/bounds/malformed-input rejection, and SQLite schema initialization. Rust compilation and tests have NOT been run successfully in this session. Do not treat this as a verified build.
+1. **`package.json` vs CI:** `"test"` previously ran only `tests/api.test.ts` (1 of 15 files); now aligned with CI (`tsx --test --test-force-exit tests/*.test.ts`). Added `"typecheck": "tsc --noEmit"` and `"lint": "eslint firestore.rules"`.
+2. **External STUN leak:** Removed hardcoded `stun.l.google.com` defaults from `server/networkSync.ts`, `src/components/messenger/MessengerCallOverlay.tsx`, and `src/core/mesh.ts`. Added explicit `mode: "local_lan_only" | "stun_assisted" | "turn_relay"` reporting.
+3. **Hardcoded preview hub URL:** Removed default Cloud Run preview URL from `server/treasuryAuthority.ts`; `AWENET_CANONICAL_HUB_URL` is now operator-configured only.
+4. **Stale version in browser fallback:** Updated `src/lib/tauri.ts` browser preview version from `0.1.0` to `1.0.0`.
+5. **Stale status docs:** Replaced outdated 2026-12-19 stub-only status and 2026-12-21 Schema v10 count with the verified Schema v14 / 15-file / 28-test reality.
 
-## Release gate
+## Verification Proof (This Session)
 
-Do not call a release production-ready until a clean machine can install/update/uninstall it; claimed network features pass multi-device tests; security review covers keys, messaging, storage and package execution; wallet uses a selected chain and verified contracts; and failure/recovery/data-loss scenarios are tested.
-
-## Important distinction
-
-The current PWA can package and cache the user interface, but it does not yet provide decentralized networking, messaging, wallet transactions, or remote file storage. The native identity and local database are foundations, not a complete AWENET ecosystem. Desktop workflows are configured, but no successful installer artifact has been verified yet.
+- `npm run typecheck` (`tsc --noEmit`) — exit 0
+- `npm run lint` (`eslint firestore.rules`) — exit 0 (note: ESLint config currently covers `firestore.rules` only, not TypeScript sources)
+- `npm test` (`tsx --test --test-force-exit tests/*.test.ts`) — **28/28 passed** across 15 test files
+- `npm run build` — verified cleanly via applet build check
+- **Not verified in this container:** Rust/Tauri compilation (`cargo`), native desktop/Android installers, multi-device LAN/WAN WebRTC calls with real TURN relay, external hardware keystore/TPM, third-party security audit.

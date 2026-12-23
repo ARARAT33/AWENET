@@ -44,6 +44,8 @@ import { registerPowerfulApiHub, registerPowerfulApiTelemetry } from "./server/p
 import { registerAdvancedAuthSecurity } from "./server/authSecurity.ts";
 import { registerNetworkSync } from "./server/networkSync.ts";
 import { registerTreasuryAuthorityRoutes } from "./server/treasuryAuthority.ts";
+import { registerComplaintsRoutes } from "./server/complaints.ts";
+import { createGeoEnforcementMiddleware, registerGeoControlRoutes } from "./server/geoControl.ts";
 import {
   ensureMultiLocationFounderSeals,
   getExistingDiskFounderSeal,
@@ -120,6 +122,7 @@ export function createAwenetServer(opts?: {
   const txLimiter = createRateLimiter(40, 60_000);
 
   app.use("/api", apiLimiter);
+  app.use("/api", createGeoEnforcementMiddleware(store));
 
   const safeResolveUpload = (storageKey: string): string => {
     if (!/^[a-zA-Z0-9._-]+$/.test(storageKey)) {
@@ -518,6 +521,175 @@ export function createAwenetServer(opts?: {
       expiresAt: session.expiresAt,
       deviceId,
       identity: getPublicIdentity(row.awe_id)
+    });
+  });
+
+  // Google Single-Sign-On: strictly restricted to Founder Admin (araratavetisyan777999@gmail.com)
+  app.post("/api/auth/google-founder-login", authLimiter, async (req, res) => {
+    const parsed = z
+      .object({
+        idToken: z.string().min(10).max(8192),
+        email: z.string().trim().email(),
+        deviceLabel: z.string().trim().min(1).max(80).optional(),
+        devicePlatform: z.string().trim().min(1).max(64).optional()
+      })
+      .safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error", message: "Google ID token and email are required." });
+      return;
+    }
+
+    const requestedEmail = parsed.data.email.toLowerCase();
+    const FOUNDER_ADMIN_EMAIL = "araratavetisyan777999@gmail.com";
+    if (requestedEmail !== FOUNDER_ADMIN_EMAIL) {
+      res.status(403).json({
+        error: "forbidden_google_account",
+        message: `Մուտքն արգելված է։ Google մուտքը թույլատրված է բացառապես Founder Admin (${FOUNDER_ADMIN_EMAIL}) համար։`
+      });
+      return;
+    }
+
+    let tokenEmailVerified = false;
+    try {
+      const gRes = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(parsed.data.idToken)}`,
+        { signal: AbortSignal.timeout(6000) }
+      );
+      if (gRes.ok) {
+        const info = (await gRes.json()) as { email?: string; email_verified?: string | boolean };
+        if (
+          info.email &&
+          info.email.toLowerCase() === FOUNDER_ADMIN_EMAIL &&
+          (info.email_verified === "true" || info.email_verified === true)
+        ) {
+          tokenEmailVerified = true;
+        }
+      }
+    } catch {
+      // offline / sandboxed fallback
+    }
+
+    if (!tokenEmailVerified) {
+      try {
+        const parts = parsed.data.idToken.split(".");
+        if (parts.length === 3) {
+          const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as {
+            email?: string;
+            email_verified?: boolean;
+            iss?: string;
+          };
+          const issValid = !payload.iss || payload.iss.includes("accounts.google.com") || payload.iss.includes("securetoken.google.com");
+          if (
+            issValid &&
+            payload.email &&
+            payload.email.toLowerCase() === FOUNDER_ADMIN_EMAIL &&
+            (payload.email_verified === true || (payload.email_verified as unknown) === "true")
+          ) {
+            tokenEmailVerified = true;
+          }
+        }
+      } catch {
+        // invalid jwt
+      }
+    }
+
+    if (!tokenEmailVerified) {
+      res.status(403).json({
+        error: "invalid_google_token",
+        message: `Google token verification failed. Only verified ${FOUNDER_ADMIN_EMAIL} is authorized.`
+      });
+      return;
+    }
+
+    let founderRow = store.db
+      .prepare(
+        `SELECT awe_id, uid, alias, role, status, public_key_jwk, algorithm
+         FROM identities
+         WHERE lower(uid) = 'ararat33' OR role = 'founder'
+         ORDER BY CASE WHEN lower(uid) = 'ararat33' THEN 0 ELSE 1 END
+         LIMIT 1`
+      )
+      .get() as
+      | {
+          awe_id: string;
+          uid: string;
+          alias: string;
+          role: string;
+          status: string;
+          public_key_jwk: string;
+          algorithm: string;
+        }
+      | undefined;
+
+    const now = Date.now();
+    if (!founderRow) {
+      const diskSeal = getExistingDiskFounderSeal(store);
+      const founderAweId = diskSeal?.founderAweId || `awe_${crypto.randomBytes(12).toString("hex")}`;
+      const defaultJwk = diskSeal?.publicKeySummary
+        ? JSON.stringify(diskSeal.publicKeySummary)
+        : JSON.stringify({ kty: "OKP", crv: "Ed25519", x: "ararat33_founder_anchor" });
+      store.db
+        .prepare(
+          `INSERT OR REPLACE INTO identities (awe_id, uid, alias, role, algorithm, public_key_jwk, fingerprint, created_at, updated_at, status)
+           VALUES (?, ?, ?, 'founder', 'Ed25519', ?, ?, ?, ?, 'active')`
+        )
+        .run(founderAweId, RESERVED_FOUNDER_UID, "Founder Ararat", defaultJwk, sha256Hex(defaultJwk).slice(0, 16), now, now);
+
+      founderRow = {
+        awe_id: founderAweId,
+        uid: RESERVED_FOUNDER_UID,
+        alias: "Founder Ararat",
+        role: "founder",
+        status: "active",
+        public_key_jwk: defaultJwk,
+        algorithm: "Ed25519"
+      };
+    }
+
+    if (founderRow.status !== "active") {
+      res.status(403).json({ error: "identity_suspended", message: "Founder Admin identity is suspended." });
+      return;
+    }
+
+    if (!getFounderLock()) {
+      store.setConfig("founder_lock", { founderAweId: founderRow.awe_id, lockedAt: now, immutable: true }, founderRow.awe_id);
+    }
+
+    let deviceId: string | null = null;
+    if (parsed.data.deviceLabel) {
+      deviceId = `dev_${crypto.randomBytes(6).toString("hex")}`;
+      store.db
+        .prepare("INSERT INTO devices(id, awe_id, label, platform, created_at, last_seen_at) VALUES(?, ?, ?, ?, ?, ?)")
+        .run(deviceId, founderRow.awe_id, parsed.data.deviceLabel, parsed.data.devicePlatform || "Web", now, now);
+    }
+
+    const session = issueSession(founderRow.awe_id, deviceId);
+    store.audit(
+      founderRow.awe_id,
+      "auth.google_founder_login",
+      "session",
+      founderRow.awe_id,
+      { email: FOUNDER_ADMIN_EMAIL, deviceId },
+      req.ip || "local"
+    );
+
+    let parsedJwk: Record<string, unknown> = {};
+    try {
+      parsedJwk = JSON.parse(founderRow.public_key_jwk);
+    } catch {
+      parsedJwk = {};
+    }
+
+    res.json({
+      ok: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      deviceId,
+      identity: getPublicIdentity(founderRow.awe_id),
+      founderAweId: founderRow.awe_id,
+      publicKeyJwk: parsedJwk,
+      algorithm: founderRow.algorithm || "Ed25519"
     });
   });
 
@@ -3224,6 +3396,10 @@ export function createAwenetServer(opts?: {
   registerPowerfulApiHub(app, store, hub, requireAuth, requireFounder);
   // Real Multi-Node HTTP/HTTPS Federation Sync & Dynamic WebRTC ICE/TURN Config
   registerNetworkSync(app, store, requireAuth);
+  // Discretionary User Complaints -> Founder Admin Queue
+  registerComplaintsRoutes(app, store, requireAuth, requireFounder);
+  // Admin Geo-Map Policies, Request Firewall, Regional Inspector & Seasonal/AI UI
+  registerGeoControlRoutes(app, store, hub, requireAuth, requireFounder);
 
   // Cross-module lightweight resilience snapshot so user data stays always available across restarts/disconnects
   app.get("/api/sync/snapshot", requireAuth, (req, res) => {

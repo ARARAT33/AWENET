@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
+  Ban,
   BookOpen,
   Briefcase,
   Check,
@@ -10,8 +11,8 @@ import {
   Copy,
   Cpu,
   CreditCard,
+  Crown,
   Download,
-  Droplets,
   Eye,
   EyeOff,
   Fingerprint,
@@ -24,14 +25,17 @@ import {
   Megaphone,
   Menu,
   MessageCircle,
+  MessageSquareWarning,
   Moon,
   Network,
+  Palette,
   RefreshCw,
   Search,
   Shield,
   ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
+  Sparkles,
   Store,
   Sun,
   UserCircle2,
@@ -42,8 +46,12 @@ import {
 } from "lucide-react";
 import { useAwenet } from "../context/AwenetContext";
 import { shortId, triggerFileDownload } from "../core/crypto";
+import { renderInterpolatedShellHtml } from "../core/customUiEngine";
 import { OfflineIndicator, PWAInstallButton } from "./PWAInstallButton";
+import { AtmosphereCanvas } from "./AtmosphereCanvas";
 import { SurfaceModeSwitch } from "./SurfaceModeSwitch";
+import { AwenetAnimatedLogo } from "./AwenetAnimatedLogo";
+import { UiStudioModal } from "./UiStudioModal";
 import type { ModuleId } from "../types/awenet";
 
 export interface NavItem {
@@ -112,13 +120,17 @@ export function Shell({ children }: { children: React.ReactNode }) {
     balance,
     theme,
     toggleTheme,
-    surfaceStyle,
-    toggleSurfaceStyle,
     lastNetsklBackup,
-    clearLastNetsklBackup
+    clearLastNetsklBackup,
+    customUi,
+    activeGeoPolicy,
+    geoPreviewCode,
+    setGeoPreviewCode,
+    refreshGeoPolicy
   } = useAwenet();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [uiStudioOpen, setUiStudioOpen] = useState(false);
   const [jumpQuery, setJumpQuery] = useState("");
   const [copiedSecret, setCopiedSecret] = useState(false);
   const [unlockPasscode, setUnlockPasscode] = useState("");
@@ -130,14 +142,23 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   const totalUnread = channels.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
   const canSeeAdminUi = Boolean(adminStatus?.isFounder && !networkOffline && !lockIntegrityError);
-  const visibleEverydayNav = EVERYDAY_NAV;
-  const visibleAdvancedNav = ADVANCED_NAV.map(item =>
-    item.id === "governance" && !canSeeAdminUi
-      ? { ...item, label: "Governance", summary: "Network economy, rules & proposals" }
-      : item
-  );
+  const hiddenSet = customUi.enabled ? new Set(customUi.hiddenModules) : new Set<ModuleId>();
+  const labelFor = (item: NavItem) =>
+    customUi.enabled && customUi.customLabels[item.id] ? customUi.customLabels[item.id]! : item.label;
+
+  const visibleEverydayNav = EVERYDAY_NAV.filter(item => !hiddenSet.has(item.id)).map(item => ({
+    ...item,
+    label: labelFor(item)
+  }));
+  const visibleAdvancedNav = ADVANCED_NAV.filter(item => !hiddenSet.has(item.id)).map(item => {
+    const base =
+      item.id === "governance" && !canSeeAdminUi
+        ? { ...item, label: "Governance", summary: "Network economy, rules & proposals" }
+        : item;
+    return { ...base, label: customUi.enabled && customUi.customLabels[item.id] ? customUi.customLabels[item.id]! : base.label };
+  });
   const showTools = advancedMode;
-  const allVisibleNav = [...EVERYDAY_NAV, ...visibleAdvancedNav];
+  const allVisibleNav = [...visibleEverydayNav, ...visibleAdvancedNav];
   const mobileTabs = MOBILE_TABS;
 
   useEffect(() => {
@@ -185,41 +206,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
           onClick={() => selectNav("browser")}
           className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
         >
-          <img
-            src="/awenet.svg"
-            alt="AWENET"
-            referrerPolicy="no-referrer"
-            className="h-8 w-8 rounded-lg border border-[#28384D]"
+          <AwenetAnimatedLogo
+            size="sm"
+            showWordmark
+            brandTitle={customUi.enabled ? customUi.customBrandTitle : "AWENET"}
           />
-          <span className="flex items-center gap-1.5">
-            <span className="font-display text-base font-bold tracking-[0.14em] text-[#F3F7FC]">AWENET</span>
-            <span className="rounded bg-[#DFC07A]/15 border border-[#DFC07A]/35 px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wider text-[#DFC07A]">NET</span>
-          </span>
         </button>
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={toggleSurfaceStyle}
-            title={surfaceStyle === "liquid" ? "Switch to solid UI" : "Switch to liquid glass UI"}
-            aria-label="Toggle liquid glass surface"
-            className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-colors shrink-0 ${
-              surfaceStyle === "liquid"
-                ? "border-[#4EC49F]/50 bg-[#4EC49F]/15 text-[#4EC49F]"
-                : "border-[#223042] text-[#8FA2B7] hover:text-[#DFC07A]"
-            }`}
-          >
-            <Droplets className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={toggleTheme}
-            title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-            aria-label="Toggle theme"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[#223042] text-[#8FA2B7] hover:text-[#DFC07A] transition-colors shrink-0"
-          >
-            {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-          </button>
-        </div>
       </div>
 
       <div className="flex-1 space-y-5 overflow-y-auto pr-0.5">
@@ -349,17 +341,34 @@ export function Shell({ children }: { children: React.ReactNode }) {
   );
 
   const isMessenger = activeModule === "messenger";
+  const isCustomShell = customUi.enabled && customUi.layoutMode === "custom-code";
+  const isTopDock = customUi.enabled && customUi.layoutMode === "top-dock";
+  const isFocusMode = customUi.enabled && customUi.layoutMode === "focus";
+  const hideSidebar = isCustomShell || isTopDock || isFocusMode;
+  const geoEff = activeGeoPolicy?.effective;
+  const geoGreeting = geoEff?.uiTheme?.greeting || "";
+  const geoBadge = geoEff?.privileges?.badgeLabel || "";
+
+  const handleCustomShellClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = (e.target as HTMLElement)?.closest?.("[data-aw-nav]");
+    if (!target) return;
+    const mod = target.getAttribute("data-aw-nav") as ModuleId | null;
+    if (mod) selectNav(mod);
+  };
 
   return (
-    <div className="relative flex min-h-screen w-full bg-[#0A0F16] text-[#ECF1F7]">
+    <div className="aw-custom-ui-root relative flex min-h-screen w-full bg-[#0A0F16] text-[#ECF1F7]">
       <div className="aw-liquid-backdrop" aria-hidden="true">
         <div className="aw-liquid-orb aw-liquid-orb-1" />
         <div className="aw-liquid-orb aw-liquid-orb-2" />
         <div className="aw-liquid-orb aw-liquid-orb-3" />
       </div>
-      <aside className="relative z-10 hidden w-[240px] shrink-0 border-r border-[#182433] lg:block sticky top-0 h-screen">
-        {renderSidebarContent()}
-      </aside>
+      <AtmosphereCanvas />
+      {!hideSidebar && (
+        <aside className="relative z-10 hidden w-[240px] shrink-0 border-r border-[#182433] lg:block sticky top-0 h-screen">
+          {renderSidebarContent()}
+        </aside>
+      )}
 
       <AnimatePresence>
         {drawerOpen && (
@@ -393,40 +402,99 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </AnimatePresence>
 
       <div className="relative z-10 flex min-w-0 flex-1 flex-col overflow-x-hidden">
-        {!isMessenger && (
-          <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-[#182433] bg-[#0A0F16]/90 px-4 backdrop-blur-md lg:px-7">
-            <div className="flex items-center gap-3 min-w-0">
+        {isCustomShell ? (
+          <div className="relative z-30">
+            <div
+              onClick={handleCustomShellClick}
+              dangerouslySetInnerHTML={{
+                __html: renderInterpolatedShellHtml(customUi.customShellHtml, {
+                  brand: customUi.customBrandTitle || "AWENET",
+                  alias: identity?.alias || "NETER",
+                  uid: identity?.uid || shortId(identity?.aweId || "", 6, 4),
+                  balance: balance.toFixed(1),
+                  activeModule
+                })
+              }}
+            />
+            <div className="mx-4 mt-2 flex justify-end gap-2">
               <button
                 type="button"
-                aria-label="Open menu"
-                onClick={() => setDrawerOpen(true)}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#223042] text-[#A7B7C8] hover:text-[#ECF1F7] lg:hidden shrink-0"
+                onClick={() => setUiStudioOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#DFC07A]/45 bg-[#111924] px-2.5 py-1 text-[11px] font-semibold text-[#DFC07A]"
               >
-                <Menu className="h-4 w-4" />
+                <Code2 className="h-3 w-3" /> Edit My Custom UI
               </button>
-              <span className="font-display text-sm font-semibold text-[#F3F7FC] truncate">{currentNav.label}</span>
             </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              {canSeeAdminUi && (
+          </div>
+        ) : (
+          !isMessenger && (
+            <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-[#182433] bg-[#0A0F16]/90 px-3 sm:px-4 backdrop-blur-md lg:px-7">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <button
                   type="button"
-                  onClick={() => selectNav("governance")}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[#DFC07A]/40 bg-[#111924] px-3 py-1.5 text-xs font-medium text-[#DFC07A] hover:bg-[#192434] transition-colors whitespace-nowrap"
+                  aria-label="Open menu"
+                  onClick={() => setDrawerOpen(true)}
+                  className={`inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#223042] text-[#A7B7C8] hover:text-[#ECF1F7] shrink-0 ${hideSidebar ? "" : "lg:hidden"}`}
                 >
-                  <Shield className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Admin</span>
+                  <Menu className="h-4 w-4" />
                 </button>
-              )}
-              <div className="hidden sm:block">
-                <SurfaceModeSwitch compact />
+                <span className="font-display text-sm font-semibold text-[#F3F7FC] truncate">{currentNav.label}</span>
+                {geoBadge && (
+                  <span className="hidden md:inline-flex items-center gap-1 rounded-full border border-[#DFC07A]/40 bg-[#DFC07A]/12 px-2.5 py-0.5 text-[10.5px] font-semibold text-[#DFC07A]">
+                    <Crown className="h-3 w-3" /> {geoBadge}
+                  </span>
+                )}
               </div>
+
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                {geoPreviewCode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGeoPreviewCode(null);
+                      void refreshGeoPolicy("");
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#4EC49F]/50 bg-[#4EC49F]/15 px-2 py-1 text-[11px] font-semibold text-[#4EC49F]"
+                  >
+                    <Eye className="h-3 w-3" /> Geo: {geoPreviewCode} ✕
+                  </button>
+                )}
+                <SurfaceModeSwitch compact onOpenUiStudio={() => setUiStudioOpen(true)} />
+                <button
+                  type="button"
+                  onClick={() => setUiStudioOpen(true)}
+                  title="Customize my UI & code (local only)"
+                  className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-[#223042] bg-[#111924] px-2.5 py-1.5 text-xs font-medium text-[#9EB0C3] hover:border-[#DFC07A]/50 hover:text-[#DFC07A] whitespace-nowrap"
+                >
+                  <Palette className="h-3.5 w-3.5" />
+                  <span>UI Studio</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectNav("aweid")}
+                  title="Submit complaint to Founder Admin"
+                  className="hidden md:inline-flex items-center gap-1 rounded-lg border border-[#223042] bg-[#111924] px-2.5 py-1.5 text-xs font-medium text-[#9EB0C3] hover:border-[#DFC07A]/50 hover:text-[#DFC07A] whitespace-nowrap"
+                >
+                  <MessageSquareWarning className="h-3.5 w-3.5" />
+                  <span>Complaint</span>
+                </button>
+                {canSeeAdminUi && (
+                  <button
+                    type="button"
+                    onClick={() => selectNav("governance")}
+                    aria-label="Open Admin Dash"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[#DFC07A]/40 bg-[#111924] px-2.5 sm:px-3 py-1.5 text-xs font-medium text-[#DFC07A] hover:bg-[#192434] transition-colors whitespace-nowrap"
+                  >
+                    <Shield className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Admin</span>
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={lockApp}
                 title="Lock screen"
                 aria-label="Lock screen"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#223042] bg-[#111924] text-[#8FA2B7] hover:text-[#DFC07A] transition-colors"
+                className="hidden sm:inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#223042] bg-[#111924] text-[#8FA2B7] hover:text-[#DFC07A] transition-colors"
               >
                 <Lock className="h-3.5 w-3.5" />
               </button>
@@ -450,11 +518,72 @@ export function Shell({ children }: { children: React.ReactNode }) {
                 <span>Quick jump</span>
                 <span className="ml-1 font-mono text-[10px] text-[#6B8098]">⌘K</span>
               </button>
-              <div className="lg:hidden">
+              <div className="hidden sm:block lg:hidden">
                 <PWAInstallButton compact />
               </div>
             </div>
           </header>
+          )
+        )}
+
+        {/* Top-Dock Custom Layout Bar */}
+        {isTopDock && !isMessenger && (
+          <div className="flex items-center gap-1.5 overflow-x-auto border-b border-[#182433] bg-[#0D141D]/85 px-4 py-2">
+            {allVisibleNav.map(item => {
+              const Icon = item.icon;
+              const active = activeModule === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => selectNav(item.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                    active ? "bg-[#192434] text-[#DFC07A]" : "text-[#9EB0C3] hover:text-[#ECF1F7]"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Personal Local Banner (only visible to this user) */}
+        {customUi.enabled && customUi.customBannerText && !isMessenger && (
+          <div className="mx-4 mt-3 flex items-center gap-2 rounded-xl border border-[#4EC49F]/40 bg-[#111924] px-4 py-2 text-xs text-[#4EC49F] lg:mx-8">
+            <Sparkles className="h-3.5 w-3.5 shrink-0" />
+            <span>{customUi.customBannerText}</span>
+          </div>
+        )}
+
+        {/* Regional Seasonal / Holiday / VIP Ribbon set by Admin Geo-Map */}
+        {(geoGreeting || (geoEff && geoEff.privileges.feeDiscountPct > 0)) && !isMessenger && (
+          <div className="aw-geo-ribbon mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#DFC07A]/35 bg-[#111924] px-4 py-2 text-xs text-[#ECF1F7] lg:mx-8">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-3.5 w-3.5 text-[#DFC07A] shrink-0" />
+              <span>{geoGreeting || `Regional Policy Active: ${activeGeoPolicy?.countryCode}`}</span>
+            </div>
+            {geoEff && (geoEff.privileges.feeDiscountPct > 0 || geoEff.privileges.rewardMultiplier > 1) && (
+              <span className="font-mono text-[11px] font-semibold text-[#4EC49F]">
+                {geoEff.privileges.feeDiscountPct > 0 ? `${geoEff.privileges.feeDiscountPct}% Fee Discount` : ""}
+                {geoEff.privileges.feeDiscountPct > 0 && geoEff.privileges.rewardMultiplier > 1 ? " · " : ""}
+                {geoEff.privileges.rewardMultiplier > 1 ? `${geoEff.privileges.rewardMultiplier.toFixed(1)}x Rewards` : ""}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Regional Firewall Block Banner */}
+        {geoEff?.accessMode === "block_requests" && !isMessenger && (
+          <div className="mx-4 mt-3 flex items-center gap-2 rounded-xl border border-rose-500/45 bg-rose-500/12 px-4 py-2.5 text-xs text-rose-200 lg:mx-8">
+            <Ban className="h-4 w-4 shrink-0 text-rose-400" />
+            <span>
+              <strong>Region Blocked ({activeGeoPolicy?.matchedPolicyCode}):</strong>{" "}
+              {geoEff.restrictions.blockedNotice}
+              {canSeeAdminUi ? " (Founder Admin bypass active)" : ""}
+            </span>
+          </div>
         )}
 
         {/* Non-destructive Safe PWA Update Banner */}
@@ -865,6 +994,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </motion.div>
         )}
       </AnimatePresence>
+
+      <UiStudioModal open={uiStudioOpen} onClose={() => setUiStudioOpen(false)} />
     </div>
   );
 }

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const SCHEMA_VERSION = 14;
+const SCHEMA_VERSION = 16;
 
 export interface AwenetDatabase {
   db: DatabaseSync;
@@ -1831,6 +1831,53 @@ export function createDatabase(
       FOREIGN KEY(service_id) REFERENCES backend_services(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_backend_service_logs_svc ON backend_service_logs(service_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS user_complaints (
+      id TEXT PRIMARY KEY NOT NULL,
+      author_id TEXT NOT NULL,
+      author_alias TEXT NOT NULL,
+      author_uid TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL CHECK(category IN ('network', 'payments', 'abuse', 'bug', 'access', 'other')),
+      target_ref TEXT NOT NULL DEFAULT '' CHECK(length(target_ref) <= 160),
+      subject TEXT NOT NULL CHECK(length(subject) BETWEEN 3 AND 160),
+      body TEXT NOT NULL CHECK(length(body) BETWEEN 5 AND 4000),
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'under_review', 'resolved', 'declined')),
+      admin_note TEXT NOT NULL DEFAULT '' CHECK(length(admin_note) <= 1200),
+      resolution_guaranteed INTEGER NOT NULL DEFAULT 0 CHECK(resolution_guaranteed IN (0, 1)),
+      reviewed_by TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      reviewed_at INTEGER,
+      FOREIGN KEY(author_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_complaints_author ON user_complaints(author_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_user_complaints_status ON user_complaints(status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS geo_policies (
+      region_code TEXT PRIMARY KEY NOT NULL,
+      region_type TEXT NOT NULL CHECK(region_type IN ('global', 'continent', 'country')),
+      region_name TEXT NOT NULL,
+      continent_code TEXT NOT NULL,
+      access_mode TEXT NOT NULL DEFAULT 'allow' CHECK(access_mode IN ('allow', 'read_only', 'block_requests', 'privileged_vip')),
+      restrictions_json TEXT NOT NULL DEFAULT '{}',
+      privileges_json TEXT NOT NULL DEFAULT '{}',
+      ui_theme_json TEXT NOT NULL DEFAULT '{}',
+      updated_by TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS geo_request_logs (
+      id TEXT PRIMARY KEY NOT NULL,
+      country_code TEXT NOT NULL,
+      continent_code TEXT NOT NULL,
+      policy_code TEXT,
+      method TEXT NOT NULL,
+      path TEXT NOT NULL,
+      action_taken TEXT NOT NULL CHECK(action_taken IN ('allowed', 'blocked', 'restricted')),
+      actor_id TEXT NOT NULL DEFAULT 'anon',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_geo_logs_region ON geo_request_logs(country_code, created_at DESC);
   `);
 
   db.prepare(

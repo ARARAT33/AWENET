@@ -8,7 +8,9 @@
     "build": "tsc -b && vite build",
     "start": "node server.ts",
     "preview": "vite preview --host 0.0.0.0 --port 3000",
-    "test": "tsx --test tests/api.test.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint firestore.rules",
+    "test": "tsx --test --test-force-exit tests/*.test.ts",
     "cli": "tsx cli/awenet.ts",
     "tauri": "tauri"
   },

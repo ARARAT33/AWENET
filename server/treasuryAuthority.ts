@@ -23,13 +23,12 @@ function readFounderLock(store: AwenetDatabase): { founderAweId?: string } | nul
   }
 }
 
-export const DEFAULT_CANONICAL_AWENET_HUB =
-  "https://ais-pre-xthvaueufzdiw34rbb5hng-405440468201.europe-west2.run.app";
+export const DEFAULT_CANONICAL_AWENET_HUB = "";
 
 export const MAX_SIGNATURE_DRIFT_MS = 5 * 60_000;
 
 export function getCanonicalHubUrl(): string {
-  return (process.env.AWENET_CANONICAL_HUB_URL || DEFAULT_CANONICAL_AWENET_HUB).replace(/\/+$/, "");
+  return (process.env.AWENET_CANONICAL_HUB_URL || DEFAULT_CANONICAL_AWENET_HUB).trim().replace(/\/+$/, "");
 }
 
 export function buildWorksCreateTranscript(

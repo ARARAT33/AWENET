@@ -69,23 +69,42 @@ test("Live two-server HTTP federation sync, SSRF guard & dynamic WebRTC ICE conf
   const nodeB = await startTempServer("fed-b");
 
   try {
-    // 1. Dynamic ICE config without TURN
+    // 1. Dynamic ICE config without external STUN or TURN (strictly self-hosted default)
+    delete process.env.AWENET_STUN_URL;
     delete process.env.TURN_URL;
+    delete process.env.TURN_USERNAME;
+    delete process.env.TURN_CREDENTIAL;
     const iceDefaultRes = await fetch(`${nodeA.baseUrl}/api/webrtc/ice-servers`);
     assert.equal(iceDefaultRes.status, 200);
-    const iceDefault = (await iceDefaultRes.json()) as { iceServers: Array<{ urls: unknown }>; turnConfigured: boolean };
+    const iceDefault = (await iceDefaultRes.json()) as {
+      iceServers: Array<{ urls: unknown }>;
+      stunConfigured: boolean;
+      turnConfigured: boolean;
+      mode: string;
+    };
+    assert.equal(iceDefault.stunConfigured, false);
     assert.equal(iceDefault.turnConfigured, false);
-    assert.equal(iceDefault.iceServers.length, 1);
+    assert.equal(iceDefault.mode, "local_lan_only");
+    assert.equal(iceDefault.iceServers.length, 0);
 
-    // 2. Dynamic ICE config with TURN env vars
+    // 2. Dynamic ICE config with self-hosted AWENET_STUN_URL + TURN env vars
+    process.env.AWENET_STUN_URL = "stun:stun.node.awenet.local:3478";
     process.env.TURN_URL = "turn:relay.example.org:3478";
     process.env.TURN_USERNAME = "awenet_user";
     process.env.TURN_CREDENTIAL = "ephemeral_secret";
     const iceTurnRes = await fetch(`${nodeA.baseUrl}/api/webrtc/ice-servers`);
-    const iceTurn = (await iceTurnRes.json()) as { iceServers: Array<{ urls: unknown; username?: string }>; turnConfigured: boolean };
+    const iceTurn = (await iceTurnRes.json()) as {
+      iceServers: Array<{ urls: unknown; username?: string }>;
+      stunConfigured: boolean;
+      turnConfigured: boolean;
+      mode: string;
+    };
+    assert.equal(iceTurn.stunConfigured, true);
     assert.equal(iceTurn.turnConfigured, true);
+    assert.equal(iceTurn.mode, "turn_relay");
     assert.equal(iceTurn.iceServers.length, 2);
     assert.equal(iceTurn.iceServers[1].username, "awenet_user");
+    delete process.env.AWENET_STUN_URL;
 
     // 3. Register identity on Node A
     const auth = await registerUser(nodeA.baseUrl, "FedTester");
@@ -127,7 +146,7 @@ test("Live two-server HTTP federation sync, SSRF guard & dynamic WebRTC ICE conf
     };
     assert.equal(syncData.peer.status, "online");
     assert.ok(syncData.peer.latencyMs >= 0);
-    assert.equal(syncData.peer.schemaVersion, 14);
+    assert.equal(syncData.peer.schemaVersion, 16);
     assert.equal(syncData.schemaMatch, true);
     assert.equal(syncData.peer.peerDigest.length, 64);
 
@@ -148,7 +167,7 @@ test("Live two-server HTTP federation sync, SSRF guard & dynamic WebRTC ICE conf
 
     const fedInfo = JSON.parse(await runCli("federation", "info")) as { protocol: string; schemaVersion: number };
     assert.equal(fedInfo.protocol, "awenet-fed/1.0");
-    assert.equal(fedInfo.schemaVersion, 14);
+    assert.equal(fedInfo.schemaVersion, 16);
 
     const workflows = JSON.parse(await runCli("dev", "workflows")) as { workflows: Array<{ file: string; name: string }> };
     assert.ok(

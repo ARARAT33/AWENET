@@ -9,12 +9,11 @@ import {
   Fingerprint,
   KeyRound,
   Lock,
-  Moon,
   Shield,
   ShieldCheck,
-  Sun,
   Trash2,
-  Upload
+  Upload,
+  Users
 } from "lucide-react";
 import heroMeshImg from "../assets/images/awenet_hero_mesh_1797702336195.jpg";
 import { useAwenet } from "../context/AwenetContext";
@@ -29,6 +28,9 @@ import {
   subscribeAdminFirebaseAuth
 } from "../core/firebaseAdminAnchor";
 import { PWAInstallButton } from "./PWAInstallButton";
+import { AtmosphereCanvas } from "./AtmosphereCanvas";
+import { SurfaceModeSwitch } from "./SurfaceModeSwitch";
+import { AwenetAnimatedLogo } from "./AwenetAnimatedLogo";
 
 export function AuthGate() {
   const {
@@ -38,14 +40,13 @@ export function AuthGate() {
     lockIntegrityError,
     clearDeviceFounderSeal,
     retryNetwork,
-    theme,
-    toggleTheme,
     appearance,
     setActiveModule,
     registerWithNewKey,
     signInWithStoredKey,
     signInWithPasscode,
     signInWithBiometric,
+    signInFounderWithGoogle,
     restoreFounderFromFirebase,
     bootstrapNewFounderArarat33,
     localAccounts,
@@ -62,6 +63,11 @@ export function AuthGate() {
   const [netsklPass, setNetsklPass] = useState("");
   const [optPasscode, setOptPasscode] = useState("");
   const [showOptPass, setShowOptPass] = useState(false);
+
+  // Admin Portal state (3 independent 100% sufficient methods)
+  const [adminTab, setAdminTab] = useState<"google" | "passcode" | "keyfile">("google");
+  const [adminPasscode, setAdminPasscode] = useState("");
+  const [showAdminPasscode, setShowAdminPasscode] = useState(false);
 
   // Passcode login state
   const [pcIdentifier, setPcIdentifier] = useState(localKeypair?.alias || "");
@@ -296,59 +302,62 @@ export function AuthGate() {
   };
 
   return (
-    <div className="min-h-screen w-full bg-[#0A0F16] text-[#ECF1F7] flex items-center justify-center p-5 relative">
-      <div className="absolute right-5 top-5 flex flex-wrap items-center justify-end gap-2">
+    <div className="min-h-screen w-full bg-[#0A0F16] text-[#ECF1F7] flex items-center justify-center p-5 pt-20 sm:pt-5 relative overflow-x-hidden">
+      <div className="aw-liquid-backdrop" aria-hidden="true">
+        <div className="aw-liquid-orb aw-liquid-orb-1" />
+        <div className="aw-liquid-orb aw-liquid-orb-2" />
+        <div className="aw-liquid-orb aw-liquid-orb-3" />
+      </div>
+      <AtmosphereCanvas />
+
+      <div className="absolute right-5 top-5 z-20 flex flex-wrap items-center justify-end gap-2">
         <button
           type="button"
           onClick={() => {
-            setAdminIntent(true);
-            setMode(localKeypair ? "passcode" : "keyfile");
+            setAdminIntent(v => !v);
             setError("");
           }}
-          className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold transition-colors ${
+          className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
             adminIntent
               ? "border-[#DFC07A] bg-[#DFC07A] text-[#0B1017]"
               : "border-[#DFC07A]/50 bg-[#111924] text-[#DFC07A] hover:bg-[#192434]"
           }`}
         >
-          <Shield className="h-3.5 w-3.5" />
-          <span>Admin Login</span>
+          {adminIntent ? <Users className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
+          <span>{adminIntent ? "Sovereign User Mode" : "Admin Login"}</span>
         </button>
         <PWAInstallButton compact label="Install App" />
-        <button
-          type="button"
-          onClick={toggleTheme}
-          aria-label="Toggle theme"
-          className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#2A3A4F] bg-[#111924] px-3 text-xs font-medium text-[#A7B7C8] hover:text-[#DFC07A] transition-colors"
-        >
-          {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-          <span>{theme === "dark" ? "Light" : "Dark"}</span>
-        </button>
+        <SurfaceModeSwitch compact />
       </div>
 
-      <div className="grid w-full max-w-4xl grid-cols-1 overflow-hidden rounded-2xl border border-[#223042] bg-[#111924] lg:grid-cols-12 shadow-sm">
+      <div className="relative z-10 grid w-full max-w-4xl grid-cols-1 overflow-hidden rounded-2xl border border-[#223042] bg-[#111924] lg:grid-cols-12 shadow-xl">
         {/* Visual Side */}
-        <div className="relative min-h-[240px] bg-slate-950 lg:col-span-5 flex flex-col justify-between">
+        <div className="relative min-h-[240px] bg-slate-950 lg:col-span-5 flex flex-col justify-between overflow-hidden">
           <img
             src={heroMeshImg}
             alt="AWENET cryptographic mesh sculpture"
             referrerPolicy="no-referrer"
-            className="absolute inset-0 h-full w-full object-cover opacity-80"
+            className="aw-hero-kenburns absolute inset-0 h-full w-full object-cover opacity-80"
           />
           <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/45 to-black/15" />
           <div className="relative z-10 flex items-center gap-3 p-7">
-            <img src="/awenet.svg" alt="AWENET" referrerPolicy="no-referrer" className="h-9 w-9 rounded-lg border border-white/25" />
-            <span className="flex items-center gap-2">
-              <span className="font-display text-lg font-bold tracking-[0.14em] text-white">AWENET</span>
-              <span className="rounded bg-[#DFC07A]/20 border border-[#DFC07A]/40 px-1.5 py-0.5 font-mono text-[10px] font-bold tracking-wider text-[#DFC07A]">NET</span>
-            </span>
+            <AwenetAnimatedLogo
+              size="md"
+              showWordmark
+              wordmarkClassName="text-white"
+              badgeClassName="border-amber-200/45 bg-amber-300/15 text-[#F5D98B]"
+            />
           </div>
           <div className="relative z-10 p-7 space-y-2.5">
             <h1 className="font-display text-2xl font-bold leading-tight text-white">
-              AWENET NET — Sovereign Identity &amp; Portable Vault for Every NETER.
+              {adminIntent
+                ? `AWENET — Single-Admin Immutable Authority (${RESERVED_FOUNDER_UID})`
+                : "AWENET NET — Sovereign Identity & Portable Vault for Every NETER."}
             </h1>
             <p className="text-xs leading-relaxed text-white/80">
-              {appearance.tagline || "100% server-free NETER profiles, .netpack cross-device vaults, Passcode & Fingerprint unlock."}
+              {adminIntent
+                ? "Cryptographically sealed Founder Admin access via Google (1-Click), Passcode, or Keyfile."
+                : (appearance.tagline || "100% server-free NETER profiles, .netpack cross-device vaults, Passcode & Fingerprint unlock.")}
             </p>
             {publicAdmin && (
               <div className="inline-flex items-center gap-1.5 rounded-full bg-black/45 px-2.5 py-1 text-[11px] text-white/90 border border-white/15">
@@ -449,44 +458,83 @@ export function AuthGate() {
               </div>
             </div>
           )}
-          {adminIntent && (
-            <div className="rounded-xl border border-[#DFC07A]/40 bg-[#DFC07A]/10 px-3.5 py-3 text-xs text-[#DFC07A] space-y-2.5">
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-start gap-2">
-                  <Shield className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>
-                    {publicAdmin?.founderLocked || publicAdmin?.founderExists ? (
-                      <>
-                        <strong>Single-Admin Permanently Locked ({RESERVED_FOUNDER_UID}):</strong> Only the verified Founder has admin authority. Sign in with <span className="font-mono">{RESERVED_FOUNDER_UID}</span> Passcode, <span className="font-mono">.netskl</span> keyfile, or restore directly from Firestore below.
-                      </>
-                    ) : (
-                      <>
-                        <strong>Founder Admin ({RESERVED_FOUNDER_UID}):</strong> Verify Google below to create &amp; seal <span className="font-mono">{RESERVED_FOUNDER_UID}</span> in Firestore (or restore it if already saved).
-                      </>
-                    )}
-                  </span>
+          {adminIntent ? (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-2 border-b border-[#223042] pb-3">
+                <div>
+                  <div className="inline-flex items-center gap-1.5 rounded-full border border-[#DFC07A]/40 bg-[#DFC07A]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#DFC07A]">
+                    <Shield className="h-3 w-3" />
+                    Founder Admin Portal ({RESERVED_FOUNDER_UID})
+                  </div>
+                  <div className="text-xs text-[#92A5B9] mt-1">
+                    Single-Admin Authority · Choose any ONE of the 3 methods below. Any one is 100% sufficient on its own.
+                  </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setAdminIntent(false)}
-                  className="text-[11px] underline shrink-0"
+                  onClick={() => { setAdminIntent(false); setError(""); }}
+                  className="rounded-lg border border-[#2B3C52] bg-[#0A0F16] px-2.5 py-1 text-[11px] text-[#A7B7C8] hover:text-white"
                 >
-                  Cancel
+                  Exit Admin
                 </button>
               </div>
 
-              <div className="rounded-lg border border-[#2B3C52] bg-[#0D141D] p-3 space-y-2.5 text-[#ECF1F7]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-[11px] text-[#DFC07A]">
-                    {fbGoogleVerified && fbAdminSaved === false
-                      ? `Create & Seal Permanent Admin (${RESERVED_FOUNDER_UID}) in Firestore`
-                      : `Restore / Enter ${RESERVED_FOUNDER_UID} Admin from Firestore`}
-                  </span>
-                  {fbGoogleVerified && (
-                    <span className="font-mono text-[10px] text-[#4EC49F]">Google Verified ({fbGoogleEmail}) ✓</span>
-                  )}
-                </div>
-                {!fbGoogleVerified ? (
+              {/* 3 Admin Authentication Methods */}
+              <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-[#223042] bg-[#0A0F16] p-1">
+                <button
+                  type="button"
+                  onClick={() => { setAdminTab("google"); setError(""); }}
+                  className={`flex items-center justify-center gap-1.5 rounded-md py-2 px-1 text-xs font-semibold transition-all cursor-pointer ${
+                    adminTab === "google"
+                      ? "bg-[#DFC07A] text-[#0B1017] shadow"
+                      : "text-[#A7B7C8] hover:text-[#ECF1F7]"
+                  }`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>Google (1-Click)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setAdminTab("passcode"); setError(""); }}
+                  className={`flex items-center justify-center gap-1.5 rounded-md py-2 px-1 text-xs font-semibold transition-all cursor-pointer ${
+                    adminTab === "passcode"
+                      ? "bg-[#DFC07A] text-[#0B1017] shadow"
+                      : "text-[#A7B7C8] hover:text-[#ECF1F7]"
+                  }`}
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  <span>Passcode</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setAdminTab("keyfile"); setError(""); }}
+                  className={`flex items-center justify-center gap-1.5 rounded-md py-2 px-1 text-xs font-semibold transition-all cursor-pointer ${
+                    adminTab === "keyfile"
+                      ? "bg-[#DFC07A] text-[#0B1017] shadow"
+                      : "text-[#A7B7C8] hover:text-[#ECF1F7]"
+                  }`}
+                >
+                  <FileKey2 className="h-3.5 w-3.5" />
+                  <span>Keyfile / File</span>
+                </button>
+              </div>
+
+              {/* Tab 1: Google (1-Click Standalone) */}
+              {adminTab === "google" && (
+                <div className="rounded-xl border border-[#DFC07A]/50 bg-gradient-to-b from-[#DFC07A]/15 to-transparent p-5 space-y-4">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <span className="rounded-md bg-[#DFC07A] px-2 py-0.5 text-[10px] font-bold text-[#0D141D] uppercase tracking-wide">
+                        1-Click Standalone
+                      </span>
+                      <span className="text-xs text-[#DFC07A] font-medium">No passcode or file required</span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-[#D2DEEB]">
+                      Sign in with the verified Founder Google Account (<span className="font-mono text-[#DFC07A]">{BOOTSTRAP_ADMIN_EMAIL}</span>).
+                      Google sign-in alone is <strong className="text-white">100% sufficient</strong>—even without any passcode, password, or keyfile on this device, it immediately restores your sovereign identity and enters Admin Dashboard.
+                    </p>
+                  </div>
+
                   <button
                     type="button"
                     disabled={busy}
@@ -494,91 +542,229 @@ export function AuthGate() {
                       setBusy(true);
                       setError("");
                       try {
-                        const u = await signInAdminWithGoogle();
-                        if (!u.emailVerified || u.email?.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL) {
-                          setError(`Sign in with Founder Google (${BOOTSTRAP_ADMIN_EMAIL}), got ${u.email || "unknown"}.`);
-                        }
+                        await signInFounderWithGoogle();
+                        setActiveModule("governance");
                       } catch (err) {
-                        setError(err instanceof Error ? err.message : "Google Sign-In failed.");
+                        setError(err instanceof Error ? err.message : "Google Admin Sign-In failed.");
                       } finally {
                         setBusy(false);
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#DFC07A] px-3 py-1.5 text-[11px] font-semibold text-[#0D141D] disabled:opacity-50"
+                    className="w-full flex items-center justify-center gap-2.5 rounded-xl bg-gradient-to-r from-[#DFC07A] via-[#F0DBA0] to-[#DFC07A] py-3 px-4 text-xs font-bold text-[#0D141D] shadow-lg hover:brightness-110 active:scale-[0.99] transition-all disabled:opacity-50 cursor-pointer"
                   >
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    Verify Google Founder ({BOOTSTRAP_ADMIN_EMAIL})
+                    <ShieldCheck className="h-4 w-4" />
+                    <span>{busy ? "Signing in with Google…" : `Sign In with Founder Google (${BOOTSTRAP_ADMIN_EMAIL})`}</span>
                   </button>
-                ) : fbAdminSaved === false && !publicAdmin?.founderLocked && !publicAdmin?.founderExists ? (
-                  <div className="space-y-2">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+
+                  <div className="rounded-lg bg-[#0B1017]/80 border border-[#223042] p-2.5 text-[11px] text-[#8EA3B8] space-y-1">
+                    <div className="font-semibold text-[#CBD5E1]">Strict Access Isolation:</div>
+                    <div>Only <span className="font-mono text-[#DFC07A]">{BOOTSTRAP_ADMIN_EMAIL}</span> can log in as Admin. Any other Google account will receive an HTTP 403 Access Denied.</div>
+                    {fbGoogleEmail && (
+                      <div className="pt-1 text-[10px] text-[#4EC49F]">
+                        Current device Google user: {fbGoogleEmail} {fbGoogleVerified ? "✓ Verified" : "✗ Unauthorized"}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Tab 2: Founder Passcode */}
+              {adminTab === "passcode" && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!adminPasscode.trim()) {
+                      setError("Enter the Founder passcode for ararat33.");
+                      return;
+                    }
+                    setError("");
+                    setBusy(true);
+                    try {
+                      await signInWithPasscode(RESERVED_FOUNDER_UID, adminPasscode.trim());
+                      setActiveModule("governance");
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : "Founder passcode sign-in failed.");
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="space-y-4 rounded-xl border border-[#2B3C52] bg-[#0D141D] p-5"
+                >
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-[#DFC07A]">Founder UID (Permanent)</label>
+                    <input
+                      type="text"
+                      readOnly
+                      value={RESERVED_FOUNDER_UID}
+                      className="w-full rounded-lg border border-[#2A3A4F] bg-[#162130] px-3 py-2 font-mono text-xs text-[#DFC07A] cursor-not-allowed"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-[#ECF1F7]">Founder Passcode</label>
+                    <div className="relative">
                       <input
-                        type="text"
-                        value={founderCreateAlias}
-                        onChange={e => setFounderCreateAlias(e.target.value)}
-                        placeholder="Display name (e.g. Ararat)"
-                        className="rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
+                        type={showAdminPasscode ? "text" : "password"}
+                        value={adminPasscode}
+                        onChange={(e) => setAdminPasscode(e.target.value)}
+                        placeholder="Enter your ararat33 Founder passcode…"
+                        className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3 py-2 pr-10 text-xs text-[#ECF1F7] placeholder-[#61758A] focus:border-[#DFC07A] focus:outline-none"
                       />
+                      <button
+                        type="button"
+                        onClick={() => setShowAdminPasscode(!showAdminPasscode)}
+                        className="absolute right-2.5 top-2.5 text-[#7E92A8] hover:text-[#ECF1F7]"
+                      >
+                        {showAdminPasscode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={busy || !adminPasscode.trim()}
+                    className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#DFC07A] py-2.5 px-4 text-xs font-bold text-[#0D141D] hover:bg-[#EBD296] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    <span>{busy ? "Unlocking…" : "Unlock Admin with Passcode"}</span>
+                  </button>
+                </form>
+              )}
+
+              {/* Tab 3: Universal Keyfile */}
+              {adminTab === "keyfile" && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const raw = keyfileText.trim();
+                    if (!raw) {
+                      fileRef.current?.click();
+                      return;
+                    }
+                    const nb = inspectNeterBundle(raw);
+                    if (nb.kind === "neter-bundle") {
+                      if (!importPassphrase.trim()) {
+                        setError("Enter the passphrase used to encrypt this .netpack vault.");
+                        return;
+                      }
+                      setError("");
+                      setBusy(true);
+                      try {
+                        await importPortableNeterBundle(raw, importPassphrase.trim());
+                        setActiveModule("governance");
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : "Could not decrypt .netpack vault.");
+                      } finally {
+                        setBusy(false);
+                      }
+                      return;
+                    }
+                    const info = inspectKeyfile(raw);
+                    if (info.kind === "invalid") {
+                      setError("This file is not a valid AWENET identity or keyfile. Content could not be recognized.");
+                      return;
+                    }
+                    if (info.encrypted && !importPassphrase.trim()) {
+                      setError("Enter the secret passphrase used when this keyfile was created.");
+                      return;
+                    }
+                    setError("");
+                    setBusy(true);
+                    try {
+                      await importVaultAndLogin(raw, importPassphrase.trim(), "Founder Ararat");
+                      setActiveModule("governance");
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : "Could not decrypt keyfile. Check passphrase and file.");
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="space-y-4 rounded-xl border border-[#2B3C52] bg-[#0D141D] p-5"
+                >
+                  <p className="text-xs leading-relaxed text-[#92A5B9]">
+                    Upload any Founder backup file (<span className="font-mono text-[#ECF1F7]">.netskl</span>, <span className="font-mono text-[#ECF1F7]">.netpack</span>, <span className="font-mono text-[#ECF1F7]">.json</span>, <span className="font-mono text-[#ECF1F7]">.txt</span>, or any filename). File name does not matter; cryptographic content is auto-inspected.
+                  </p>
+
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept="*/*"
+                    hidden
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (f) void loadKeyfileObject(f);
+                    }}
+                  />
+
+                  <div
+                    onDragOver={(e) => { e.preventDefault(); setDragActive(true); }}
+                    onDragLeave={() => setDragActive(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setDragActive(false);
+                      const f = e.dataTransfer.files?.[0];
+                      if (f) void loadKeyfileObject(f);
+                    }}
+                    onClick={() => fileRef.current?.click()}
+                    className={`cursor-pointer rounded-xl border border-dashed p-5 text-center transition-colors ${
+                      dragActive ? "border-[#DFC07A] bg-[#192434]" : "border-[#2B3C52] bg-[#0A0F16] hover:border-[#DFC07A]/60"
+                    }`}
+                  >
+                    {detected && detected.kind !== "invalid" ? (
+                      <div className="space-y-1">
+                        <CheckCircle2 className="mx-auto h-5 w-5 text-[#4EC49F]" />
+                        <div className="text-xs font-semibold text-[#ECF1F7]">{selectedFileName || "Keyfile content loaded"}</div>
+                        <div className="font-mono text-[11px] text-[#4EC49F]">
+                          {detected.kind === "netskl"
+                            ? "Encrypted .netskl (PBKDF2-AES-GCM)"
+                            : detected.kind === "netpack"
+                              ? "Portable NETER .netpack Bundle"
+                              : detected.kind === "vault"
+                                ? "Encrypted JSON Vault"
+                                : "Plain Unencrypted Keyfile (No Passphrase Needed)"}
+                          {detected.aweId ? ` · ${shortId(detected.aweId, 8, 5)}` : ""}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <FileKey2 className="mx-auto h-5 w-5 text-[#DFC07A]" />
+                        <div className="text-xs font-medium text-[#ECF1F7]">
+                          Click or drag any backup file here
+                        </div>
+                        <div className="text-[11px] text-[#7E92A8]">
+                          .netskl, .netpack, .json, .txt, .bak, or any extension
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {detected && detected.encrypted && (
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium text-[#ECF1F7]">Decryption Passphrase</label>
                       <input
                         type="password"
-                        value={founderPassRestore}
-                        onChange={e => setFounderPassRestore(e.target.value)}
-                        placeholder="New Founder passcode (min 8 chars)…"
-                        className="rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
+                        value={importPassphrase}
+                        onChange={(e) => setImportPassphrase(e.target.value)}
+                        placeholder="Enter passphrase to decrypt file…"
+                        className="w-full rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-3 py-2 text-xs text-[#ECF1F7] placeholder-[#61758A] focus:border-[#DFC07A] focus:outline-none"
                       />
                     </div>
-                    <button
-                      type="button"
-                      disabled={busy || founderPassRestore.trim().length < 8}
-                      onClick={async () => {
-                        setBusy(true);
-                        setError("");
-                        try {
-                          await bootstrapNewFounderArarat33(founderCreateAlias, founderPassRestore.trim());
-                        } catch (err) {
-                          setError(err instanceof Error ? err.message : "Could not create & seal ararat33 Admin.");
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                      className="rounded-lg bg-[#4EC49F] px-3 py-1.5 text-[11px] font-semibold text-[#081216] disabled:opacity-50"
-                    >
-                      {busy ? "Creating & Sealing…" : `Create & Save ${RESERVED_FOUNDER_UID} in Firestore`}
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="password"
-                      value={founderPassRestore}
-                      onChange={e => setFounderPassRestore(e.target.value)}
-                      placeholder={`Passcode to unlock ${RESERVED_FOUNDER_UID} from Firestore…`}
-                      className="min-w-[180px] flex-1 rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
-                    />
-                    <button
-                      type="button"
-                      disabled={busy || founderPassRestore.trim().length < 4}
-                      onClick={async () => {
-                        setBusy(true);
-                        setError("");
-                        try {
-                          await restoreFounderFromFirebase(founderPassRestore.trim());
-                        } catch (err) {
-                          setError(err instanceof Error ? err.message : "Could not restore ararat33 from Firestore.");
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                      className="rounded-lg bg-[#4EC49F] px-3 py-1.5 text-[11px] font-semibold text-[#081216] disabled:opacity-50"
-                    >
-                      {busy ? "Restoring…" : `Restore & Enter ${RESERVED_FOUNDER_UID}`}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
+                  )}
 
+                  <button
+                    type="submit"
+                    disabled={busy || !keyfileText.trim()}
+                    className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#DFC07A] py-2.5 px-4 text-xs font-bold text-[#0D141D] hover:bg-[#EBD296] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    <FileKey2 className="h-3.5 w-3.5" />
+                    <span>{busy ? "Decrypting…" : "Unlock Admin with Keyfile"}</span>
+                  </button>
+                </form>
+              )}
+            </div>
+          ) : (
+            <>
           {localKeypair && (
             <div className="rounded-xl border border-[#2B3C52] bg-[#0D141D] p-4 space-y-3">
               <div className="flex items-start justify-between gap-2">
@@ -914,13 +1100,13 @@ export function AuthGate() {
           {mode === "keyfile" && (
             <form onSubmit={handleImportSubmit} className="space-y-4">
               <p className="text-xs leading-relaxed text-[#92A5B9]">
-                Accepts <span className="font-mono text-[#ECF1F7]">.netpack</span> (full portable NETER vault), <span className="font-mono text-[#ECF1F7]">NETER1:</span> sync codes, <span className="font-mono text-[#ECF1F7]">.netskl</span>, or JSON backups.
+                Accepts any backup file (<span className="font-mono text-[#ECF1F7]">.netskl</span>, <span className="font-mono text-[#ECF1F7]">.netpack</span>, <span className="font-mono text-[#ECF1F7]">.json</span>, <span className="font-mono text-[#ECF1F7]">.txt</span>, or any filename). File name does not matter; cryptographic content is auto-inspected.
               </p>
 
               <input
                 ref={fileRef}
                 type="file"
-                accept=".netskl,.json,application/json,application/octet-stream,*/*"
+                accept="*/*"
                 hidden
                 onChange={e => {
                   const f = e.target.files?.[0];
@@ -1027,6 +1213,8 @@ export function AuthGate() {
                     : "Choose Keyfile (.netskl / .json)"}
               </button>
             </form>
+          )}
+          </>
           )}
 
           {error && (
