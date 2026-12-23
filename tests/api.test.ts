@@ -524,17 +524,23 @@ test("AWENET full-stack end-to-end verification (DB, Auth, Double-Entry Ledger, 
       assert.equal((founderOverview.json.ledgerIntegrity as Record<string, unknown>).valid, true);
 
       // 12. Turn 7 E2E Verification
-      // 12a. Editable 8–10 char unique UID + lookup
-      const badUid = await api(restarted.baseUrl, "PATCH", "/api/identities/uid", { uid: "abc" }, alice.token);
+      // 12a. Permanent Founder UID (ararat33) + editable 8–10 char unique UID + lookup
+      const badUid = await api(restarted.baseUrl, "PATCH", "/api/identities/uid", { uid: "abc" }, bob.token);
       assert.equal(badUid.status, 400);
-      const editUid = await api(restarted.baseUrl, "PATCH", "/api/identities/uid", { uid: "ararat99" }, alice.token);
+      const founderLockedUid = await api(restarted.baseUrl, "PATCH", "/api/identities/uid", { uid: "ararat99" }, alice.token);
+      assert.equal(founderLockedUid.status, 403);
+      const lookupFounderUid = await api(restarted.baseUrl, "GET", "/api/identities/by-uid/ararat33", undefined, bob.token);
+      assert.equal(lookupFounderUid.status, 200);
+      assert.equal((lookupFounderUid.json.identity as Record<string, unknown>).aweId, alice.kp.aweId);
+
+      const editUid = await api(restarted.baseUrl, "PATCH", "/api/identities/uid", { uid: "ararat99" }, bob.token);
       assert.equal(editUid.status, 200);
       assert.equal(editUid.json.uid, "ararat99");
-      const dupUid = await api(restarted.baseUrl, "PATCH", "/api/identities/uid", { uid: "ararat99" }, bob.token);
-      assert.equal(dupUid.status, 409);
-      const lookupUid = await api(restarted.baseUrl, "GET", "/api/identities/by-uid/ararat99", undefined, bob.token);
+      const stealArarat33 = await api(restarted.baseUrl, "PATCH", "/api/identities/uid", { uid: "ararat33" }, bob.token);
+      assert.equal(stealArarat33.status, 403);
+      const lookupUid = await api(restarted.baseUrl, "GET", "/api/identities/by-uid/ararat99", undefined, alice.token);
       assert.equal(lookupUid.status, 200);
-      assert.equal((lookupUid.json.identity as Record<string, unknown>).aweId, alice.kp.aweId);
+      assert.equal((lookupUid.json.identity as Record<string, unknown>).aweId, bob.kp.aweId);
 
       // 12b. AWENET-only TLDs & external ICANN TLD blocking
       const tldList = await api(restarted.baseUrl, "GET", "/api/tlds", undefined, alice.token);

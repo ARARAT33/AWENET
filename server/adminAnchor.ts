@@ -3,6 +3,8 @@ import path from "node:path";
 import { sha256Hex } from "./crypto.ts";
 import type { AwenetDatabase } from "./db.ts";
 
+export const RESERVED_FOUNDER_UID = "ararat33";
+
 export interface PublicKeySummary {
   kty: string;
   crv: string;
@@ -236,7 +238,7 @@ export function ensureMultiLocationFounderSeals(store: AwenetDatabase): FounderA
   }
 
   const founderAweId = String(founderRow.awe_id);
-  const founderUid = String(founderRow.uid || "founder00");
+  const founderUid = String(founderRow.uid || RESERVED_FOUNDER_UID);
   const founderAlias = String(founderRow.alias || "Founder");
   const founderAlgorithm: "Ed25519" | "ECDSA-P256" =
     founderRow.algorithm === "Ed25519" ? "Ed25519" : "ECDSA-P256";

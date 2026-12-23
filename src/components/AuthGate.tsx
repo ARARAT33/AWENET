@@ -20,8 +20,13 @@ import heroMeshImg from "../assets/images/awenet_hero_mesh_1797702336195.jpg";
 import { useAwenet } from "../context/AwenetContext";
 import { inspectKeyfile, shortId } from "../core/crypto";
 import { apiRequest } from "../core/api";
-import { evaluatePasscodeStrength } from "../core/localAccountVault";
+import { evaluatePasscodeStrength, RESERVED_FOUNDER_UID } from "../core/localAccountVault";
 import { inspectNeterBundle } from "../core/neterBundle";
+import {
+  BOOTSTRAP_ADMIN_EMAIL,
+  signInAdminWithGoogle,
+  subscribeAdminFirebaseAuth
+} from "../core/firebaseAdminAnchor";
 import { PWAInstallButton } from "./PWAInstallButton";
 
 export function AuthGate() {
@@ -30,6 +35,7 @@ export function AuthGate() {
     health,
     networkOffline,
     lockIntegrityError,
+    clearDeviceFounderSeal,
     retryNetwork,
     theme,
     toggleTheme,
@@ -39,6 +45,7 @@ export function AuthGate() {
     signInWithStoredKey,
     signInWithPasscode,
     signInWithBiometric,
+    restoreFounderFromFirebase,
     localAccounts,
     biometricCaps,
     forgetLocalKey,
@@ -80,8 +87,20 @@ export function AuthGate() {
   const [importPassphrase, setImportPassphrase] = useState("");
 
   const [busy, setBusy] = useState(false);
+  const [confirmSealReset, setConfirmSealReset] = useState(false);
+  const [founderPassRestore, setFounderPassRestore] = useState("");
+  const [fbGoogleEmail, setFbGoogleEmail] = useState<string | null>(null);
+  const [fbGoogleVerified, setFbGoogleVerified] = useState(false);
   const [error, setError] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const unsub = subscribeAdminFirebaseAuth(u => {
+      setFbGoogleEmail(u?.email || null);
+      setFbGoogleVerified(Boolean(u?.emailVerified && u.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL));
+    });
+    return unsub;
+  }, []);
 
   useEffect(() => {
     apiRequest<{ founderLocked: boolean; founderExists?: boolean; needsFounderClaim: boolean }>(
@@ -105,6 +124,10 @@ export function AuthGate() {
     const clean = alias.trim();
     if (mode !== "register" || clean.length < 2) {
       setAliasStatus("idle");
+      return;
+    }
+    if (clean.toLowerCase() === RESERVED_FOUNDER_UID) {
+      setAliasStatus("taken");
       return;
     }
     setAliasStatus("checking");
@@ -352,33 +375,131 @@ export function AuthGate() {
             </div>
           )}
           {!networkOffline && lockIntegrityError && (
-            <div className="rounded-xl border border-[#DFC07A]/50 bg-[#DFC07A]/10 px-3.5 py-2.5 text-xs text-[#DFC07A]">
-              <strong>Founder Lock Integrity Alert:</strong> This device previously verified a sealed Founder Admin, but the current server reports no lock. Admin claiming is disabled on this device until connected to the authoritative Founder server.
+            <div className="rounded-xl border border-[#DFC07A]/50 bg-[#DFC07A]/10 px-3.5 py-2.5 text-xs text-[#DFC07A] space-y-2">
+              <div>
+                <strong>Founder Lock Integrity Alert:</strong> This device previously verified a sealed Founder Admin, but the current server reports no lock. Admin claiming is disabled on this device until verified by the Founder or reset for a fresh server.
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {!confirmSealReset ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmSealReset(true)}
+                    className="rounded-lg border border-[#DFC07A]/50 bg-[#0D141D] px-2.5 py-1 text-[11px] font-semibold text-[#DFC07A] hover:bg-[#182231]"
+                  >
+                    Reset Stale Device Seal (Fresh Server)
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void clearDeviceFounderSeal();
+                        setConfirmSealReset(false);
+                      }}
+                      className="rounded-lg bg-[#4EC49F] px-2.5 py-1 text-[11px] font-semibold text-[#081216]"
+                    >
+                      Confirm Reset Seal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmSealReset(false)}
+                      className="rounded-lg border border-[#2B3C52] px-2 py-1 text-[11px] text-[#8FA2B7]"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           )}
           {adminIntent && (
-            <div className="flex items-start justify-between gap-2 rounded-xl border border-[#DFC07A]/40 bg-[#DFC07A]/10 px-3.5 py-2.5 text-xs text-[#DFC07A]">
-              <div className="flex items-start gap-2">
-                <Shield className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>
-                  {publicAdmin?.founderLocked || publicAdmin?.founderExists ? (
-                    <>
-                      <strong>Single-Admin Permanently Locked:</strong> Only the verified Founder has admin authority. No additional admins can register. Sign in using only the locked Founder&apos;s Passcode or <span className="font-mono">.netskl</span> keyfile.
-                    </>
-                  ) : (
-                    <>
-                      <strong>Admin Login active:</strong> sign in below and you will land straight in <strong>Admin Dash</strong>.
-                    </>
-                  )}
-                </span>
+            <div className="rounded-xl border border-[#DFC07A]/40 bg-[#DFC07A]/10 px-3.5 py-3 text-xs text-[#DFC07A] space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <Shield className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    {publicAdmin?.founderLocked || publicAdmin?.founderExists ? (
+                      <>
+                        <strong>Single-Admin Permanently Locked ({RESERVED_FOUNDER_UID}):</strong> Only the verified Founder has admin authority. Sign in with <span className="font-mono">{RESERVED_FOUNDER_UID}</span> Passcode, <span className="font-mono">.netskl</span> keyfile, or restore directly from Firestore below.
+                      </>
+                    ) : (
+                      <>
+                        <strong>Founder Admin ({RESERVED_FOUNDER_UID}):</strong> Sign in below or restore your saved <span className="font-mono">{RESERVED_FOUNDER_UID}</span> vault from Firestore to land straight in <strong>Admin Dash</strong>.
+                      </>
+                    )}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAdminIntent(false)}
+                  className="text-[11px] underline shrink-0"
+                >
+                  Cancel
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setAdminIntent(false)}
-                className="text-[11px] underline shrink-0"
-              >
-                Cancel
-              </button>
+
+              <div className="rounded-lg border border-[#2B3C52] bg-[#0D141D] p-3 space-y-2 text-[#ECF1F7]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[11px] text-[#DFC07A]">
+                    Restore / Enter {RESERVED_FOUNDER_UID} Admin from Firestore
+                  </span>
+                  {fbGoogleVerified && (
+                    <span className="font-mono text-[10px] text-[#4EC49F]">Google Verified ({fbGoogleEmail}) ✓</span>
+                  )}
+                </div>
+                {!fbGoogleVerified ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      setError("");
+                      try {
+                        const u = await signInAdminWithGoogle();
+                        if (!u.emailVerified || u.email?.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL) {
+                          setError(`Sign in with Founder Google (${BOOTSTRAP_ADMIN_EMAIL}), got ${u.email || "unknown"}.`);
+                        }
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : "Google Sign-In failed.");
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#DFC07A] px-3 py-1.5 text-[11px] font-semibold text-[#0D141D] disabled:opacity-50"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    Verify Google Founder ({BOOTSTRAP_ADMIN_EMAIL})
+                  </button>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="password"
+                      value={founderPassRestore}
+                      onChange={e => setFounderPassRestore(e.target.value)}
+                      placeholder={`Passcode to unlock ${RESERVED_FOUNDER_UID} from Firestore…`}
+                      className="min-w-[180px] flex-1 rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || founderPassRestore.trim().length < 4}
+                      onClick={async () => {
+                        setBusy(true);
+                        setError("");
+                        try {
+                          await restoreFounderFromFirebase(founderPassRestore.trim());
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "Could not restore ararat33 from Firestore.");
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="rounded-lg bg-[#4EC49F] px-3 py-1.5 text-[11px] font-semibold text-[#081216] disabled:opacity-50"
+                    >
+                      {busy ? "Restoring…" : `Restore & Enter ${RESERVED_FOUNDER_UID}`}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

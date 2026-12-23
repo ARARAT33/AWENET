@@ -42,7 +42,8 @@ import { registerNetworkSync } from "./server/networkSync.ts";
 import {
   ensureMultiLocationFounderSeals,
   getExistingDiskFounderSeal,
-  recordFirebaseAnchorReceipt
+  recordFirebaseAnchorReceipt,
+  RESERVED_FOUNDER_UID
 } from "./server/adminAnchor.ts";
 import {
   BUILTIN_STORAGE_SERVERS,
@@ -380,6 +381,13 @@ export function createAwenetServer(opts?: {
       res.status(400).json({ error: "validation_error", message: "Display alias is required." });
       return;
     }
+    if (cleanAlias.toLowerCase() === RESERVED_FOUNDER_UID) {
+      res.status(409).json({
+        error: "reserved_founder_uid",
+        message: `ID "${RESERVED_FOUNDER_UID}" is permanently reserved exclusively for the Founder Admin.`
+      });
+      return;
+    }
 
     try {
       const result = store.withTransaction(() => {
@@ -393,7 +401,9 @@ export function createAwenetServer(opts?: {
         if (existingFp) {
           return { conflict: "key_already_registered" as const, message: "This cryptographic public key is already bound to an existing account." };
         }
-        const existingAlias = store.db.prepare("SELECT awe_id FROM identities WHERE lower(alias) = lower(?)").get(cleanAlias);
+        const existingAlias = store.db
+          .prepare("SELECT awe_id FROM identities WHERE lower(alias) = lower(?) OR lower(uid) = lower(?)")
+          .get(cleanAlias, cleanAlias);
         if (existingAlias) {
           return { conflict: "alias_taken" as const, message: `Display alias "${cleanAlias}" is already taken. Choose a unique name.` };
         }
@@ -533,12 +543,21 @@ export function createAwenetServer(opts?: {
     const rawUid = typeof req.query.uid === "string" ? req.query.uid.trim().toLowerCase() : "";
     const excludeAweId = typeof req.query.excludeAweId === "string" ? req.query.excludeAweId.trim() : "";
 
+    const excludeRow = excludeAweId
+      ? (store.db.prepare("SELECT role FROM identities WHERE awe_id = ?").get(excludeAweId) as { role: string } | undefined)
+      : undefined;
+    const isExcludeFounder = excludeRow?.role === "founder";
+
     let aliasAvailable: boolean | null = null;
     if (rawAlias.length >= 1) {
-      const hit = store.db
-        .prepare("SELECT awe_id FROM identities WHERE lower(alias) = lower(?) AND awe_id != ?")
-        .get(rawAlias, excludeAweId);
-      aliasAvailable = !hit;
+      if (rawAlias.toLowerCase() === RESERVED_FOUNDER_UID && !isExcludeFounder) {
+        aliasAvailable = false;
+      } else {
+        const hit = store.db
+          .prepare("SELECT awe_id FROM identities WHERE (lower(alias) = lower(?) OR lower(uid) = lower(?)) AND awe_id != ?")
+          .get(rawAlias, rawAlias, excludeAweId);
+        aliasAvailable = !hit;
+      }
     }
 
     let uidAvailable: boolean | null = null;
@@ -546,10 +565,14 @@ export function createAwenetServer(opts?: {
     if (rawUid.length >= 1) {
       uidValid = /^[a-z0-9]{8,10}$/.test(rawUid);
       if (uidValid) {
-        const hit = store.db
-          .prepare("SELECT awe_id FROM identities WHERE uid = ? AND awe_id != ?")
-          .get(rawUid, excludeAweId);
-        uidAvailable = !hit;
+        if (rawUid === RESERVED_FOUNDER_UID && !isExcludeFounder) {
+          uidAvailable = false;
+        } else {
+          const hit = store.db
+            .prepare("SELECT awe_id FROM identities WHERE (lower(uid) = lower(?) OR lower(alias) = lower(?)) AND awe_id != ?")
+            .get(rawUid, rawUid, excludeAweId);
+          uidAvailable = !hit;
+        }
       } else {
         uidAvailable = false;
       }
@@ -684,9 +707,16 @@ export function createAwenetServer(opts?: {
       return;
     }
     const cleanAlias = parsed.data.alias.trim();
+    if (cleanAlias.toLowerCase() === RESERVED_FOUNDER_UID && req.authUser!.role !== "founder") {
+      res.status(403).json({
+        error: "reserved_founder_uid",
+        message: `ID "${RESERVED_FOUNDER_UID}" is permanently reserved exclusively for the Founder Admin.`
+      });
+      return;
+    }
     const dup = store.db
-      .prepare("SELECT awe_id FROM identities WHERE lower(alias) = lower(?) AND awe_id != ?")
-      .get(cleanAlias, req.authUser!.aweId);
+      .prepare("SELECT awe_id FROM identities WHERE (lower(alias) = lower(?) OR lower(uid) = lower(?)) AND awe_id != ?")
+      .get(cleanAlias, cleanAlias, req.authUser!.aweId);
     if (dup) {
       res.status(409).json({
         error: "alias_taken",
@@ -2841,6 +2871,19 @@ export function createAwenetServer(opts?: {
       return;
     }
 
+    const assignFounderPermanentUid = (founderAweId: string, now: number) => {
+      const collision = store.db
+        .prepare("SELECT awe_id FROM identities WHERE lower(uid) = lower(?) AND awe_id != ?")
+        .get(RESERVED_FOUNDER_UID, founderAweId) as { awe_id: string } | undefined;
+      if (collision) {
+        const replacement = generateUniqueUid(store);
+        store.db.prepare("UPDATE identities SET uid = ?, updated_at = ? WHERE awe_id = ?").run(replacement, now, collision.awe_id);
+      }
+      store.db
+        .prepare("UPDATE identities SET role = 'founder', uid = ?, updated_at = ? WHERE awe_id = ?")
+        .run(RESERVED_FOUNDER_UID, now, founderAweId);
+    };
+
     const envPasscode = (process.env.AWENET_FOUNDER_PASSCODE || "").trim();
     if (envPasscode) {
       if (!timingSafeEqualString(parsed.data.passcode, envPasscode)) {
@@ -2849,11 +2892,13 @@ export function createAwenetServer(opts?: {
       }
       const now = Date.now();
       store.withTransaction(() => {
-        store.db.prepare("UPDATE identities SET role = 'founder', updated_at = ? WHERE awe_id = ?").run(now, req.authUser!.aweId);
+        assignFounderPermanentUid(req.authUser!.aweId, now);
         if (!getFounderLock()) {
           store.setConfig("founder_lock", { founderAweId: req.authUser!.aweId, lockedAt: now, immutable: true }, req.authUser!.aweId);
         }
-        store.audit(req.authUser!.aweId, "founder.verified_and_locked_env", "identity", req.authUser!.aweId, {});
+        store.audit(req.authUser!.aweId, "founder.verified_and_locked_env", "identity", req.authUser!.aweId, {
+          founderUid: RESERVED_FOUNDER_UID
+        });
       });
       ensureMultiLocationFounderSeals(store);
       res.json({ ok: true, founderLocked: true, identity: getPublicIdentity(req.authUser!.aweId) });
@@ -2878,19 +2923,23 @@ export function createAwenetServer(opts?: {
         if (!verifyPassword(parsed.data.passcode, existingHash)) {
           return { ok: false as const, reason: "invalid_passcode" as const };
         }
-        store.db.prepare("UPDATE identities SET role = 'founder', updated_at = ? WHERE awe_id = ?").run(now, req.authUser!.aweId);
+        assignFounderPermanentUid(req.authUser!.aweId, now);
         if (!lock) {
           store.setConfig("founder_lock", { founderAweId: req.authUser!.aweId, lockedAt: now, immutable: true }, req.authUser!.aweId);
         }
-        store.audit(req.authUser!.aweId, "founder.unlocked_and_locked", "identity", req.authUser!.aweId, {});
+        store.audit(req.authUser!.aweId, "founder.unlocked_and_locked", "identity", req.authUser!.aweId, {
+          founderUid: RESERVED_FOUNDER_UID
+        });
         return { ok: true as const, firstClaim: false };
       }
 
       const hashed = hashPassword(parsed.data.passcode);
       store.setConfig("founder_passcode_hash", hashed, req.authUser!.aweId);
+      assignFounderPermanentUid(req.authUser!.aweId, now);
       store.setConfig("founder_lock", { founderAweId: req.authUser!.aweId, lockedAt: now, immutable: true }, req.authUser!.aweId);
-      store.db.prepare("UPDATE identities SET role = 'founder', updated_at = ? WHERE awe_id = ?").run(now, req.authUser!.aweId);
-      store.audit(req.authUser!.aweId, "founder.claimed_and_locked", "identity", req.authUser!.aweId, {});
+      store.audit(req.authUser!.aweId, "founder.claimed_and_locked", "identity", req.authUser!.aweId, {
+        founderUid: RESERVED_FOUNDER_UID
+      });
       return { ok: true as const, firstClaim: true };
     });
 

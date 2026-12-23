@@ -725,40 +725,58 @@ export function createDatabase(
   ensureColumn("work_docs", "doc_type", "doc_type TEXT NOT NULL DEFAULT 'document'");
   ensureColumn("work_docs", "meta_json", "meta_json TEXT NOT NULL DEFAULT '{}'");
 
-  // Backfill unique 8–10 char UIDs for existing identities missing a UID
+  // Backfill unique 8–10 char UIDs for existing identities missing a UID (never assigning reserved 'ararat33')
   const uidMissing = db
-    .prepare("SELECT awe_id FROM identities WHERE uid IS NULL OR length(uid) < 8")
-    .all() as Array<{ awe_id: string }>;
+    .prepare("SELECT awe_id, role, uid FROM identities")
+    .all() as Array<{ awe_id: string; role: string; uid: string | null }>;
   const uidAlphabet = "abcdefghjkmnpqrstuvwxyz23456789";
-  for (const row of uidMissing) {
-    let candidate = "";
-    for (let i = 0; i < 40; i++) {
+  const makeUniqueFallbackUid = (seedBase: string) => {
+    for (let i = 0; i < 60; i++) {
       let buf = "";
-      const seed = `${row.awe_id}:${i}:${Date.now()}`;
+      const seed = `${seedBase}:${i}:${Date.now()}`;
       for (let j = 0; j < 9; j++) {
         buf += uidAlphabet[(seed.charCodeAt(j % seed.length) + j * 17 + i * 7) % uidAlphabet.length];
       }
-      if (!db.prepare("SELECT 1 FROM identities WHERE uid = ?").get(buf)) {
-        candidate = buf;
-        break;
+      if (buf !== "ararat33" && !db.prepare("SELECT 1 FROM identities WHERE lower(uid) = lower(?)").get(buf)) {
+        return buf;
       }
     }
-    if (candidate) {
+    return `u${Date.now().toString(36).slice(-8)}`;
+  };
+  const seenUids = new Set<string>();
+  for (const row of uidMissing) {
+    const clean = (row.uid || "").trim().toLowerCase();
+    const needsReassign =
+      clean.length < 8 ||
+      (clean === "ararat33" && row.role !== "founder") ||
+      seenUids.has(clean);
+    if (needsReassign) {
+      const candidate = makeUniqueFallbackUid(row.awe_id);
+      seenUids.add(candidate.toLowerCase());
       db.prepare("UPDATE identities SET uid = ? WHERE awe_id = ?").run(candidate, row.awe_id);
+    } else {
+      seenUids.add(clean);
+      if (clean !== row.uid) {
+        db.prepare("UPDATE identities SET uid = ? WHERE awe_id = ?").run(clean, row.awe_id);
+      }
     }
   }
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_identities_uid ON identities(uid);");
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_identities_uid_lower ON identities(lower(uid));");
 
-  // Non-destructively disambiguate any legacy duplicate aliases before creating strict unique index
+  // Non-destructively disambiguate any legacy duplicate aliases or reserved non-founder 'ararat33' alias
   const allIdentities = db
-    .prepare("SELECT awe_id, alias FROM identities ORDER BY created_at ASC")
-    .all() as Array<{ awe_id: string; alias: string }>;
+    .prepare("SELECT awe_id, role, alias FROM identities ORDER BY created_at ASC")
+    .all() as Array<{ awe_id: string; role: string; alias: string }>;
   const seenAliases = new Set<string>();
   for (const row of allIdentities) {
     const trimmed = row.alias.trim() || "Operator";
     let candidate = trimmed;
     let suffix = 2;
-    while (seenAliases.has(candidate.toLowerCase())) {
+    while (
+      seenAliases.has(candidate.toLowerCase()) ||
+      (candidate.toLowerCase() === "ararat33" && row.role !== "founder")
+    ) {
       const tag = `_${suffix++}`;
       candidate = `${trimmed.slice(0, Math.max(1, 64 - tag.length))}${tag}`;
     }
@@ -841,7 +859,7 @@ export function createDatabase(
       SELECT RAISE(ABORT, 'Exclusive single-admin mode: delegated staff roles are permanently disabled.');
     END;
 
-    -- Permanent ID & ownership immutability triggers (ONLY identities.uid is user-editable)
+    -- Permanent ID & ownership immutability triggers (ONLY non-founder UID is user-editable)
     CREATE TRIGGER IF NOT EXISTS trg_identities_immutable_ids
     BEFORE UPDATE ON identities
     WHEN NEW.awe_id != OLD.awe_id
@@ -851,6 +869,31 @@ export function createDatabase(
       OR NEW.created_at != OLD.created_at
     BEGIN
       SELECT RAISE(ABORT, 'AWE-ID, fingerprint, public key, algorithm, and creation timestamp are permanently fixed (only UID may be changed).');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_reserved_ararat33_uid_insert
+    BEFORE INSERT ON identities
+    WHEN (lower(COALESCE(NEW.uid, '')) = 'ararat33' OR lower(NEW.alias) = 'ararat33')
+      AND NEW.role != 'founder'
+    BEGIN
+      SELECT RAISE(ABORT, 'Permanent Admin ID ararat33 is exclusively reserved for the Founder Admin.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_reserved_ararat33_uid_update
+    BEFORE UPDATE ON identities
+    WHEN (lower(COALESCE(NEW.uid, '')) = 'ararat33' OR lower(NEW.alias) = 'ararat33')
+      AND NEW.role != 'founder'
+    BEGIN
+      SELECT RAISE(ABORT, 'Permanent Admin ID ararat33 is exclusively reserved for the Founder Admin.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_founder_ararat33_uid_immutable
+    BEFORE UPDATE OF uid ON identities
+    WHEN OLD.role = 'founder'
+      AND lower(COALESCE(OLD.uid, '')) = 'ararat33'
+      AND lower(COALESCE(NEW.uid, '')) != 'ararat33'
+    BEGIN
+      SELECT RAISE(ABORT, 'Founder Admin permanent ID ararat33 cannot be changed.');
     END;
 
     CREATE TRIGGER IF NOT EXISTS trg_devices_immutable_ids

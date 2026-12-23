@@ -24,8 +24,10 @@ import {
   type Firestore
 } from "firebase/firestore";
 import firebaseConfig from "../../firebase-applet-config.json";
+import type { AweIdentity, KeyAlgorithm } from "../types/awenet";
 
 export const BOOTSTRAP_ADMIN_EMAIL = "araratavetisyan777999@gmail.com";
+export const RESERVED_FOUNDER_UID = "ararat33";
 
 export enum OperationType {
   CREATE = "create",
@@ -94,7 +96,133 @@ export interface FirebaseFounderSnapshot {
     lockedAtMs: number | null;
   } | null;
   privateVaultAnchored: boolean;
+  adminAccountSaved: boolean;
+  adminAccountUid: string | null;
+  adminAccountAweId: string | null;
+  adminAccountAlias: string | null;
+  ararat33ReservedInFirestore: boolean;
   mirrors: FirebaseMirrorReceiptView[];
+}
+
+export interface EncryptedVaultEnvelope {
+  alg: "AES-256-GCM";
+  kdf: "PBKDF2-SHA256";
+  iterations: number;
+  salt: string;
+  iv: string;
+  ciphertext: string;
+}
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function bytesToB64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function b64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function toAb(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+async function deriveAesKeyFromPasscode(passcode: string, salt: Uint8Array, iterations: number): Promise<CryptoKey> {
+  const km = await crypto.subtle.importKey("raw", toAb(enc.encode(passcode.trim())), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: toAb(salt), iterations, hash: "SHA-256" },
+    km,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+export async function encryptFounderVaultEnvelope(identity: AweIdentity, passcode: string): Promise<EncryptedVaultEnvelope> {
+  const cleanPass = passcode.trim();
+  if (cleanPass.length < 4) {
+    throw new Error("Enter at least a 4-character Founder passcode to encrypt your Firestore Admin vault.");
+  }
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const iterations = 150_000;
+  const key = await deriveAesKeyFromPasscode(cleanPass, salt, iterations);
+  const payload = JSON.stringify({
+    v: 1,
+    aweId: identity.aweId,
+    uid: RESERVED_FOUNDER_UID,
+    alias: identity.alias,
+    bio: identity.bio,
+    algorithm: identity.algorithm,
+    publicKeyJwk: identity.publicKeyJwk,
+    privateKeyJwk: identity.privateKeyJwk,
+    fingerprint: identity.fingerprint,
+    createdAt: identity.createdAt
+  });
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv: toAb(iv) }, key, toAb(enc.encode(payload)));
+  return {
+    alg: "AES-256-GCM",
+    kdf: "PBKDF2-SHA256",
+    iterations,
+    salt: bytesToB64(salt),
+    iv: bytesToB64(iv),
+    ciphertext: bytesToB64(new Uint8Array(encrypted))
+  };
+}
+
+export async function decryptFounderVaultEnvelope(
+  envelope: EncryptedVaultEnvelope,
+  passcode: string
+): Promise<AweIdentity & { uid: string }> {
+  const cleanPass = passcode.trim();
+  if (!cleanPass) {
+    throw new Error("Enter your Founder passcode to unlock the Firestore ararat33 account vault.");
+  }
+  const salt = b64ToBytes(envelope.salt);
+  const iv = b64ToBytes(envelope.iv);
+  const cipher = b64ToBytes(envelope.ciphertext);
+  const key = await deriveAesKeyFromPasscode(cleanPass, salt, Number(envelope.iterations || 150_000));
+  let plainBuf: ArrayBuffer;
+  try {
+    plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: toAb(iv) }, key, toAb(cipher));
+  } catch {
+    throw new Error("Incorrect Founder passcode — could not decrypt Firestore ararat33 vault.");
+  }
+  const parsed = JSON.parse(dec.decode(plainBuf)) as {
+    aweId: string;
+    uid?: string;
+    alias: string;
+    bio?: string;
+    algorithm: KeyAlgorithm;
+    publicKeyJwk: JsonWebKey;
+    privateKeyJwk: JsonWebKey;
+    fingerprint: string;
+    createdAt: number;
+  };
+  if (!parsed?.aweId || !parsed?.privateKeyJwk || !parsed?.publicKeyJwk) {
+    throw new Error("Corrupted Founder vault payload in Firestore.");
+  }
+  return {
+    aweId: parsed.aweId,
+    uid: RESERVED_FOUNDER_UID,
+    alias: parsed.alias || "Founder",
+    bio: parsed.bio || "",
+    algorithm: parsed.algorithm === "Ed25519" ? "Ed25519" : "ECDSA-P256",
+    publicKeyJwk: parsed.publicKeyJwk,
+    privateKeyJwk: parsed.privateKeyJwk,
+    fingerprint: parsed.fingerprint,
+    createdAt: Number(parsed.createdAt || Date.now()),
+    isFounderProfile: true,
+    devices: []
+  };
 }
 
 let appInstance: FirebaseApp | null = null;
@@ -219,6 +347,11 @@ export async function loadFirebaseFounderSnapshot(): Promise<FirebaseFounderSnap
       anchored: false,
       anchor: null,
       privateVaultAnchored: false,
+      adminAccountSaved: false,
+      adminAccountUid: null,
+      adminAccountAweId: null,
+      adminAccountAlias: null,
+      ararat33ReservedInFirestore: false,
       mirrors: []
     };
   }
@@ -248,6 +381,11 @@ export async function loadFirebaseFounderSnapshot(): Promise<FirebaseFounderSnap
   }
 
   let privateVaultAnchored = false;
+  let adminAccountSaved = false;
+  let adminAccountUid: string | null = null;
+  let adminAccountAweId: string | null = null;
+  let adminAccountAlias: string | null = null;
+  let ararat33ReservedInFirestore = false;
   const mirrors: FirebaseMirrorReceiptView[] = [];
   const currentUser = auth.currentUser;
   const isVerifiedAdminUser = Boolean(
@@ -256,12 +394,34 @@ export async function loadFirebaseFounderSnapshot(): Promise<FirebaseFounderSnap
       currentUser.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL
   );
 
+  if (currentUser) {
+    try {
+      const uidSnap = await getDoc(doc(db, "uid_registry", RESERVED_FOUNDER_UID));
+      ararat33ReservedInFirestore = uidSnap.exists();
+    } catch {
+      // ignore if user not verified/signed in
+    }
+  }
+
   if (isVerifiedAdminUser && currentUser) {
     try {
       const vaultSnap = await getDoc(doc(db, "admin_vault", "founder"));
       privateVaultAnchored = vaultSnap.exists();
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, "admin_vault/founder");
+    }
+
+    try {
+      const acctSnap = await getDoc(doc(db, "admin_accounts", RESERVED_FOUNDER_UID));
+      if (acctSnap.exists()) {
+        const ad = acctSnap.data();
+        adminAccountSaved = true;
+        adminAccountUid = String(ad.founderUid || RESERVED_FOUNDER_UID);
+        adminAccountAweId = String(ad.founderAweId || "");
+        adminAccountAlias = String(ad.alias || "");
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `admin_accounts/${RESERVED_FOUNDER_UID}`);
     }
 
     try {
@@ -294,6 +454,11 @@ export async function loadFirebaseFounderSnapshot(): Promise<FirebaseFounderSnap
     anchored: Boolean(anchorData),
     anchor: anchorData,
     privateVaultAnchored,
+    adminAccountSaved,
+    adminAccountUid,
+    adminAccountAweId,
+    adminAccountAlias,
+    ararat33ReservedInFirestore,
     mirrors
   };
 }
@@ -476,3 +641,126 @@ export async function sealFounderAnchorForeverInFirebase(params: {
     mirrorsWritten
   };
 }
+
+export async function saveFounderAccountArarat33InFirebase(params: {
+  identity: AweIdentity;
+  sealChecksum: string;
+  passcode: string;
+}): Promise<{ founderUid: string; founderAweId: string }> {
+  const { db, auth } = ensureFirebase();
+  const user = auth.currentUser;
+  if (!user || !user.email) {
+    throw new Error("Sign in with Google first to store your ararat33 Admin account in Firestore.");
+  }
+  if (!user.emailVerified || user.email.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL) {
+    throw new Error(`Only verified Founder (${BOOTSTRAP_ADMIN_EMAIL}) can own admin account ${RESERVED_FOUNDER_UID}.`);
+  }
+
+  const founderAweId = params.identity.aweId.trim().slice(0, 64);
+  const sealChecksum = params.sealChecksum.trim().toLowerCase().slice(0, 128);
+  const alias = (params.identity.alias || "Founder").trim().slice(0, 64) || "Founder";
+  const bio = (params.identity.bio || "").trim().slice(0, 400);
+  const encryptedVault = await encryptFounderVaultEnvelope(params.identity, params.passcode);
+
+  const publicKeyJwk: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(params.identity.publicKeyJwk || {}).slice(0, 10)) {
+    publicKeyJwk[k] = v;
+  }
+
+  // Reserve ararat33 globally in uid_registry (write-once)
+  const uidRef = doc(db, "uid_registry", RESERVED_FOUNDER_UID);
+  try {
+    const uidSnap = await getDoc(uidRef);
+    if (!uidSnap.exists()) {
+      await setDoc(uidRef, {
+        uid: RESERVED_FOUNDER_UID,
+        aweId: founderAweId,
+        ownerType: "founder",
+        reserved: true,
+        createdAt: serverTimestamp()
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `uid_registry/${RESERVED_FOUNDER_UID}`);
+  }
+
+  // Create or update encrypted Founder account backup permanently bound to ararat33
+  const acctRef = doc(db, "admin_accounts", RESERVED_FOUNDER_UID);
+  try {
+    const acctSnap = await getDoc(acctRef);
+    if (!acctSnap.exists()) {
+      await setDoc(acctRef, {
+        ownerUid: user.uid,
+        ownerEmail: user.email,
+        founderUid: RESERVED_FOUNDER_UID,
+        founderAweId,
+        alias,
+        bio,
+        algorithm: params.identity.algorithm,
+        fingerprint: params.identity.fingerprint.slice(0, 64),
+        publicKeyJwk,
+        encryptedVault,
+        sealChecksum,
+        immutableUid: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(
+        acctRef,
+        {
+          alias,
+          bio,
+          encryptedVault,
+          sealChecksum,
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `admin_accounts/${RESERVED_FOUNDER_UID}`);
+  }
+
+  return { founderUid: RESERVED_FOUNDER_UID, founderAweId };
+}
+
+export async function restoreFounderAccountArarat33FromFirebase(
+  passcode: string
+): Promise<AweIdentity & { uid: string }> {
+  const { db, auth } = ensureFirebase();
+  const user = auth.currentUser;
+  if (!user || !user.email) {
+    throw new Error("Sign in with Google first to restore ararat33 Admin from Firestore.");
+  }
+  if (!user.emailVerified || user.email.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL) {
+    throw new Error(`Only verified Founder (${BOOTSTRAP_ADMIN_EMAIL}) can restore Admin ${RESERVED_FOUNDER_UID}.`);
+  }
+
+  const acctRef = doc(db, "admin_accounts", RESERVED_FOUNDER_UID);
+  let snap;
+  try {
+    snap = await getDoc(acctRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `admin_accounts/${RESERVED_FOUNDER_UID}`);
+  }
+  if (!snap.exists()) {
+    throw new Error(
+      `No ararat33 Admin vault is saved in Firestore yet. Sign in as Founder first and click "Save ararat33 in Firestore".`
+    );
+  }
+  const data = snap.data() as {
+    encryptedVault: EncryptedVaultEnvelope;
+    founderUid?: string;
+    alias?: string;
+    bio?: string;
+  };
+  const restored = await decryptFounderVaultEnvelope(data.encryptedVault, passcode);
+  return {
+    ...restored,
+    uid: RESERVED_FOUNDER_UID,
+    alias: data.alias || restored.alias,
+    bio: data.bio ?? restored.bio
+  };
+}
+

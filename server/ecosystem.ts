@@ -13,6 +13,7 @@ import {
   postJournalEntry
 } from "./ledger.ts";
 import type { RealtimeHub } from "./ws.ts";
+import { RESERVED_FOUNDER_UID } from "./adminAnchor.ts";
 
 export interface AwenetTldSpec {
   tld: string;
@@ -67,7 +68,10 @@ export function generateUniqueUid(store: AwenetDatabase): string {
     for (let i = 0; i < len; i++) {
       uid += SAFE_UID_ALPHABET[bytes[i] % SAFE_UID_ALPHABET.length];
     }
-    const exists = store.db.prepare("SELECT 1 FROM identities WHERE uid = ?").get(uid);
+    if (uid === RESERVED_FOUNDER_UID) continue;
+    const exists = store.db
+      .prepare("SELECT 1 FROM identities WHERE lower(uid) = lower(?) OR lower(alias) = lower(?)")
+      .get(uid, uid);
     if (!exists) return uid;
   }
   return `a${crypto.randomBytes(4).toString("hex")}`.slice(0, 9);
@@ -362,9 +366,28 @@ export function registerEcosystem(
       return;
     }
 
+    if (req.authUser!.role === "founder") {
+      const currentRow = store.db
+        .prepare("SELECT uid FROM identities WHERE awe_id = ?")
+        .get(req.authUser!.aweId) as { uid: string | null } | undefined;
+      if (currentRow?.uid?.toLowerCase() === RESERVED_FOUNDER_UID && parsed.data.uid !== RESERVED_FOUNDER_UID) {
+        res.status(403).json({
+          error: "founder_uid_immutable",
+          message: `Founder Admin permanent ID "${RESERVED_FOUNDER_UID}" is locked forever and cannot be changed.`
+        });
+        return;
+      }
+    } else if (parsed.data.uid === RESERVED_FOUNDER_UID) {
+      res.status(403).json({
+        error: "reserved_founder_uid",
+        message: `ID "${RESERVED_FOUNDER_UID}" is permanently reserved exclusively for the Founder Admin.`
+      });
+      return;
+    }
+
     const existing = store.db
-      .prepare("SELECT awe_id FROM identities WHERE uid = ? AND awe_id != ?")
-      .get(parsed.data.uid, req.authUser!.aweId) as { awe_id: string } | undefined;
+      .prepare("SELECT awe_id FROM identities WHERE (lower(uid) = lower(?) OR lower(alias) = lower(?)) AND awe_id != ?")
+      .get(parsed.data.uid, parsed.data.uid, req.authUser!.aweId) as { awe_id: string } | undefined;
     if (existing) {
       res.status(409).json({
         error: "uid_taken",

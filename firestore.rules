@@ -10,6 +10,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidUidFormat(uid) {
+      return uid is string && uid.size() >= 8 && uid.size() <= 10 && uid.matches('^[a-z0-9]{8,10}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -181,6 +185,107 @@ service cloud.firestore {
         && data.createdAt == request.time;
     }
 
+    function isValidEncryptedVaultMap(ev) {
+      return ev is map
+        && ev.keys().hasAll(['alg', 'kdf', 'iterations', 'salt', 'iv', 'ciphertext'])
+        && ev.keys().hasOnly(['alg', 'kdf', 'iterations', 'salt', 'iv', 'ciphertext'])
+        && ev.alg == 'AES-256-GCM'
+        && ev.kdf == 'PBKDF2-SHA256'
+        && ev.iterations is int
+        && ev.iterations >= 100000
+        && ev.iterations <= 500000
+        && ev.salt is string
+        && ev.salt.size() >= 16
+        && ev.salt.size() <= 128
+        && ev.iv is string
+        && ev.iv.size() >= 12
+        && ev.iv.size() <= 64
+        && ev.ciphertext is string
+        && ev.ciphertext.size() >= 32
+        && ev.ciphertext.size() <= 8192;
+    }
+
+    function isValidAdminAccount(data, accountId) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'ownerEmail',
+          'founderUid',
+          'founderAweId',
+          'alias',
+          'bio',
+          'algorithm',
+          'fingerprint',
+          'publicKeyJwk',
+          'encryptedVault',
+          'sealChecksum',
+          'immutableUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'ownerEmail',
+          'founderUid',
+          'founderAweId',
+          'alias',
+          'bio',
+          'algorithm',
+          'fingerprint',
+          'publicKeyJwk',
+          'encryptedVault',
+          'sealChecksum',
+          'immutableUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && accountId == 'ararat33'
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.ownerEmail is string
+        && data.ownerEmail.size() >= 5
+        && data.ownerEmail.size() <= 160
+        && data.ownerEmail == request.auth.token.email
+        && data.founderUid is string
+        && data.founderUid == 'ararat33'
+        && data.founderAweId is string
+        && data.founderAweId.size() >= 12
+        && data.founderAweId.size() <= 64
+        && data.founderAweId.matches('^awe_[a-zA-Z0-9_\\-]+$')
+        && data.alias is string
+        && data.alias.size() >= 1
+        && data.alias.size() <= 64
+        && data.bio is string
+        && data.bio.size() <= 400
+        && data.algorithm in ['Ed25519', 'ECDSA-P256']
+        && data.fingerprint is string
+        && data.fingerprint.size() >= 8
+        && data.fingerprint.size() <= 64
+        && data.publicKeyJwk is map
+        && data.publicKeyJwk.keys().size() <= 10
+        && isValidEncryptedVaultMap(data.encryptedVault)
+        && data.sealChecksum is string
+        && data.sealChecksum.size() >= 32
+        && data.sealChecksum.size() <= 128
+        && data.sealChecksum.matches('^[a-f0-9]+$')
+        && data.immutableUid is bool
+        && data.immutableUid == true
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUidRegistryEntry(data, uidParam) {
+      return data.keys().hasAll(['uid', 'aweId', 'ownerType', 'reserved', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'aweId', 'ownerType', 'reserved', 'createdAt'])
+        && isValidUidFormat(data.uid)
+        && data.uid == uidParam
+        && data.aweId is string
+        && data.aweId.size() >= 12
+        && data.aweId.size() <= 64
+        && data.aweId.matches('^awe_[a-zA-Z0-9_\\-]+$')
+        && data.ownerType in ['founder', 'neter']
+        && data.reserved is bool
+        && data.createdAt == request.time;
+    }
+
     // Boot-time connectivity probe doc
     match /test/connection {
       allow get: if true;
@@ -233,6 +338,43 @@ service cloud.firestore {
         && isBootstrapAdmin()
         && isValidAdminPrivateVault(incoming())
         && !exists(/databases/$(database)/documents/admin_vault/founder);
+      allow update, delete: if false;
+    }
+
+    // Permanent Founder Admin encrypted account bundle bound forever to ararat33
+    match /admin_accounts/{accountId} {
+      allow get: if isValidId(accountId) && accountId == 'ararat33' && isBootstrapAdmin();
+      allow list: if isBootstrapAdmin() && existing().ownerUid == request.auth.uid;
+      allow create: if isValidId(accountId)
+        && accountId == 'ararat33'
+        && isBootstrapAdmin()
+        && isValidAdminAccount(incoming(), accountId)
+        && incoming().createdAt == request.time
+        && !exists(/databases/$(database)/documents/admin_accounts/ararat33);
+      allow update: if isValidId(accountId)
+        && accountId == 'ararat33'
+        && isBootstrapAdmin()
+        && isValidAdminAccount(incoming(), accountId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().founderUid == existing().founderUid
+        && incoming().founderAweId == existing().founderAweId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['alias', 'bio', 'encryptedVault', 'sealChecksum', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Write-once global UID uniqueness lock table (reserves ararat33 exclusively for Founder Admin)
+    match /uid_registry/{uid} {
+      allow get: if isSignedIn() && isValidUidFormat(uid);
+      allow list: if false;
+      allow create: if isValidUidFormat(uid)
+        && isVerifiedUser()
+        && isValidUidRegistryEntry(incoming(), uid)
+        && !exists(/databases/$(database)/documents/uid_registry/$(uid))
+        && (
+          (uid == 'ararat33' && isBootstrapAdmin() && incoming().ownerType == 'founder' && incoming().reserved == true)
+          || (uid != 'ararat33' && incoming().ownerType == 'neter' && incoming().reserved == false)
+        );
       allow update, delete: if false;
     }
   }

@@ -35,6 +35,7 @@ import { AdminFounderChatbot } from "../admin/AdminFounderChatbot";
 import { AdminImmutableAnchorCard } from "../admin/AdminImmutableAnchorCard";
 import { AdminUserInspector } from "../admin/AdminUserInspector";
 import type { CommandCenterPayload } from "../admin/AdminTypes";
+import { BOOTSTRAP_ADMIN_EMAIL, signInAdminWithGoogle } from "../../core/firebaseAdminAnchor";
 
 interface BountySubmission {
   id: string;
@@ -116,6 +117,7 @@ export function GovernanceModule() {
     adminStatus,
     adminOverview,
     lockIntegrityError,
+    clearDeviceFounderSeal,
     networkOffline,
     offlineSession,
     claimOrUnlockFounder,
@@ -156,6 +158,8 @@ export function GovernanceModule() {
 
   const [passcode, setPasscode] = useState("");
   const [unlocking, setUnlocking] = useState(false);
+  const [recoveringSeal, setRecoveringSeal] = useState(false);
+  const [confirmFreshReset, setConfirmFreshReset] = useState(false);
 
   const [bounties, setBounties] = useState<BountyItem[]>([]);
   const [economy, setEconomy] = useState<EconomyOverview | null>(null);
@@ -679,32 +683,107 @@ export function GovernanceModule() {
             </span>
           </div>
           {adminStatus?.founderLocked || adminStatus?.founderExists || adminLockedByEnv ? (
-            <p className="text-xs leading-relaxed text-[#8FA2B7]">
-              {lockIntegrityError ? (
-                isHy
-                  ? "Անվտանգության արգելափակում․ այս սարքը նախկինում հաստատել է փակված Հիմնադրի Ադմինը, բայց ընթացիկ սերվերը չունի founder_lock։ Նոր Ադմին հաստատելն արգելված է մինչև ճիշտ հանգույցին միանալը։"
-                  : "Security fail-closed lock: this device previously verified a sealed Founder Admin, but the current server reports no founder_lock. Re-claiming Admin is blocked until connected to the authoritative Founder node."
-              ) : networkOffline || offlineSession ? (
-                isHy
-                  ? "Ադմինը անձեռնմխելի է և փակված է Local-First / առանց սերվերի ռեժիմում։ Ձեր սեփական տվյալները բնականոն աշխատում են, իսկ ադմինի հասանելիությունն ու հաստատումը հասանելի են միայն հիմնադրի սերվերին/հանգույցին միանալուց հետո։"
-                  : "Admin is sealed and untouchable in Local-First mode (no server/node connected). Your personal workspace keeps running normally, while Admin controls and claiming are locked until reconnected to the authoritative server."
-              ) : (
-                <>
-                  {isHy
-                    ? "Ադմինը արդեն հաստատված է և փակված ընդմիշտ․ նոր ադմին գրանցել կամ փոխել չի կարելի։ Անփոփոխ սեփականատեր՝ "
-                    : "Admin ownership is permanently verified and locked; no new admin can register or replace the Founder. Permanent owner: "}
-                  <span className="font-mono text-[#DFC07A]">
-                    {adminStatus?.lockedFounderAlias || "Founder"} ({adminStatus?.lockedFounderAweId || "sealed"})
-                  </span>
-                  .{" "}
-                  {isHy ? (
-                    <>Միայն հիմնադրի <span className="font-mono">.netskl</span> ֆայլը կամ գաղտնաբառը կարող է մտնել վահանակ։</>
-                  ) : (
-                    <>Only that Founder&apos;s <span className="font-mono">.netskl</span> keyfile or passcode can access Admin Command Center.</>
-                  )}
-                </>
+            <div className="space-y-3">
+              <p className="text-xs leading-relaxed text-[#8FA2B7]">
+                {lockIntegrityError ? (
+                  isHy
+                    ? "Անվտանգության արգելափակում․ այս սարքը նախկինում հաստատել է փակված Հիմնադրի Ադմինը, բայց ընթացիկ սերվերը նոր է կամ չունի founder_lock։ Նոր Ադմին հաստատելն արգելված է մինչև Հիմնադրի կողմից սարքի կնիքի վերահաստատումը կամ թարմացումը։"
+                    : "Security fail-closed lock: this device previously verified a sealed Founder Admin, but the current server reports no founder_lock (e.g. fresh/reset DB). Re-claiming Admin is paused until verified by the Founder."
+                ) : networkOffline || offlineSession ? (
+                  isHy
+                    ? "Ադմինը անձեռնմխելի է և փակված է Local-First / առանց սերվերի ռեժիմում։ Ձեր սեփական տվյալները բնականոն աշխատում են, իսկ ադմինի հասանելիությունն ու հաստատումը հասանելի են միայն հիմնադրի սերվերին/հանգույցին միանալուց հետո։"
+                    : "Admin is sealed and untouchable in Local-First mode (no server/node connected). Your personal workspace keeps running normally, while Admin controls and claiming are locked until reconnected to the authoritative server."
+                ) : (
+                  <>
+                    {isHy
+                      ? "Ադմինը արդեն հաստատված է և փակված ընդմիշտ․ նոր ադմին գրանցել կամ փոխել չի կարելի։ Անփոփոխ սեփականատեր՝ "
+                      : "Admin ownership is permanently verified and locked; no new admin can register or replace the Founder. Permanent owner: "}
+                    <span className="font-mono text-[#DFC07A]">
+                      {adminStatus?.lockedFounderAlias || "Founder"} ({adminStatus?.lockedFounderAweId || "sealed"})
+                    </span>
+                    .{" "}
+                    {isHy ? (
+                      <>Միայն հիմնադրի <span className="font-mono">.netskl</span> ֆայլը կամ գաղտնաբառը կարող է մտնել վահանակ։</>
+                    ) : (
+                      <>Only that Founder&apos;s <span className="font-mono">.netskl</span> keyfile or passcode can access Admin Command Center.</>
+                    )}
+                  </>
+                )}
+              </p>
+
+              {!networkOffline && lockIntegrityError && (
+                <div className="rounded-lg border border-[#DFC07A]/35 bg-[#0D141D] p-3.5 space-y-2.5 text-xs">
+                  <div className="font-semibold text-[#ECF1F7]">
+                    {isHy
+                      ? "Հիմնադրի վերականգնում (Եթե սերվերը թարմացվել կամ մաքրվել է)"
+                      : "Founder Recovery (When Connecting to a Fresh or Reset Server)"}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={recoveringSeal}
+                      onClick={async () => {
+                        setRecoveringSeal(true);
+                        try {
+                          const user = await signInAdminWithGoogle();
+                          if (!user.emailVerified || user.email?.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL) {
+                            notify(
+                              `Verified Google account must match Founder (${BOOTSTRAP_ADMIN_EMAIL}); got ${user.email || "unknown"}.`
+                            );
+                            return;
+                          }
+                          await clearDeviceFounderSeal();
+                        } catch (err) {
+                          notify(err instanceof Error ? err.message : "Google Founder verification failed.");
+                        } finally {
+                          setRecoveringSeal(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#DFC07A] px-3 py-1.5 text-xs font-semibold text-[#0D141D] disabled:opacity-60"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      {recoveringSeal
+                        ? isHy
+                          ? "Ստուգվում է…"
+                          : "Verifying…"
+                        : isHy
+                          ? `Հաստատել Google-ով (${BOOTSTRAP_ADMIN_EMAIL})`
+                          : `Verify Google Founder (${BOOTSTRAP_ADMIN_EMAIL})`}
+                    </button>
+
+                    {!confirmFreshReset ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmFreshReset(true)}
+                        className="rounded-lg border border-[#2B3C52] px-3 py-1.5 text-xs text-[#9EB0C3] hover:text-[#ECF1F7]"
+                      >
+                        {isHy ? "Մաքրել հին սարքի կնիքը (Նոր սերվեր)" : "Clear Stale Device Seal (Fresh Server)"}
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await clearDeviceFounderSeal();
+                            setConfirmFreshReset(false);
+                          }}
+                          className="rounded-lg bg-[#4EC49F] px-3 py-1.5 text-xs font-semibold text-[#081216]"
+                        >
+                          {isHy ? "Հաստատել՝ սերվերը նոր է" : "Confirm: Reset Device Seal"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmFreshReset(false)}
+                          className="rounded-lg border border-[#2B3C52] px-2.5 py-1.5 text-xs text-[#8FA2B7]"
+                        >
+                          {isHy ? "Չեղարկել" : "Cancel"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
-            </p>
+            </div>
           ) : (
             <>
               <p className="text-xs text-[#8FA2B7]">

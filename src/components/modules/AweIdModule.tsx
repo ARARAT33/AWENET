@@ -26,7 +26,7 @@ import {
   shortId,
   triggerFileDownload
 } from "../../core/crypto";
-import { evaluatePasscodeStrength } from "../../core/localAccountVault";
+import { evaluatePasscodeStrength, RESERVED_FOUNDER_UID } from "../../core/localAccountVault";
 import { PWAInstallButton } from "../PWAInstallButton";
 import { usePWAInstall } from "../../hooks/usePWAInstall";
 
@@ -98,6 +98,10 @@ export function AweIdModule() {
     }
     if (!/^[a-z0-9]{8,10}$/.test(cleaned)) {
       setUidAvailability("invalid");
+      return;
+    }
+    if (cleaned === RESERVED_FOUNDER_UID && identity.role !== "founder") {
+      setUidAvailability("taken");
       return;
     }
     const timer = window.setTimeout(() => {
@@ -304,7 +308,9 @@ export function AweIdModule() {
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className="flex items-center gap-1.5 font-semibold text-[#F3F7FC]">
               <AtSign className="h-3.5 w-3.5 text-[#DFC07A]" />
-              Messenger UID (8–10 chars, user-editable unique handle)
+              {identity.role === "founder" && (identity.uid || "").toLowerCase() === RESERVED_FOUNDER_UID
+                ? `Permanent Founder Admin ID (${RESERVED_FOUNDER_UID} · Locked Forever)`
+                : "Messenger UID (8–10 chars, unique per NETER)"}
             </span>
             <button
               type="button"
@@ -322,26 +328,39 @@ export function AweIdModule() {
           <div className="flex gap-2">
             <input
               value={uidInput}
+              readOnly={identity.role === "founder" && (identity.uid || "").toLowerCase() === RESERVED_FOUNDER_UID}
               onChange={e => setUidInput(e.target.value.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10))}
               placeholder="e.g. ararat2026"
               minLength={8}
               maxLength={10}
               className={`min-w-0 flex-1 rounded-lg border bg-[#0A0F16] px-3 py-2 font-mono text-xs text-[#ECF1F7] ${
                 uidAvailability === "taken" ? "border-rose-500/70" : "border-[#223042]"
-              }`}
+              } ${identity.role === "founder" && (identity.uid || "").toLowerCase() === RESERVED_FOUNDER_UID ? "opacity-80 cursor-not-allowed" : ""}`}
             />
-            <button
-              type="submit"
-              disabled={savingUid || uidAvailability === "taken" || uidAvailability === "invalid"}
-              className="rounded-lg bg-[#DFC07A] px-4 py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-50"
-            >
-              {savingUid ? "Saving…" : "Save UID"}
-            </button>
+            {!(identity.role === "founder" && (identity.uid || "").toLowerCase() === RESERVED_FOUNDER_UID) && (
+              <button
+                type="submit"
+                disabled={savingUid || uidAvailability === "taken" || uidAvailability === "invalid"}
+                className="rounded-lg bg-[#DFC07A] px-4 py-2 text-xs font-semibold text-[#0B1017] hover:bg-[#EBD296] disabled:opacity-50"
+              >
+                {savingUid ? "Saving…" : "Save UID"}
+              </button>
+            )}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <span className="text-[#7E92A8]">Only UID (and Alias/Bio) can be changed. AWE-ID, Fingerprint, Node IDs, and File IDs stay permanently fixed.</span>
+            <span className="text-[#7E92A8]">
+              {identity.role === "founder" && (identity.uid || "").toLowerCase() === RESERVED_FOUNDER_UID
+                ? `Your Admin ID (${RESERVED_FOUNDER_UID}) is permanently fixed in SQLite and Firestore and cannot be claimed by any other user.`
+                : "Every UID is strictly unique across AWENET. Permanent ID ararat33 is exclusively reserved for Founder Admin."}
+            </span>
             {uidAvailability === "available" && <span className="text-[#4EC49F]">UID unique &amp; available ✓</span>}
-            {uidAvailability === "taken" && <span className="text-rose-400">UID already registered by another operator</span>}
+            {uidAvailability === "taken" && (
+              <span className="text-rose-400">
+                {uidInput.trim().toLowerCase() === RESERVED_FOUNDER_UID
+                  ? `Reserved exclusively for Founder Admin (${RESERVED_FOUNDER_UID})`
+                  : "UID already registered by another operator"}
+              </span>
+            )}
             {uidAvailability === "invalid" && <span className="text-amber-300">Must be 8–10 lowercase a-z / 0-9</span>}
           </div>
         </form>

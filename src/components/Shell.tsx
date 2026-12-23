@@ -502,14 +502,23 @@ export function Shell({ children }: { children: React.ReactNode }) {
                 <strong>Admin Sealed &amp; Frozen:</strong> This device previously verified a locked Founder Admin, but the current server has no lock. Your data works normally; Admin claiming is blocked.
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => void retryNetwork()}
-              className="inline-flex items-center gap-1 rounded-lg bg-[#DFC07A] px-2.5 py-1 text-[11px] font-semibold text-[#0B1017]"
-            >
-              <RefreshCw className="h-3 w-3" />
-              Re-verify
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveModule("governance")}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#DFC07A]/55 bg-[#0D141D] px-2.5 py-1 text-[11px] font-semibold text-[#DFC07A] hover:bg-[#182231]"
+              >
+                Recover / Reset Seal
+              </button>
+              <button
+                type="button"
+                onClick={() => void retryNetwork()}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#DFC07A] px-2.5 py-1 text-[11px] font-semibold text-[#0B1017]"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Re-verify
+              </button>
+            </div>
           </div>
         )}
 

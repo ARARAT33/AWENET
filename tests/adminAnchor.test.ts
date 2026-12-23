@@ -60,13 +60,65 @@ test("Multi-location immutable Admin Vault & Firebase receipt enforcement across
     const founderHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${founder.token}` };
     const attackerHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${attacker.token}` };
 
-    // 1. Founder claims & seals permanently
+    // 1. Founder claims & seals permanently — and permanently receives reserved UID "ararat33"
     const claimRes = await fetch(`${server.baseUrl}/api/admin/claim-founder`, {
       method: "POST",
       headers: founderHeaders,
       body: JSON.stringify({ passcode: "UltraSecurePass77!" })
     });
     assert.equal(claimRes.status, 200);
+    const claimJson = (await claimRes.json()) as { ok: boolean; identity: { aweId: string; uid: string; role: string } };
+    assert.equal(claimJson.identity.role, "founder");
+    assert.equal(claimJson.identity.uid, "ararat33");
+
+    // 1b. Founder cannot change UID away from permanent ararat33
+    const founderUidChange = await fetch(`${server.baseUrl}/api/identities/uid`, {
+      method: "PATCH",
+      headers: founderHeaders,
+      body: JSON.stringify({ uid: "other1234" })
+    });
+    assert.equal(founderUidChange.status, 403);
+    const founderUidBody = (await founderUidChange.json()) as { error: string };
+    assert.equal(founderUidBody.error, "founder_uid_immutable");
+
+    // 1c. Regular user cannot claim UID ararat33, alias ararat33, or duplicate another user's UID
+    const attackerTakeArarat33 = await fetch(`${server.baseUrl}/api/identities/uid`, {
+      method: "PATCH",
+      headers: attackerHeaders,
+      body: JSON.stringify({ uid: "ararat33" })
+    });
+    assert.equal(attackerTakeArarat33.status, 403);
+
+    const attackerAliasArarat33 = await fetch(`${server.baseUrl}/api/identities/me`, {
+      method: "PATCH",
+      headers: attackerHeaders,
+      body: JSON.stringify({ alias: "ararat33", bio: "" })
+    });
+    assert.equal(attackerAliasArarat33.status, 403);
+
+    // Check duplicate UID rejection between two regular users
+    const peer = await registerUser(server.baseUrl, "UniquePeer1");
+    const peerHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${peer.token}` };
+    const peerUidSet = await fetch(`${server.baseUrl}/api/identities/uid`, {
+      method: "PATCH",
+      headers: peerHeaders,
+      body: JSON.stringify({ uid: "peeruniq9" })
+    });
+    assert.equal(peerUidSet.status, 200);
+
+    const attackerDuplicateUid = await fetch(`${server.baseUrl}/api/identities/uid`, {
+      method: "PATCH",
+      headers: attackerHeaders,
+      body: JSON.stringify({ uid: "PEERUNIQ9" })
+    });
+    assert.equal(attackerDuplicateUid.status, 409);
+
+    // Availability endpoint blocks ararat33 for both alias and uid
+    const availRes = await fetch(`${server.baseUrl}/api/auth/check-availability?alias=ararat33&uid=ararat33`);
+    assert.equal(availRes.status, 200);
+    const availJson = (await availRes.json()) as { aliasAvailable: boolean; uidAvailable: boolean };
+    assert.equal(availJson.aliasAvailable, false);
+    assert.equal(availJson.uidAvailable, false);
 
     // 2. Verify SQLite + Disk Vault + Backup Archive mirrors all match
     const statusRes = await fetch(`${server.baseUrl}/api/admin/status`, { headers: founderHeaders });
@@ -174,7 +226,7 @@ test("Multi-location immutable Admin Vault & Firebase receipt enforcement across
     assert.equal(fedJson.adminAnchor.firebaseAnchored, true);
     assert.equal(JSON.stringify(fedJson).includes("araratavetisyan"), false);
 
-    // 8. Even if primary SQLite DB files are deleted, surviving disk seals block another identity claiming Admin!
+    // 8. Even if primary SQLite DB files are deleted, surviving disk seals block another identity claiming Admin, and register with alias ararat33 is blocked!
     await server.instance.close();
     for (const f of ["awenet.sqlite3", "awenet.sqlite3-wal", "awenet.sqlite3-shm"]) {
       const p = path.join(dir, f);
@@ -190,6 +242,34 @@ test("Multi-location immutable Admin Vault & Firebase receipt enforcement across
     assert.equal(intruderClaim.status, 403);
     const intruderBody = (await intruderClaim.json()) as { error: string };
     assert.equal(intruderBody.error, "founder_sealed_on_disk");
+
+    // Verify alias "ararat33" registration is blocked even on a fresh server
+    const { publicKey: rPub, privateKey: rPriv } = crypto.generateKeyPairSync("ed25519");
+    const rJwk = rPub.export({ format: "jwk" }) as JsonWebKey;
+    const { aweId: rAweId } = computeAweIdFromJwk(rJwk);
+    const rChalRes = await fetch(`${server.baseUrl}/api/auth/challenge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ aweId: rAweId, purpose: "register" })
+    });
+    const rChal = (await rChalRes.json()) as { nonce: string; transcript: string };
+    const rSig = crypto.sign(null, Buffer.from(rChal.transcript, "utf8"), rPriv).toString("base64");
+    const rReg = await fetch(`${server.baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        algorithm: "Ed25519",
+        publicKeyJwk: rJwk,
+        alias: "ararat33",
+        deviceLabel: "Blocked",
+        devicePlatform: "Node",
+        nonce: rChal.nonce,
+        signature: rSig
+      })
+    });
+    assert.equal(rReg.status, 409);
+    const rRegBody = (await rReg.json()) as { error: string };
+    assert.equal(rRegBody.error, "reserved_founder_uid");
   } finally {
     if (prevPass === undefined) delete process.env.AWENET_FOUNDER_PASSCODE;
     else process.env.AWENET_FOUNDER_PASSCODE = prevPass;

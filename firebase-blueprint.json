@@ -179,6 +179,123 @@
         }
       },
       "required": ["ownerUid", "ownerEmail", "founderAweId", "primaryNodeHint", "sealChecksum", "immutable", "createdAt"]
+    },
+    "AdminAccountVault": {
+      "title": "AdminAccountVault",
+      "description": "Encrypted, PII-isolated Founder Admin account backup permanently bound to fixed ID ararat33 and restored seamlessly across servers.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "founderUid": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 10,
+          "pattern": "^ararat33$"
+        },
+        "founderAweId": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 64,
+          "pattern": "^awe_[a-zA-Z0-9_\\-]+$"
+        },
+        "alias": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "bio": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": ["Ed25519", "ECDSA-P256"]
+        },
+        "fingerprint": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64
+        },
+        "publicKeyJwk": {
+          "type": "object"
+        },
+        "encryptedVault": {
+          "type": "object"
+        },
+        "sealChecksum": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 128,
+          "pattern": "^[a-f0-9]+$"
+        },
+        "immutableUid": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "ownerEmail",
+        "founderUid",
+        "founderAweId",
+        "alias",
+        "bio",
+        "algorithm",
+        "fingerprint",
+        "publicKeyJwk",
+        "encryptedVault",
+        "sealChecksum",
+        "immutableUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UidRegistryEntry": {
+      "title": "UidRegistryEntry",
+      "description": "Write-once global uniqueness lock ensuring no two NETERs or admins can ever claim the same UID (with ararat33 reserved solely for Founder Admin).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 10,
+          "pattern": "^[a-z0-9]{8,10}$"
+        },
+        "aweId": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 64,
+          "pattern": "^awe_[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerType": {
+          "type": "string",
+          "enum": ["founder", "neter"]
+        },
+        "reserved": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "aweId", "ownerType", "reserved", "createdAt"]
     }
   },
   "firestore": {
@@ -197,6 +314,14 @@
     "/admin_vault/{vaultId}": {
       "schema": { "$ref": "#/entities/AdminPrivateVault" },
       "description": "Private PII-isolated write-once Founder Admin vault accessible solely to verified Admin."
+    },
+    "/admin_accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/AdminAccountVault" },
+      "description": "Permanent PII-isolated Founder Admin encrypted account bundle bound forever to ararat33."
+    },
+    "/uid_registry/{uid}": {
+      "schema": { "$ref": "#/entities/UidRegistryEntry" },
+      "description": "Write-once global UID uniqueness registry reserving ararat33 exclusively for the Founder Admin."
     }
   }
 }

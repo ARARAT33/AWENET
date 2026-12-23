@@ -31,6 +31,7 @@ import {
   createSealedLocalAccount,
   hashLocalPasscode,
   matchLocalAccountByIdentifier,
+  RESERVED_FOUNDER_UID,
   toAccountSummary,
   verifyAccountIntegrity,
   verifyLocalPasscode,
@@ -44,7 +45,11 @@ import {
   type BiometricCapabilities
 } from "../core/biometrics";
 import { exportNeterBundle, importNeterBundle } from "../core/neterBundle";
-import { initFirebaseAnchorOnBoot, type FounderAnchorInput } from "../core/firebaseAdminAnchor";
+import {
+  initFirebaseAnchorOnBoot,
+  restoreFounderAccountArarat33FromFirebase,
+  type FounderAnchorInput
+} from "../core/firebaseAdminAnchor";
 import { ZeroServerMesh, type WebRtcSessionState } from "../core/mesh";
 import type { AweIdentity, KeyAlgorithm, ModuleId } from "../types/awenet";
 
@@ -398,6 +403,7 @@ interface AwenetContextValue {
   pendingSyncCount: number;
   syncOfflineQueue: () => Promise<void>;
   lockIntegrityError: boolean;
+  clearDeviceFounderSeal: () => Promise<void>;
   retryNetwork: () => Promise<void>;
   onlineUsers: string[];
   localKeypair: AweIdentity | null;
@@ -587,6 +593,7 @@ interface AwenetContextValue {
   dismissBroadcast: (id: string) => void;
   claimOrUnlockFounder: (passcode: string) => Promise<void>;
   lockFounderForever: () => Promise<void>;
+  restoreFounderFromFirebase: (passcode: string) => Promise<void>;
   recordServerFirebaseAnchorReceipt: (receipt: {
     projectId: string;
     databaseId: string;
@@ -906,6 +913,20 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     recordFounderSealIfPresent(res.founderLocked, res.founderExists);
     return res;
   }, [recordFounderSealIfPresent]);
+
+  const clearDeviceFounderSeal = useCallback(async () => {
+    try {
+      window.localStorage.removeItem(FOUNDER_SEAL_KEY);
+    } catch {
+      // ignore
+    }
+    setLockIntegrityError(false);
+    await refreshHealth();
+    if (tokenRef.current) {
+      await refreshAdminStatus();
+    }
+    notify("Cleared stale browser Founder seal. You can now claim/verify Admin or connect Firebase.");
+  }, [notify, refreshAdminStatus, refreshHealth]);
 
   const refreshAdminOverview = useCallback(async () => {
     const res = await apiRequest<AdminOverview>("GET", "/api/admin/overview");
@@ -2160,6 +2181,12 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   const updateUid = useCallback(
     async (newUid: string) => {
       const cleanUid = newUid.trim().toLowerCase();
+      if (identity?.role === "founder" && (identity.uid || "").toLowerCase() === RESERVED_FOUNDER_UID && cleanUid !== RESERVED_FOUNDER_UID) {
+        throw new Error(`Founder Admin permanent ID "${RESERVED_FOUNDER_UID}" is locked forever and cannot be changed.`);
+      }
+      if (identity?.role !== "founder" && cleanUid === RESERVED_FOUNDER_UID) {
+        throw new Error(`ID "${RESERVED_FOUNDER_UID}" is permanently reserved exclusively for the Founder Admin.`);
+      }
       try {
         const res = await apiRequest<{ ok: boolean; uid: string }>("PATCH", "/api/identities/uid", { uid: cleanUid });
         setIdentity(prev => (prev ? { ...prev, uid: res.uid } : prev));
@@ -2706,6 +2733,135 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     notify("Founder Admin is now permanently locked to your AWE-ID.");
   }, [adminStatus?.isFounder, lockIntegrityError, networkOffline, notify, refreshAdminOverview, refreshAdminStatus]);
 
+  const restoreFounderFromFirebase = useCallback(
+    async (passcode: string) => {
+      const cleanPass = passcode.trim();
+      if (cleanPass.length < 4) {
+        throw new Error("Enter your Founder passcode (min 4 chars) to decrypt and restore ararat33.");
+      }
+      const restored = await restoreFounderAccountArarat33FromFirebase(cleanPass);
+      try {
+        window.localStorage.removeItem(FOUNDER_SEAL_KEY);
+      } catch {
+        // ignore
+      }
+      setLockIntegrityError(false);
+
+      const kp: AweIdentity = {
+        aweId: restored.aweId,
+        algorithm: restored.algorithm,
+        publicKeyJwk: restored.publicKeyJwk,
+        privateKeyJwk: restored.privateKeyJwk,
+        fingerprint: restored.fingerprint,
+        alias: restored.alias,
+        bio: restored.bio || "",
+        createdAt: restored.createdAt,
+        isFounderProfile: true,
+        devices: []
+      };
+
+      try {
+        // Try logging in with restored cryptographic key first; if server DB is fresh, register & claim ararat33 Founder!
+        let loggedInIdentity: ServerIdentity | null = null;
+        let token = "";
+        try {
+          const ch = await apiRequest<{ nonce: string; transcript: string }>("POST", "/api/auth/challenge", {
+            aweId: kp.aweId,
+            purpose: "login"
+          });
+          const signature = await signText(ch.transcript, kp);
+          const loginRes = await apiRequest<{ token: string; identity: ServerIdentity }>("POST", "/api/auth/login", {
+            aweId: kp.aweId,
+            nonce: ch.nonce,
+            signature,
+            deviceLabel: `${detectPlatformLabel()} Founder`,
+            devicePlatform: detectPlatformLabel()
+          });
+          token = loginRes.token;
+          loggedInIdentity = loginRes.identity;
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401 && err.code === "identity_not_found") {
+            const ch = await apiRequest<{ nonce: string; transcript: string }>("POST", "/api/auth/challenge", {
+              aweId: kp.aweId,
+              purpose: "register"
+            });
+            const signature = await signText(ch.transcript, kp);
+            const regRes = await apiRequest<{ token: string; identity: ServerIdentity }>("POST", "/api/auth/register", {
+              algorithm: kp.algorithm,
+              publicKeyJwk: kp.publicKeyJwk,
+              alias: kp.alias || "Founder",
+              bio: kp.bio || "",
+              deviceLabel: `${detectPlatformLabel()} Founder`,
+              devicePlatform: detectPlatformLabel(),
+              nonce: ch.nonce,
+              signature
+            });
+            token = regRes.token;
+            loggedInIdentity = regRes.identity;
+          } else {
+            throw err;
+          }
+        }
+
+        if (!loggedInIdentity || !token) {
+          throw new Error("Could not establish server session for restored ararat33 Founder.");
+        }
+
+        await establishSession(kp, token, loggedInIdentity, {
+          passcode: cleanPass,
+          netsklIssued: true
+        });
+        await apiRequest("PUT", "/api/auth/passcode", { passcode: cleanPass });
+
+        if (loggedInIdentity.role !== "founder" || (loggedInIdentity.uid || "").toLowerCase() !== RESERVED_FOUNDER_UID) {
+          const claimRes = await apiRequest<{ ok: boolean; identity: ServerIdentity }>("POST", "/api/admin/claim-founder", {
+            passcode: cleanPass.length >= 8 ? cleanPass : `${cleanPass}0000`.slice(0, 8)
+          });
+          setIdentity(claimRes.identity);
+          await syncAccountSealFromIdentity(claimRes.identity, { passcode: cleanPass, netsklIssued: true });
+        }
+
+        await Promise.all([refreshHealth(), refreshAdminStatus(), refreshAdminOverview()]);
+        setActiveModule("governance");
+        notify(`Restored Founder Admin (${RESERVED_FOUNDER_UID}) from Firestore cleanly.`);
+      } catch (err) {
+        if (!isNetworkUnreachableError(err)) throw err;
+        const existing = await dbGetKv<LocalAccountRecord>(accountStorageKey(kp.aweId));
+        const sealed =
+          existing && (await verifyAccountIntegrity(existing))
+            ? existing
+            : await createSealedLocalAccount({
+                aweId: kp.aweId,
+                uid: RESERVED_FOUNDER_UID,
+                alias: kp.alias || "Founder",
+                bio: kp.bio || "",
+                algorithm: kp.algorithm,
+                publicKeyJwk: kp.publicKeyJwk,
+                fingerprint: kp.fingerprint,
+                role: "founder",
+                createdAt: kp.createdAt,
+                netsklIssued: true,
+                hasServerSync: false,
+                passcode: cleanPass
+              });
+        if (!existing) await saveLocalAccountRecord(sealed);
+        await openOfflineAccountSession(sealed, kp);
+        notify(`Restored ${RESERVED_FOUNDER_UID} locally from Firestore vault (offline mode).`);
+      }
+    },
+    [
+      establishSession,
+      notify,
+      openOfflineAccountSession,
+      refreshAdminOverview,
+      refreshAdminStatus,
+      refreshHealth,
+      saveLocalAccountRecord,
+      setActiveModule,
+      syncAccountSealFromIdentity
+    ]
+  );
+
   const recordServerFirebaseAnchorReceipt = useCallback(
     async (receipt: {
       projectId: string;
@@ -2893,6 +3049,8 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     dismissBroadcast,
     claimOrUnlockFounder,
     lockFounderForever,
+    clearDeviceFounderSeal,
+    restoreFounderFromFirebase,
     recordServerFirebaseAnchorReceipt,
     refreshAdminOverview,
     updateProtocolConfig,

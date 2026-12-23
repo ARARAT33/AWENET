@@ -66,6 +66,7 @@ export interface LocalAccountSummary {
 export const ACCOUNT_INDEX_KEY = "account_index:v1";
 export const PBKDF2_ITERATIONS = 150_000;
 export const MIN_PASSCODE_LENGTH = 4;
+export const RESERVED_FOUNDER_UID = "ararat33";
 
 const enc = new TextEncoder();
 
@@ -237,17 +238,21 @@ export async function verifyLocalPasscode(
   };
 }
 
-export function validateLocalUid(rawUid: string): string {
+export function validateLocalUid(rawUid: string, role: "member" | "founder" = "member"): string {
   const clean = rawUid.trim().toLowerCase();
   if (!/^[a-z0-9]{8,10}$/.test(clean)) {
     throw new Error("UID must be 8–10 lowercase letters or digits (a-z, 0-9).");
+  }
+  if (clean === RESERVED_FOUNDER_UID && role !== "founder") {
+    throw new Error(`ID "${RESERVED_FOUNDER_UID}" is permanently reserved exclusively for the Founder Admin.`);
   }
   return clean;
 }
 
 export function deriveFallbackUid(aweId: string): string {
   const stripped = aweId.toLowerCase().replace(/[^a-z0-9]/g, "");
-  return (stripped.slice(3, 13) || stripped.slice(0, 10)).padEnd(8, "0").slice(0, 10);
+  const raw = (stripped.slice(3, 13) || stripped.slice(0, 10)).padEnd(8, "0").slice(0, 10);
+  return raw === RESERVED_FOUNDER_UID ? `u${raw.slice(1)}` : raw;
 }
 
 export function evaluatePasscodeStrength(passcode: string): {
@@ -289,9 +294,13 @@ export async function createSealedLocalAccount(params: {
 }): Promise<LocalAccountRecord> {
   const createdAt = params.createdAt ?? Date.now();
   const role: "member" | "founder" = params.role === "founder" ? "founder" : "member";
-  const uid = params.uid && /^[a-z0-9]{8,10}$/.test(params.uid.toLowerCase())
-    ? params.uid.toLowerCase()
-    : deriveFallbackUid(params.aweId);
+  const candidateUid = params.uid?.trim().toLowerCase() || "";
+  const uid =
+    candidateUid && /^[a-z0-9]{8,10}$/.test(candidateUid) && (candidateUid !== RESERVED_FOUNDER_UID || role === "founder")
+      ? candidateUid
+      : role === "founder"
+        ? RESERVED_FOUNDER_UID
+        : deriveFallbackUid(params.aweId);
 
   let passcodeRecord: LocalPasscodeRecord | null = null;
   if (params.passcode && params.passcode.trim().length >= MIN_PASSCODE_LENGTH) {
@@ -333,11 +342,22 @@ export function applyImmutableProfileUpdate(
   existing: LocalAccountRecord,
   patch: { uid?: string; alias?: string; bio?: string }
 ): LocalAccountRecord {
-  const nextUid = patch.uid !== undefined ? validateLocalUid(patch.uid) : existing.uid;
-  const nextAlias =
+  let nextUid = existing.uid;
+  if (patch.uid !== undefined) {
+    const validated = validateLocalUid(patch.uid, existing.role);
+    if (existing.role === "founder" && existing.uid.toLowerCase() === RESERVED_FOUNDER_UID && validated !== RESERVED_FOUNDER_UID) {
+      throw new Error(`Founder Admin permanent ID "${RESERVED_FOUNDER_UID}" is locked forever and cannot be changed.`);
+    }
+    nextUid = validated;
+  }
+  const nextAliasRaw =
     patch.alias !== undefined
       ? patch.alias.trim().slice(0, 32) || existing.alias
       : existing.alias;
+  if (nextAliasRaw.toLowerCase() === RESERVED_FOUNDER_UID && existing.role !== "founder") {
+    throw new Error(`ID "${RESERVED_FOUNDER_UID}" is permanently reserved exclusively for the Founder Admin.`);
+  }
+  const nextAlias = nextAliasRaw;
   const nextBio =
     patch.bio !== undefined
       ? patch.bio.trim().slice(0, 240)
