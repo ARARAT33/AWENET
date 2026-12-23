@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import {
@@ -3489,30 +3490,49 @@ export function createAwenetServer(opts?: {
 }
 
 // Start standalone HTTP + WebSocket + Vite/Static server when executed directly
+const currentFile = fileURLToPath(import.meta.url);
+const safeRealpath = (targetPath: string): string => {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+};
 const isDirectRun =
-  process.argv[1] &&
-  path.resolve(process.argv[1]).toLowerCase() === path.resolve(new URL(import.meta.url).pathname).toLowerCase();
+  Boolean(process.argv[1]) &&
+  safeRealpath(process.argv[1]).toLowerCase() === safeRealpath(currentFile).toLowerCase();
 
 if (isDirectRun) {
-  const port = Number(process.env.PORT || 3000);
+  const parsedPort = Number.parseInt(process.env.PORT ?? "3000", 10);
+  const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
   const host = "0.0.0.0";
   const instance = createAwenetServer();
 
-  (async () => {
-    const distDir = path.resolve(process.cwd(), "dist");
-    const isProd = process.env.NODE_ENV === "production" || (fs.existsSync(distDir) && !process.env.DEV_VITE);
+  instance.httpServer.on("error", err => {
+    console.error("Failed to bind AWENET HTTP server:", err);
+    process.exit(1);
+  });
 
-    if (process.env.NODE_ENV !== "production" && !isProd) {
-      const { createServer: createViteServer } = await import("vite");
-      const vite = await createViteServer({
-        server: { middlewareMode: true, allowedHosts: true },
-        appType: "spa"
-      });
-      instance.app.use(vite.middlewares);
-    } else if (fs.existsSync(distDir)) {
+  (async () => {
+    const appRootDir = path.dirname(currentFile);
+    const appDistDir = path.join(appRootDir, "dist");
+    const cwdDistDir = path.resolve(process.cwd(), "dist");
+    const distDir = fs.existsSync(appDistDir) ? appDistDir : cwdDistDir;
+    const hasDist = fs.existsSync(distDir);
+    const isProd = process.env.NODE_ENV === "production" || (hasDist && !process.env.DEV_VITE);
+
+    if (hasDist && isProd) {
       instance.app.use(express.static(distDir));
       instance.app.all(/.*/, (_req, res) => {
         res.sendFile(path.join(distDir, "index.html"));
+      });
+    } else if (process.env.NODE_ENV === "production") {
+      console.warn(`AWENET starting in production mode without built dist/ directory (checked ${appDistDir} and ${cwdDistDir}).`);
+      instance.app.all(/.*/, (_req, res) => {
+        res.status(503).json({
+          error: "frontend_build_missing",
+          message: "Built frontend assets (dist/) are missing. Run npm run build before starting in production."
+        });
       });
     } else {
       const { createServer: createViteServer } = await import("vite");

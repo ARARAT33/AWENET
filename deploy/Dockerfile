@@ -15,6 +15,7 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server.ts ./
 COPY --from=builder /app/server ./server
+COPY --from=builder /app/src ./src
 COPY --from=builder /app/cli ./cli
 COPY --from=builder /app/scripts ./scripts
 COPY --from=builder /app/public ./public
@@ -22,5 +23,5 @@ RUN mkdir -p /app/data/uploads && chown -R node:node /app/data
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:3000/api/health || exit 1
-CMD ["npx", "tsx", "server.ts"]
+  CMD wget -qO- "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1
+CMD ["./node_modules/.bin/tsx", "server.ts"]
