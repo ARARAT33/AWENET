@@ -71,7 +71,16 @@ import {
   normalizeCustomUiConfig,
   type LocalCustomUiConfig
 } from "../core/customUiEngine";
-import { buildRegionalThemeCss, type GeoPolicyRecord } from "../core/geoControlEngine";
+import {
+  buildRegionalThemeCss,
+  SEASONAL_UI_PRESETS,
+  type GeoPolicyRecord
+} from "../core/geoControlEngine";
+import {
+  applyDynamicBrowserIcon,
+  resolveAppIconConfig,
+  type AppIconConfig
+} from "../core/appIconEngine";
 import type { AweIdentity, KeyAlgorithm, ModuleId } from "../types/awenet";
 
 export interface ServerDevice {
@@ -396,6 +405,14 @@ export interface AppearanceConfig {
   defaultTheme: "dark" | "light";
   tagline: string;
   announcement: string;
+  brandTitle?: string;
+  badgeText?: string;
+  seasonalPreset?: string;
+  appIconVariant?: string;
+  appIconColorA?: string;
+  appIconColorB?: string;
+  appIconBg?: string;
+  appIconSymbol?: string;
 }
 
 export interface BuiltinApp {
@@ -460,6 +477,7 @@ interface AwenetContextValue {
   setGeoPreviewCode: (code: string | null) => void;
   refreshGeoPolicy: (overrideCode?: string) => Promise<void>;
   appearance: AppearanceConfig;
+  activeAppIcon: AppIconConfig;
   builtinApps: BuiltinApp[];
   refreshAppearance: () => Promise<AppearanceConfig | null>;
   authFactors: AuthFactorsInfo | null;
@@ -1330,11 +1348,84 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     void refreshGeoPolicy();
   }, [refreshGeoPolicy]);
 
+  const activeAppIcon = React.useMemo<AppIconConfig>(() => {
+    const regionalPresetId = activeGeoPolicy?.effective?.uiTheme?.presetId;
+    if (regionalPresetId && regionalPresetId !== "default") {
+      const matched = SEASONAL_UI_PRESETS.find(p => p.id === regionalPresetId);
+      if (matched) {
+        return resolveAppIconConfig({
+          appIconVariant: matched.iconVariant,
+          seasonalPreset: matched.id
+        });
+      }
+      return resolveAppIconConfig({
+        appIconVariant: "custom",
+        appIconColorA: activeGeoPolicy?.effective?.uiTheme?.accentHex,
+        appIconColorB: activeGeoPolicy?.effective?.uiTheme?.tealHex,
+        appIconBg: activeGeoPolicy?.effective?.uiTheme?.canvasBgHex,
+        appIconSymbol:
+          activeGeoPolicy?.effective?.uiTheme?.particleEffect === "snow" ||
+          activeGeoPolicy?.effective?.uiTheme?.particleEffect === "frost"
+            ? "snowflake"
+            : activeGeoPolicy?.effective?.uiTheme?.particleEffect === "petals"
+              ? "blossom"
+              : activeGeoPolicy?.effective?.uiTheme?.particleEffect === "leaves"
+                ? "leaf"
+                : activeGeoPolicy?.effective?.uiTheme?.particleEffect === "sunbeams"
+                  ? "sun"
+                  : activeGeoPolicy?.effective?.uiTheme?.particleEffect === "waterdrops"
+                    ? "droplet"
+                    : activeGeoPolicy?.effective?.uiTheme?.particleEffect === "newyear"
+                      ? "star"
+                      : "aurora"
+      });
+    }
+    return resolveAppIconConfig({
+      appIconVariant: appearance.appIconVariant,
+      appIconColorA: appearance.appIconColorA,
+      appIconColorB: appearance.appIconColorB,
+      appIconBg: appearance.appIconBg,
+      appIconSymbol: appearance.appIconSymbol,
+      seasonalPreset: appearance.seasonalPreset
+    });
+  }, [activeGeoPolicy, appearance]);
+
+  useEffect(() => {
+    applyDynamicBrowserIcon(activeAppIcon, appearance.brandTitle || "AWENET");
+  }, [activeAppIcon, appearance.brandTitle]);
+
   useEffect(() => {
     if (typeof document === "undefined") return;
     let styleEl = document.getElementById("awenet-admin-geo-css") as HTMLStyleElement | null;
     const regionalTheme = activeGeoPolicy?.effective?.uiTheme;
-    const cssText = !customUi.enabled && regionalTheme ? buildRegionalThemeCss(regionalTheme) : "";
+    const hasRegionalOverride = Boolean(
+      regionalTheme &&
+        (regionalTheme.presetId !== "default" ||
+          Boolean(regionalTheme.customCss?.trim()) ||
+          regionalTheme.particleEffect !== "none")
+    );
+    let cssText = "";
+    if (!customUi.enabled) {
+      if (hasRegionalOverride && regionalTheme) {
+        cssText = buildRegionalThemeCss(regionalTheme);
+      } else if (appearance.seasonalPreset && appearance.seasonalPreset !== "default") {
+        const preset = SEASONAL_UI_PRESETS.find(p => p.id === appearance.seasonalPreset);
+        if (preset) {
+          cssText = buildRegionalThemeCss({
+            presetId: preset.id,
+            customName: preset.label,
+            accentHex: preset.accentHex,
+            tealHex: preset.tealHex,
+            canvasBgHex: preset.canvasBgHex,
+            surfaceBgHex: preset.surfaceBgHex,
+            textHex: preset.textHex,
+            particleEffect: preset.particleEffect,
+            greeting: preset.greeting,
+            customCss: preset.customCss
+          });
+        }
+      }
+    }
     if (!cssText) {
       if (styleEl) styleEl.textContent = "";
       return;
@@ -1345,7 +1436,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       document.head.appendChild(styleEl);
     }
     styleEl.textContent = cssText;
-  }, [activeGeoPolicy, customUi.enabled]);
+  }, [activeGeoPolicy, appearance.seasonalPreset, customUi.enabled]);
 
   const refreshAll = useCallback(async () => {
     await Promise.all([
@@ -3390,6 +3481,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     setGeoPreviewCode,
     refreshGeoPolicy,
     appearance,
+    activeAppIcon,
     builtinApps,
     refreshAppearance,
     authFactors,

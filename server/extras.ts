@@ -1008,11 +1008,21 @@ export function registerExtras(
       .object({
         defaultTheme: z.enum(["dark", "light"]).optional(),
         tagline: z.string().trim().max(160).optional(),
-        announcement: z.string().trim().max(300).optional()
+        announcement: z.string().trim().max(300).optional(),
+        brandTitle: z.string().trim().min(1).max(32).optional(),
+        badgeText: z.string().trim().max(12).optional(),
+        seasonalPreset: z.string().trim().max(48).optional(),
+        appIconVariant: z.string().trim().max(48).optional(),
+        appIconColorA: z.string().regex(/^#[0-9a-fA-F]{3,6}$/).optional(),
+        appIconColorB: z.string().regex(/^#[0-9a-fA-F]{3,6}$/).optional(),
+        appIconBg: z.string().regex(/^#[0-9a-fA-F]{3,6}$/).optional(),
+        appIconSymbol: z
+          .enum(["mesh", "snowflake", "blossom", "sun", "leaf", "star", "droplet", "ararat", "aurora", "shield"])
+          .optional()
       })
       .safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "validation_error" });
+      res.status(400).json({ error: "validation_error", details: parsed.error.flatten() });
       return;
     }
     const next = { ...getAppearanceConfig(), ...parsed.data };

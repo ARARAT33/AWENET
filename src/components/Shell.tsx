@@ -47,6 +47,7 @@ import {
 import { useAwenet } from "../context/AwenetContext";
 import { shortId, triggerFileDownload } from "../core/crypto";
 import { renderInterpolatedShellHtml } from "../core/customUiEngine";
+import { SEASONAL_UI_PRESETS } from "../core/geoControlEngine";
 import { OfflineIndicator, PWAInstallButton } from "./PWAInstallButton";
 import { AtmosphereCanvas } from "./AtmosphereCanvas";
 import { SurfaceModeSwitch } from "./SurfaceModeSwitch";
@@ -126,7 +127,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
     activeGeoPolicy,
     geoPreviewCode,
     setGeoPreviewCode,
-    refreshGeoPolicy
+    refreshGeoPolicy,
+    appearance,
+    activeAppIcon
   } = useAwenet();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -209,7 +212,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <AwenetAnimatedLogo
             size="sm"
             showWordmark
-            brandTitle={customUi.enabled ? customUi.customBrandTitle : "AWENET"}
+            iconConfig={activeAppIcon}
+            brandTitle={
+              customUi.enabled && customUi.customBrandTitle
+                ? customUi.customBrandTitle
+                : appearance.brandTitle || "AWENET"
+            }
+            badgeText={appearance.badgeText || "NET"}
           />
         </button>
       </div>
@@ -346,7 +355,11 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const isFocusMode = customUi.enabled && customUi.layoutMode === "focus";
   const hideSidebar = isCustomShell || isTopDock || isFocusMode;
   const geoEff = activeGeoPolicy?.effective;
-  const geoGreeting = geoEff?.uiTheme?.greeting || "";
+  const globalSeasonalPreset =
+    appearance.seasonalPreset && appearance.seasonalPreset !== "default"
+      ? SEASONAL_UI_PRESETS.find(p => p.id === appearance.seasonalPreset)
+      : undefined;
+  const geoGreeting = geoEff?.uiTheme?.greeting || globalSeasonalPreset?.greeting || "";
   const geoBadge = geoEff?.privileges?.badgeLabel || "";
 
   const handleCustomShellClick = (e: React.MouseEvent<HTMLDivElement>) => {

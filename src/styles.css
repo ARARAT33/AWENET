@@ -549,3 +549,33 @@ h1, h2, h3, .font-display {
     animation: none !important;
   }
 }
+
+/* Real OpenStreetMap (Leaflet) crisp UI polish */
+.aw-osm-tooltip.leaflet-tooltip {
+  background: rgba(255, 255, 255, 0.96) !important;
+  border: 1px solid rgba(15, 23, 42, 0.14) !important;
+  border-radius: 12px !important;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.16) !important;
+  padding: 6px 10px !important;
+  color: #0f172a !important;
+}
+.aw-osm-tooltip.leaflet-tooltip-top::before {
+  border-top-color: rgba(255, 255, 255, 0.96) !important;
+}
+.leaflet-container {
+  font-family: var(--font-sans) !important;
+  z-index: 1;
+}
+.leaflet-control-zoom a {
+  background: rgba(255, 255, 255, 0.94) !important;
+  color: #0f172a !important;
+  border-color: rgba(15, 23, 42, 0.14) !important;
+}
+.leaflet-control-zoom a:hover {
+  background: #ffffff !important;
+}
+.leaflet-control-attribution {
+  background: rgba(255, 255, 255, 0.78) !important;
+  color: #475569 !important;
+  font-size: 9.5px !important;
+}

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Bot, Check, Copy, FileText, Send, Trash2 } from "lucide-react";
 import { apiRequest, ApiError } from "../../core/api";
+import { useAwenet } from "../../context/AwenetContext";
 import type { CommandCenterMetrics, FounderAiMessage } from "./AdminTypes";
 
 type AiMode = "executive" | "security" | "economy" | "strategy";
@@ -27,6 +28,18 @@ const QUICK_PROMPTS_EN: Array<{ label: string; prompt: string }> = [
   {
     label: "Growth & Bounties",
     prompt: "Draft 3 high-impact ecosystem bounty ideas for AWENET builders with fair ONECOIN rewards."
+  },
+  {
+    label: "New Year UI & Icon",
+    prompt: "Switch the global AWENET theme and app icon to the bright New Year Holiday theme with snowflakes and festive gold stars."
+  },
+  {
+    label: "Winter Snow Look",
+    prompt: "Change the global AWENET interface and app icon to Arctic Winter Frost with drifting snowflakes."
+  },
+  {
+    label: "Spring Blossom Look",
+    prompt: "Change the global AWENET interface and app icon to bright Spring Blossom with sakura petals."
   }
 ];
 
@@ -40,16 +53,17 @@ const QUICK_PROMPTS_HY: Array<{ label: string; prompt: string }> = [
     prompt: "Վերլուծիր մեր ընթացիկ պրոտոկոլի կարգավորումները, սեսիաների ակտիվությունը և հանգույցների ռիսկերը։"
   },
   {
-    label: "ONEBANK ռազմավարություն",
-    prompt: "Առաջարկիր ONEBANK միջնորդավճարների, bounty առաջադրանքների և Cloud եկամուտների օպտիմալացման 3 կոնկրետ քայլ։"
+    label: "Ամանորյա UI և Իկոն",
+    prompt: "Փոխիր AWENET-ի ընդհանուր տեսքն ու հավելվածի իկոնը դեպի բաց Ամանորյա տոնական թեմա՝ փաթիլներով և ոսկե աստղերով։"
   },
   {
-    label: "Զարգացում և Bounty",
-    prompt: "Առաջարկիր 3 օգտակար էկոհամակարգային bounty գաղափար AWENET ծրագրավորողների համար։"
+    label: "Գարնանային Ծաղկունք",
+    prompt: "Փոխիր AWENET-ի տեսքն ու իկոնը դեպի բաց Գարնանային ծաղկունք՝ ծաղիկների թերթիկներով։"
   }
 ];
 
 export function AdminFounderChatbot({ metrics, notify, lang = "en" }: AdminFounderChatbotProps) {
+  const { refreshAppearance, refreshGeoPolicy } = useAwenet();
   const quickPrompts = lang === "hy" ? QUICK_PROMPTS_HY : QUICK_PROMPTS_EN;
   const [messages, setMessages] = useState<FounderAiMessage[]>([]);
   const [mode, setMode] = useState<AiMode>("executive");
@@ -99,6 +113,7 @@ export function AdminFounderChatbot({ metrics, notify, lang = "en" }: AdminFound
       const res = await apiRequest<{
         ok: boolean;
         reply: string;
+        appliedActions?: string[];
         userMessage: FounderAiMessage;
         aiMessage: FounderAiMessage;
       }>("POST", "/api/admin/ai", { prompt: clean, mode });
@@ -109,6 +124,10 @@ export function AdminFounderChatbot({ metrics, notify, lang = "en" }: AdminFound
         res.userMessage,
         res.aiMessage
       ]);
+      if (res.appliedActions && res.appliedActions.length > 0) {
+        await Promise.all([refreshAppearance(), refreshGeoPolicy()]);
+        notify(`AI applied: ${res.appliedActions.join(" · ")}`);
+      }
     } catch (err) {
       setMessages(prev => prev.filter(m => m.id !== optimisticId));
       if (err instanceof ApiError && err.code === "ai_not_configured") {

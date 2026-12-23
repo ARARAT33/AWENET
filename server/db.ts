@@ -37,7 +37,15 @@ export const DEFAULT_PROTOCOL_CONFIG = {
 export const DEFAULT_APPEARANCE_CONFIG = {
   defaultTheme: "light" as "dark" | "light",
   tagline: "Private Browser · Signed Chat · Sovereign Economy",
-  announcement: ""
+  announcement: "",
+  brandTitle: "AWENET",
+  badgeText: "NET",
+  seasonalPreset: "default",
+  appIconVariant: "default",
+  appIconColorA: "#8F4F43",
+  appIconColorB: "#DFC07A",
+  appIconBg: "#FFFBF9",
+  appIconSymbol: "mesh"
 };
 
 export const DEFAULT_EXCHANGE_RATES = [

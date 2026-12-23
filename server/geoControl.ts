@@ -296,7 +296,7 @@ const geoPolicySchema = z.object({
     surfaceBgHex: z.string().regex(/^#[0-9a-fA-F]{3,6}$/).default("#111924"),
     textHex: z.string().regex(/^#[0-9a-fA-F]{3,6}$/).default("#ECF1F7"),
     particleEffect: z
-      .enum(["none", "snow", "petals", "leaves", "sunbeams", "frost", "sparks", "waterdrops", "aurora"])
+      .enum(["none", "snow", "newyear", "petals", "leaves", "sunbeams", "frost", "sparks", "waterdrops", "aurora"])
       .default("none"),
     greeting: z.string().trim().max(200).default(""),
     customCss: z.string().max(12000).default(""),
@@ -601,7 +601,7 @@ export function registerGeoControlRoutes(
           textHex: { type: Type.STRING },
           particleEffect: {
             type: Type.STRING,
-            enum: ["none", "snow", "petals", "leaves", "sunbeams", "frost", "sparks", "waterdrops", "aurora"]
+            enum: ["none", "snow", "newyear", "petals", "leaves", "sunbeams", "frost", "sparks", "waterdrops", "aurora"]
           },
           greeting: { type: Type.STRING },
           customCss: { type: Type.STRING }
@@ -622,7 +622,7 @@ export function registerGeoControlRoutes(
       const interaction = await ai.interactions.create({
         model: "gemini-helium",
         system_instruction:
-          "You are AWENET Regional UI Designer AI. Given a country/continent and admin aesthetic request (holiday, seasonal, cultural, futuristic), return strictly high-contrast accessible dark-base hex colors (#RRGGBB) and optional safe CSS targeting .aw-geo-ribbon without @import or scripts.",
+          "You are AWENET Regional UI Designer AI. Given a country/continent and admin aesthetic request (holiday, seasonal, cultural, futuristic), return strictly high-contrast accessible LIGHT/BRIGHT airy hex colors (#RRGGBB) with luminous pastel backgrounds, crisp dark ink textHex, vibrant accentHex and tealHex, and optional safe CSS targeting .aw-geo-ribbon and .aw-liquid-orb-1..3 without @import or scripts. Only choose dark colors if the admin explicitly asks for dark/night mode.",
         input: `Design a cohesive regional UI theme for ${parsed.data.regionName} (${parsed.data.regionCode}). Request: ${parsed.data.prompt}`,
         response_format: {
           type: "text",
@@ -640,6 +640,7 @@ export function registerGeoControlRoutes(
       const validEffects = new Set([
         "none",
         "snow",
+        "newyear",
         "petals",
         "leaves",
         "sunbeams",
@@ -655,11 +656,11 @@ export function registerGeoControlRoutes(
       const uiTheme = {
         presetId: `ai_${crypto.randomBytes(3).toString("hex")}`,
         customName: String(generated.customName || `${parsed.data.regionName} AI Theme`).slice(0, 72),
-        accentHex: validHex(generated.accentHex, "#DFC07A"),
-        tealHex: validHex(generated.tealHex, "#4EC49F"),
-        canvasBgHex: validHex(generated.canvasBgHex, "#0A0F16"),
-        surfaceBgHex: validHex(generated.surfaceBgHex, "#111924"),
-        textHex: validHex(generated.textHex, "#ECF1F7"),
+        accentHex: validHex(generated.accentHex, "#0369A1"),
+        tealHex: validHex(generated.tealHex, "#0E8F63"),
+        canvasBgHex: validHex(generated.canvasBgHex, "#F5FAFF"),
+        surfaceBgHex: validHex(generated.surfaceBgHex, "#FFFFFF"),
+        textHex: validHex(generated.textHex, "#1E293B"),
         particleEffect,
         greeting: String(generated.greeting || "").slice(0, 180),
         customCss: String(generated.customCss || "").slice(0, 4000),

@@ -1,3 +1,5 @@
+import { getCountryByCode } from "./worldCountries.ts";
+
 export type GeoRegionType = "global" | "continent" | "country";
 
 export type GeoAccessMode = "allow" | "read_only" | "block_requests" | "privileged_vip";
@@ -5,6 +7,7 @@ export type GeoAccessMode = "allow" | "read_only" | "block_requests" | "privileg
 export type RegionalParticleEffect =
   | "none"
   | "snow"
+  | "newyear"
   | "petals"
   | "leaves"
   | "sunbeams"
@@ -74,6 +77,8 @@ export interface SeasonalUiPreset {
   id: string;
   label: string;
   labelHy: string;
+  isLight: boolean;
+  iconVariant: string;
   particleEffect: RegionalParticleEffect;
   accentHex: string;
   tealHex: string;
@@ -181,12 +186,14 @@ export const SEASONAL_UI_PRESETS: SeasonalUiPreset[] = [
     id: "default",
     label: "Default AWENET",
     labelHy: "Ստանդարտ AWENET",
+    isLight: true,
+    iconVariant: "default",
     particleEffect: "none",
-    accentHex: "#DFC07A",
-    tealHex: "#4EC49F",
-    canvasBgHex: "#0A0F16",
-    surfaceBgHex: "#111924",
-    textHex: "#ECF1F7",
+    accentHex: "#8F4F43",
+    tealHex: "#1D8A68",
+    canvasBgHex: "#FFFBF9",
+    surfaceBgHex: "#FFFFFF",
+    textHex: "#231F20",
     greeting: "",
     customCss: ""
   },
@@ -194,105 +201,121 @@ export const SEASONAL_UI_PRESETS: SeasonalUiPreset[] = [
     id: "new_year",
     label: "New Year Holiday (Ամանորյա)",
     labelHy: "Ամանորյա Տոնական",
+    isLight: true,
+    iconVariant: "new_year",
     particleEffect: "snow",
     accentHex: "#F5C563",
-    tealHex: "#34D399",
-    canvasBgHex: "#0B111E",
-    surfaceBgHex: "#131C2E",
-    textHex: "#F8FAFC",
+    tealHex: "#0E8F63",
+    canvasBgHex: "#FFFBF3",
+    surfaceBgHex: "#FFFFFF",
+    textHex: "#1E2233",
     greeting: "Շնորհավոր Ամանոր և Սուրբ Ծնունդ · Happy New Year from AWENET!",
-    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(245,197,99,0.18), rgba(225,29,72,0.16), rgba(52,211,153,0.16)); }`
+    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(245,197,99,0.28), rgba(200,45,77,0.12), rgba(14,143,99,0.18)); border-color: rgba(212,155,39,0.45) !important; } .aw-liquid-orb-1 { background: radial-gradient(circle, rgba(245,197,99,0.34), transparent 72%) !important; } .aw-liquid-orb-2 { background: radial-gradient(circle, rgba(14,143,99,0.22), transparent 72%) !important; } .aw-liquid-orb-3 { background: radial-gradient(circle, rgba(200,45,77,0.14), transparent 72%) !important; }`
   },
   {
     id: "spring",
     label: "Spring Blossom (Գարնանային)",
     labelHy: "Գարնանային Ծաղկունք",
+    isLight: true,
+    iconVariant: "spring",
     particleEffect: "petals",
-    accentHex: "#F472B6",
-    tealHex: "#34D399",
-    canvasBgHex: "#0D1514",
-    surfaceBgHex: "#14201E",
-    textHex: "#F2FBF7",
-    greeting: "Գարնանային թարմացում AWENET-ում · Spring Blossom Mode",
-    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(244,114,182,0.16), rgba(52,211,153,0.16)); }`
+    accentHex: "#D6337A",
+    tealHex: "#1F8A68",
+    canvasBgHex: "#FFF7FA",
+    surfaceBgHex: "#FFFFFF",
+    textHex: "#2E1624",
+    greeting: "Գարնանային ծաղկունք AWENET-ում · Spring Blossom Mode",
+    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(244,114,182,0.22), rgba(254,240,138,0.25), rgba(52,211,153,0.2)); border-color: rgba(214,51,122,0.32) !important; } .aw-liquid-orb-1 { background: radial-gradient(circle, rgba(249,168,212,0.42), transparent 72%) !important; } .aw-liquid-orb-2 { background: radial-gradient(circle, rgba(110,231,183,0.32), transparent 72%) !important; } .aw-liquid-orb-3 { background: radial-gradient(circle, rgba(253,230,138,0.28), transparent 72%) !important; }`
   },
   {
     id: "summer",
     label: "Summer Sun (Ամառային)",
     labelHy: "Ամառային Արևոտ",
+    isLight: true,
+    iconVariant: "summer",
     particleEffect: "sunbeams",
-    accentHex: "#FBBF24",
-    tealHex: "#2DD4BF",
-    canvasBgHex: "#12100B",
-    surfaceBgHex: "#1C1810",
-    textHex: "#FEFCE8",
-    greeting: "Ամառային արևոտ AWENET · Summer Coast Mode",
-    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(251,191,36,0.18), rgba(45,212,191,0.16)); }`
+    accentHex: "#C97A00",
+    tealHex: "#0284C7",
+    canvasBgHex: "#FFFDF2",
+    surfaceBgHex: "#FFFFFF",
+    textHex: "#2B1E08",
+    greeting: "Ամառային արևոտ AWENET · Summer Sunlit Mode",
+    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(251,191,36,0.26), rgba(56,189,248,0.2)); border-color: rgba(201,122,0,0.32) !important; } .aw-liquid-orb-1 { background: radial-gradient(circle, rgba(253,224,71,0.36), transparent 72%) !important; } .aw-liquid-orb-2 { background: radial-gradient(circle, rgba(56,189,248,0.28), transparent 72%) !important; } .aw-liquid-orb-3 { background: radial-gradient(circle, rgba(251,146,60,0.22), transparent 72%) !important; }`
   },
   {
     id: "autumn",
     label: "Golden Autumn (Աշնանային)",
     labelHy: "Ոսկե Աշուն",
+    isLight: true,
+    iconVariant: "autumn",
     particleEffect: "leaves",
-    accentHex: "#F97316",
-    tealHex: "#EAB308",
-    canvasBgHex: "#160F0B",
-    surfaceBgHex: "#211711",
-    textHex: "#FFF7ED",
-    greeting: "Ոսկե Աշնանային AWENET · Autumn Harvest Mode",
-    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(249,115,22,0.18), rgba(234,179,8,0.16)); }`
+    accentHex: "#C2410C",
+    tealHex: "#B45309",
+    canvasBgHex: "#FFF8F0",
+    surfaceBgHex: "#FFFFFF",
+    textHex: "#2C1608",
+    greeting: "Ոսկե Աշնանային AWENET · Golden Harvest Mode",
+    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(249,115,22,0.22), rgba(245,158,11,0.22), rgba(180,83,9,0.16)); border-color: rgba(194,65,12,0.32) !important; } .aw-liquid-orb-1 { background: radial-gradient(circle, rgba(253,186,116,0.42), transparent 72%) !important; } .aw-liquid-orb-2 { background: radial-gradient(circle, rgba(252,211,77,0.32), transparent 72%) !important; } .aw-liquid-orb-3 { background: radial-gradient(circle, rgba(248,113,113,0.18), transparent 72%) !important; }`
   },
   {
     id: "winter",
     label: "Arctic Winter (Ձմեռային)",
-    labelHy: "Ձմեռային Սառույց",
+    labelHy: "Ձմեռային Բյուրեղ",
+    isLight: true,
+    iconVariant: "winter",
     particleEffect: "frost",
-    accentHex: "#7DD3FC",
-    tealHex: "#38BDF8",
-    canvasBgHex: "#08101C",
-    surfaceBgHex: "#0F1B2D",
-    textHex: "#F0F9FF",
-    greeting: "Ձմեռային բյուրեղյա AWENET · Arctic Frost Mode",
-    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(125,211,252,0.18), rgba(56,189,248,0.14)); }`
+    accentHex: "#0369A1",
+    tealHex: "#0EA5E9",
+    canvasBgHex: "#F2F8FF",
+    surfaceBgHex: "#FFFFFF",
+    textHex: "#0F2942",
+    greeting: "Ձմեռային բյուրեղյա AWENET · Winter Frost Mode",
+    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(186,230,253,0.48), rgba(224,242,254,0.65), rgba(125,211,252,0.32)); border-color: rgba(14,165,233,0.35) !important; } .aw-liquid-orb-1 { background: radial-gradient(circle, rgba(125,211,252,0.38), transparent 72%) !important; } .aw-liquid-orb-2 { background: radial-gradient(circle, rgba(191,219,254,0.44), transparent 72%) !important; } .aw-liquid-orb-3 { background: radial-gradient(circle, rgba(165,243,252,0.32), transparent 72%) !important; }`
   },
   {
     id: "vardavar",
     label: "Vardavar Water (Վարդավառ)",
     labelHy: "Վարդավառ",
+    isLight: true,
+    iconVariant: "vardavar",
     particleEffect: "waterdrops",
-    accentHex: "#38BDF8",
-    tealHex: "#F59E0B",
-    canvasBgHex: "#07131D",
-    surfaceBgHex: "#0D1E2C",
-    textHex: "#ECFEFF",
+    accentHex: "#0284C7",
+    tealHex: "#D97706",
+    canvasBgHex: "#F0FBFF",
+    surfaceBgHex: "#FFFFFF",
+    textHex: "#0C2D48",
     greeting: "Շնորհավոր Վարդավառ · Vardavar Splash Mode!",
-    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(56,189,248,0.2), rgba(245,158,11,0.16)); }`
+    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(56,189,248,0.28), rgba(251,191,36,0.2)); border-color: rgba(2,132,199,0.35) !important; } .aw-liquid-orb-1 { background: radial-gradient(circle, rgba(125,211,252,0.4), transparent 72%) !important; } .aw-liquid-orb-2 { background: radial-gradient(circle, rgba(253,230,138,0.26), transparent 72%) !important; }`
   },
   {
     id: "armenian_heritage",
     label: "Armenian Apricot & Tufa (Հայկական)",
     labelHy: "Հայկական Ծիրան և Տուֆ",
+    isLight: true,
+    iconVariant: "armenian_heritage",
     particleEffect: "sparks",
-    accentHex: "#F59E0B",
-    tealHex: "#E07A5F",
-    canvasBgHex: "#140D0B",
-    surfaceBgHex: "#1E1411",
-    textHex: "#FDF4EF",
+    accentHex: "#C2410C",
+    tealHex: "#1D4ED8",
+    canvasBgHex: "#FFF8F3",
+    surfaceBgHex: "#FFFFFF",
+    textHex: "#2B1810",
     greeting: "Հայաստանյան Հատուկ Տեսք · Armenian Heritage Theme",
-    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(220,38,38,0.16), rgba(37,99,235,0.14), rgba(245,158,11,0.18)); }`
+    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(220,38,38,0.14), rgba(37,99,235,0.14), rgba(245,158,11,0.22)); border-color: rgba(194,65,12,0.32) !important; } .aw-liquid-orb-1 { background: radial-gradient(circle, rgba(251,146,60,0.28), transparent 72%) !important; } .aw-liquid-orb-2 { background: radial-gradient(circle, rgba(96,165,250,0.2), transparent 72%) !important; }`
   },
   {
     id: "cyber_aurora",
-    label: "Cyber Aurora",
-    labelHy: "Կիբեր Ավրորա",
+    label: "Opal Aurora",
+    labelHy: "Օպալ Ավրորա",
+    isLight: true,
+    iconVariant: "cyber_aurora",
     particleEffect: "aurora",
-    accentHex: "#A78BFA",
-    tealHex: "#22D3EE",
-    canvasBgHex: "#070914",
-    surfaceBgHex: "#0E1326",
-    textHex: "#F5F3FF",
-    greeting: "High-Throughput Cyber Aurora Network",
-    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(167,139,250,0.18), rgba(34,211,238,0.16)); }`
+    accentHex: "#6D28D9",
+    tealHex: "#0891B2",
+    canvasBgHex: "#F6F3FF",
+    surfaceBgHex: "#FFFFFF",
+    textHex: "#1E1438",
+    greeting: "Luminous Opal Aurora Network",
+    customCss: `.aw-geo-ribbon { background: linear-gradient(90deg, rgba(167,139,250,0.24), rgba(34,211,238,0.22)); border-color: rgba(109,40,217,0.3) !important; } .aw-liquid-orb-1 { background: radial-gradient(circle, rgba(196,181,253,0.42), transparent 72%) !important; } .aw-liquid-orb-2 { background: radial-gradient(circle, rgba(103,232,249,0.32), transparent 72%) !important; }`
   }
 ];
 
@@ -344,7 +367,22 @@ export function createDefaultGeoPolicy(descriptor: GeoRegionDescriptor): GeoPoli
 
 export function findRegionDescriptor(code: string): GeoRegionDescriptor | null {
   const norm = code.trim().toUpperCase();
-  return WORLD_REGIONS.find(r => r.code === norm) || null;
+  const pinned = WORLD_REGIONS.find(r => r.code === norm);
+  if (pinned) return pinned;
+  const iso = getCountryByCode(norm);
+  if (iso) {
+    return {
+      code: iso.code,
+      type: "country",
+      name: iso.name,
+      nameHy: iso.nameHy || iso.name,
+      continentCode: iso.continentCode,
+      x: 480,
+      y: 220,
+      matchTokens: iso.matchTokens && iso.matchTokens.length > 0 ? iso.matchTokens : [iso.code.toLowerCase(), iso.name.toLowerCase()]
+    };
+  }
+  return null;
 }
 
 export function countryToContinentCode(countryCode: string): string {
@@ -440,6 +478,16 @@ export function resolveEffectiveGeoPolicy(
   };
 }
 
+function isHexLight(hex: string): boolean {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 3 && clean.length !== 6) return false;
+  const full = clean.length === 3 ? clean.split("").map(c => c + c).join("") : clean;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return (r * 299 + g * 587 + b * 114) / 1000 > 150;
+}
+
 export function buildRegionalThemeCss(theme: GeoUiThemeConfig): string {
   if (!theme) return "";
   const hasThemeOverride =
@@ -448,11 +496,14 @@ export function buildRegionalThemeCss(theme: GeoUiThemeConfig): string {
     theme.particleEffect !== "none";
   if (!hasThemeOverride) return "";
 
-  const accent = /^#[0-9a-fA-F]{3,6}$/.test(theme.accentHex) ? theme.accentHex : "#DFC07A";
-  const teal = /^#[0-9a-fA-F]{3,6}$/.test(theme.tealHex) ? theme.tealHex : "#4EC49F";
-  const bg = /^#[0-9a-fA-F]{3,6}$/.test(theme.canvasBgHex) ? theme.canvasBgHex : "#0A0F16";
-  const surface = /^#[0-9a-fA-F]{3,6}$/.test(theme.surfaceBgHex) ? theme.surfaceBgHex : "#111924";
-  const text = /^#[0-9a-fA-F]{3,6}$/.test(theme.textHex) ? theme.textHex : "#ECF1F7";
+  const accent = /^#[0-9a-fA-F]{3,6}$/.test(theme.accentHex) ? theme.accentHex : "#8F4F43";
+  const teal = /^#[0-9a-fA-F]{3,6}$/.test(theme.tealHex) ? theme.tealHex : "#1D8A68";
+  const bg = /^#[0-9a-fA-F]{3,6}$/.test(theme.canvasBgHex) ? theme.canvasBgHex : "#FFFBF9";
+  const surface = /^#[0-9a-fA-F]{3,6}$/.test(theme.surfaceBgHex) ? theme.surfaceBgHex : "#FFFFFF";
+  const text = /^#[0-9a-fA-F]{3,6}$/.test(theme.textHex) ? theme.textHex : "#231F20";
+  const light = isHexLight(bg);
+  const accentTextOnBg = light ? (isHexLight(accent) ? "#1F1B18" : accent) : accent;
+  const btnFg = isHexLight(accent) ? "#1A1617" : "#FFFFFF";
   const safeCustom = (theme.customCss || "")
     .slice(0, 12000)
     .replace(/@import\b/gi, "/* blocked */")
@@ -477,7 +528,8 @@ export function buildRegionalThemeCss(theme: GeoUiThemeConfig): string {
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#0A0F16\\],
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#0A0F16\\]\\/90,
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#0B1119\\],
-:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#090E15\\] {
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#090E15\\],
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#080D14\\] {
   background-color: ${bg} !important;
 }
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#0D141D\\],
@@ -496,18 +548,32 @@ export function buildRegionalThemeCss(theme: GeoUiThemeConfig): string {
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#192434\\],
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#1A2636\\],
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#1B2738\\] {
-  background-color: color-mix(in srgb, ${surface} 82%, ${accent} 18%) !important;
+  background-color: color-mix(in srgb, ${surface} 84%, ${accent} 16%) !important;
+}
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .border-\\[\\#182433\\],
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .border-\\[\\#1B2838\\],
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .border-\\[\\#1E2C3D\\],
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .border-\\[\\#223042\\],
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .border-\\[\\#243245\\],
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .border-\\[\\#28384D\\],
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .border-\\[\\#2A3A4F\\],
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .border-\\[\\#2B3C52\\],
+:root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .border-\\[\\#32455D\\] {
+  border-color: color-mix(in srgb, ${accent} 22%, ${light ? "#D8D2CE" : "#223042"}) !important;
 }
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root section.rounded-xl,
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root form.rounded-xl,
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .aw-glass {
   background: color-mix(in srgb, ${surface} 86%, transparent) !important;
-  border-color: color-mix(in srgb, ${accent} 24%, transparent) !important;
+  border-color: color-mix(in srgb, ${accent} 26%, transparent) !important;
+  backdrop-filter: blur(18px) saturate(145%);
+  box-shadow: ${light ? "0 10px 30px rgba(30, 35, 50, 0.06), inset 0 1px 0 rgba(255,255,255,0.85)" : "0 12px 32px rgba(0,0,0,0.28)"};
 }
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root aside,
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root header {
-  background-color: color-mix(in srgb, ${bg} 88%, ${surface} 12%) !important;
-  border-color: color-mix(in srgb, ${text} 15%, transparent) !important;
+  background-color: color-mix(in srgb, ${bg} 82%, ${surface} 18%) !important;
+  border-color: color-mix(in srgb, ${accent} 18%, transparent) !important;
+  backdrop-filter: blur(18px) saturate(145%);
 }
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .text-\\[\\#ECF1F7\\],
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .text-\\[\\#F3F7FC\\],
@@ -520,29 +586,29 @@ export function buildRegionalThemeCss(theme: GeoUiThemeConfig): string {
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .text-\\[\\#9EB0C3\\],
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .text-\\[\\#92A5B9\\],
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .text-\\[\\#8FA2B7\\] {
-  color: color-mix(in srgb, ${text} 76%, ${surface}) !important;
+  color: color-mix(in srgb, ${text} 74%, ${surface}) !important;
 }
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .text-\\[\\#7E92A8\\],
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .text-\\[\\#6B8098\\] {
-  color: color-mix(in srgb, ${text} 58%, ${surface}) !important;
+  color: color-mix(in srgb, ${text} 56%, ${surface}) !important;
 }
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .text-\\[\\#DFC07A\\],
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .text-\\[\\#EBD296\\] {
-  color: ${accent} !important;
+  color: ${accentTextOnBg} !important;
 }
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .text-\\[\\#4EC49F\\] {
   color: ${teal} !important;
 }
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root .bg-\\[\\#DFC07A\\] {
   background-color: ${accent} !important;
-  color: ${bg} !important;
+  color: ${btnFg} !important;
 }
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root input,
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root textarea,
 :root[data-theme] .aw-custom-ui-root.aw-custom-ui-root select {
   color: ${text} !important;
-  background-color: ${bg} !important;
-  border-color: color-mix(in srgb, ${text} 22%, transparent) !important;
+  background-color: ${light ? "#FFFFFF" : bg} !important;
+  border-color: color-mix(in srgb, ${text} 20%, transparent) !important;
 }
 ${safeCustom}
 `.trim();

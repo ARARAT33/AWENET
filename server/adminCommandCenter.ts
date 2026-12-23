@@ -6,6 +6,12 @@ import { GoogleGenAI } from "@google/genai";
 import { DEFAULT_APPEARANCE_CONFIG, DEFAULT_PROTOCOL_CONFIG, type AwenetDatabase } from "./db.ts";
 import { ensureUserAccount, getAccountBalanceMinor, LedgerError, MINOR_PER_ONECOIN, postJournalEntry, verifyLedgerIntegrity } from "./ledger.ts";
 import type { RealtimeHub } from "./ws.ts";
+import {
+  createDefaultGeoPolicy,
+  findRegionDescriptor,
+  SEASONAL_UI_PRESETS
+} from "../src/core/geoControlEngine.ts";
+import { APP_ICON_PRESETS, type AppIconVariant } from "../src/core/appIconEngine.ts";
 
 export function registerAdminCommandCenter(
   app: Express,
@@ -760,7 +766,14 @@ export function registerAdminCommandCenter(
       `- Decontrol Cloud & Sites: ${snap.runningCloudInstances}/${snap.totalCloudInstances} running cloud instances (${snap.cloudRevenueOnecoin.toFixed(3)} ONE billed), ${snap.totalSites} AWETLD sites, ${snap.totalApps} apps (${snap.flaggedApps} flagged, ${snap.openReports} open reports).`,
       `- ONEBANK & Economy: ${snap.circulatingSupply.toFixed(3)} ONE circulating supply, ${snap.onebankFeeRevenue.toFixed(3)} ONE fee revenue (${cfg.marketplaceFeePercent}% fee rate), ${snap.totalJournalEntries} verified journal entries (${snap.totalLedgerVolume.toFixed(2)} ONE volume), ${snap.openBounties} open bounties (${snap.pendingSubmissions} pending review), ${snap.openWorks} active WORKS tasks, ${snap.activeListings} store listings.`,
       `- Policy & Integrity: openRegistration=${cfg.openRegistration}, maintenanceMode=${cfg.maintenanceMode}, requireSignedMessages=${cfg.requireSignedMessages}, minKey=${cfg.minKeyAlgorithm}, dbIntegrity=${snap.integrityOk ? "OK" : "CHECK"}.`,
-      `- Recent Audit Events: ${recentAudits.map(a => `${a.action}(${a.target_type}:${a.target_id})`).join(", ") || "none"}.`
+      `- Recent Audit Events: ${recentAudits.map(a => `${a.action}(${a.target_type}:${a.target_id})`).join(", ") || "none"}.`,
+      "",
+      "LIVE CONTROL ACTIONS:",
+      "When the Founder explicitly asks you to CHANGE the app's UI theme, seasonal look, app icon, favicon, brand title, logo badge, or a country's geo policy/theme/block/VIP status on the World Map, append a single action block at the very end of your reply in this exact format:",
+      "<<<AWENET_ACTION",
+      '{"appearance":{"seasonalPreset":"winter|spring|summer|autumn|new_year|vardavar|armenian_heritage|cyber_aurora|default","appIconVariant":"default|winter|spring|summer|autumn|new_year|vardavar|armenian_heritage|cyber_aurora|custom","appIconSymbol":"mesh|snowflake|blossom|sun|leaf|star|droplet|ararat|aurora|shield","appIconColorA":"#HEX","appIconColorB":"#HEX","appIconBg":"#HEX","brandTitle":"optional","badgeText":"optional","announcement":"optional"},"country":{"code":"ISO2 e.g. AM/JP/US","accessMode":"allow|read_only|block_requests|privileged_vip","presetId":"optional seasonal preset","greeting":"optional banner","quarantine":false}}',
+      "AWENET_ACTION>>>",
+      "Only include the keys the Founder requested. Never invent destructive actions they didn't ask for."
     ].join("\n");
   };
 
@@ -836,7 +849,154 @@ export function registerAdminCommandCenter(
         store: false
       });
 
-      const replyText = interaction.output_text || "No response text returned.";
+      const rawReplyText = interaction.output_text || "No response text returned.";
+      const appliedActions: string[] = [];
+
+      // Parse & safely execute optional structured AWENET_ACTION emitted by Founder AI
+      let replyText = rawReplyText;
+      const actionMatch = rawReplyText.match(/<<<AWENET_ACTION\s*([\s\S]*?)\s*AWENET_ACTION>>>/);
+      if (actionMatch) {
+        replyText = rawReplyText.replace(actionMatch[0], "").trim();
+        try {
+          const parsedActionJson = JSON.parse(actionMatch[1]);
+          const actionSchema = z.object({
+            appearance: z
+              .object({
+                seasonalPreset: z.string().trim().max(48).optional(),
+                appIconVariant: z.string().trim().max(48).optional(),
+                appIconSymbol: z
+                  .enum(["mesh", "snowflake", "blossom", "sun", "leaf", "star", "droplet", "ararat", "aurora", "shield"])
+                  .optional(),
+                appIconColorA: z.string().regex(/^#[0-9a-fA-F]{3,6}$/).optional(),
+                appIconColorB: z.string().regex(/^#[0-9a-fA-F]{3,6}$/).optional(),
+                appIconBg: z.string().regex(/^#[0-9a-fA-F]{3,6}$/).optional(),
+                brandTitle: z.string().trim().min(1).max(32).optional(),
+                badgeText: z.string().trim().max(12).optional(),
+                announcement: z.string().trim().max(300).optional()
+              })
+              .optional(),
+            country: z
+              .object({
+                code: z.string().trim().min(2).max(6),
+                accessMode: z.enum(["allow", "read_only", "block_requests", "privileged_vip"]).optional(),
+                presetId: z.string().trim().max(48).optional(),
+                greeting: z.string().trim().max(200).optional(),
+                quarantine: z.boolean().optional()
+              })
+              .optional()
+          });
+          const valid = actionSchema.safeParse(parsedActionJson);
+          if (valid.success) {
+            if (valid.data.appearance) {
+              const appPatch = valid.data.appearance;
+              const current = getAppearanceConfig();
+              const nextApp = { ...current, ...appPatch };
+              if (appPatch.seasonalPreset && !appPatch.appIconVariant) {
+                const iconPreset =
+                  APP_ICON_PRESETS[appPatch.seasonalPreset as Exclude<AppIconVariant, "custom">];
+                if (iconPreset) {
+                  nextApp.appIconVariant = iconPreset.variant;
+                  nextApp.appIconSymbol = appPatch.appIconSymbol || iconPreset.symbol;
+                  nextApp.appIconColorA = appPatch.appIconColorA || iconPreset.colorA;
+                  nextApp.appIconColorB = appPatch.appIconColorB || iconPreset.colorB;
+                  nextApp.appIconBg = appPatch.appIconBg || iconPreset.bgHex;
+                }
+              }
+              store.setConfig("appearance", nextApp, founderId);
+              hub.broadcast("appearance:changed", nextApp);
+              store.audit(founderId, "founder.ai_appearance_changed", "appearance", "global", appPatch);
+              appliedActions.push(
+                `Global UI & App Icon updated (${nextApp.seasonalPreset || nextApp.appIconVariant || "custom"})`
+              );
+            }
+            if (valid.data.country) {
+              const c = valid.data.country;
+              const desc = findRegionDescriptor(c.code);
+              if (desc) {
+                const base = createDefaultGeoPolicy(desc);
+                const preset = c.presetId ? SEASONAL_UI_PRESETS.find(p => p.id === c.presetId) : undefined;
+                const existingRow = store.db
+                  .prepare("SELECT * FROM geo_policies WHERE region_code = ?")
+                  .get(desc.code) as Record<string, unknown> | undefined;
+                const existingRestr = existingRow
+                  ? { ...base.restrictions, ...JSON.parse(String(existingRow.restrictions_json || "{}")) }
+                  : base.restrictions;
+                const existingPriv = existingRow
+                  ? { ...base.privileges, ...JSON.parse(String(existingRow.privileges_json || "{}")) }
+                  : base.privileges;
+                const existingTheme = existingRow
+                  ? { ...base.uiTheme, ...JSON.parse(String(existingRow.ui_theme_json || "{}")) }
+                  : base.uiTheme;
+
+                const nextMode = c.quarantine
+                  ? "block_requests"
+                  : c.accessMode || (existingRow ? String(existingRow.access_mode) : base.accessMode);
+                const nextRestr = c.quarantine
+                  ? {
+                      ...existingRestr,
+                      disableApps: true,
+                      disablePublishing: true,
+                      disableStore: true,
+                      disableMessenger: true,
+                      disableCloud: true
+                    }
+                  : existingRestr;
+                const nextTheme = preset
+                  ? {
+                      ...existingTheme,
+                      presetId: preset.id,
+                      customName: preset.label,
+                      accentHex: preset.accentHex,
+                      tealHex: preset.tealHex,
+                      canvasBgHex: preset.canvasBgHex,
+                      surfaceBgHex: preset.surfaceBgHex,
+                      textHex: preset.textHex,
+                      particleEffect: preset.particleEffect,
+                      greeting: c.greeting ?? preset.greeting,
+                      customCss: preset.customCss
+                    }
+                  : c.greeting !== undefined
+                    ? { ...existingTheme, greeting: c.greeting }
+                    : existingTheme;
+
+                const nowTs = Date.now();
+                store.db
+                  .prepare(
+                    `INSERT INTO geo_policies(
+                       region_code, region_type, region_name, continent_code, access_mode,
+                       restrictions_json, privileges_json, ui_theme_json, updated_by, updated_at
+                     ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(region_code) DO UPDATE SET
+                       access_mode = excluded.access_mode,
+                       restrictions_json = excluded.restrictions_json,
+                       privileges_json = excluded.privileges_json,
+                       ui_theme_json = excluded.ui_theme_json,
+                       updated_by = excluded.updated_by,
+                       updated_at = excluded.updated_at`
+                  )
+                  .run(
+                    desc.code,
+                    desc.type,
+                    desc.name,
+                    desc.continentCode,
+                    nextMode,
+                    JSON.stringify(nextRestr),
+                    JSON.stringify(existingPriv),
+                    JSON.stringify(nextTheme),
+                    founderId,
+                    nowTs
+                  );
+                hub.broadcast({ type: "geo:policy-updated", regionCode: desc.code, updatedAt: nowTs });
+                store.audit(founderId, "founder.ai_geo_policy_updated", "geo", desc.code, c);
+                appliedActions.push(`${desc.name} (${desc.code}) updated → ${nextMode}`);
+              }
+            }
+          }
+        } catch {
+          // ignore malformed optional action block
+        }
+      }
+
       const now = Date.now();
       const userMsgId = `fai_${crypto.randomBytes(6).toString("hex")}`;
       const aiMsgId = `fai_${crypto.randomBytes(6).toString("hex")}`;
@@ -853,6 +1013,7 @@ export function registerAdminCommandCenter(
       res.json({
         ok: true,
         reply: replyText,
+        appliedActions,
         userMessage: { id: userMsgId, role: "founder", content: parsed.data.prompt, model: "gemini-helium", createdAt: now },
         aiMessage: { id: aiMsgId, role: "ai", content: replyText, model: "gemini-helium", createdAt: now + 1 }
       });
