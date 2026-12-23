@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const SCHEMA_VERSION = 12;
+const SCHEMA_VERSION = 14;
 
 export interface AwenetDatabase {
   db: DatabaseSync;
@@ -1687,6 +1687,150 @@ export function createDatabase(
       created_at INTEGER NOT NULL,
       FOREIGN KEY(added_by) REFERENCES identities(awe_id) ON DELETE CASCADE
     );
+
+    -- =====================================================================
+    -- SCHEMA v13: Server-Hosted Declarative Bot Studio, Bot Execution Logs,
+    --             Channel Bans, Messenger Manager Controls & User Prefs
+    -- =====================================================================
+    CREATE TABLE IF NOT EXISTS bot_execution_logs (
+      id TEXT PRIMARY KEY NOT NULL,
+      bot_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      trigger_text TEXT NOT NULL,
+      action_summary TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ok' CHECK(status IN ('ok', 'blocked', 'failover', 'error')),
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(bot_id) REFERENCES chat_bots(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_exec_logs_bot ON bot_execution_logs(bot_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS channel_bans (
+      channel_id TEXT NOT NULL,
+      awe_id TEXT NOT NULL,
+      banned_by TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '' CHECK(length(reason) <= 240),
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(channel_id, awe_id),
+      FOREIGN KEY(channel_id) REFERENCES channels(id) ON DELETE CASCADE,
+      FOREIGN KEY(awe_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS messenger_user_prefs (
+      awe_id TEXT PRIMARY KEY NOT NULL,
+      read_receipts INTEGER NOT NULL DEFAULT 1 CHECK(read_receipts IN (0, 1)),
+      typing_indicators INTEGER NOT NULL DEFAULT 1 CHECK(typing_indicators IN (0, 1)),
+      offline_auto_cache INTEGER NOT NULL DEFAULT 1 CHECK(offline_auto_cache IN (0, 1)),
+      compact_mode INTEGER NOT NULL DEFAULT 0 CHECK(compact_mode IN (0, 1)),
+      sound_enabled INTEGER NOT NULL DEFAULT 1 CHECK(sound_enabled IN (0, 1)),
+      bot_hints INTEGER NOT NULL DEFAULT 1 CHECK(bot_hints IN (0, 1)),
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY(awe_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+  `);
+
+  // Safe additive v13 columns for existing v12 databases
+  ensureColumn("channel_settings", "rules_text", "rules_text TEXT NOT NULL DEFAULT ''");
+  ensureColumn("channel_settings", "read_only", "read_only INTEGER NOT NULL DEFAULT 0");
+  ensureColumn("channel_settings", "banned_words_json", "banned_words_json TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn("channel_settings", "allow_bots", "allow_bots INTEGER NOT NULL DEFAULT 1");
+  ensureColumn("channel_settings", "welcome_message", "welcome_message TEXT NOT NULL DEFAULT ''");
+
+  ensureColumn("chat_bots", "runtime_type", "runtime_type TEXT NOT NULL DEFAULT 'manifest'");
+  ensureColumn("chat_bots", "status", "status TEXT NOT NULL DEFAULT 'running'");
+  ensureColumn("chat_bots", "script_filename", "script_filename TEXT NOT NULL DEFAULT ''");
+  ensureColumn("chat_bots", "script_content", "script_content TEXT NOT NULL DEFAULT ''");
+  ensureColumn("chat_bots", "script_sha256", "script_sha256 TEXT NOT NULL DEFAULT ''");
+  ensureColumn("chat_bots", "rules_json", "rules_json TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn("chat_bots", "target_node_ids_json", "target_node_ids_json TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn("chat_bots", "active_node_id", "active_node_id TEXT NOT NULL DEFAULT ''");
+  ensureColumn("chat_bots", "last_heartbeat_at", "last_heartbeat_at INTEGER NOT NULL DEFAULT 0");
+  ensureColumn("chat_bots", "runs_count", "runs_count INTEGER NOT NULL DEFAULT 0");
+
+  // =====================================================================
+  // SCHEMA v14: Hierarchical Node Groups, Node Share/Access Entitlements,
+  //             Site↔Node Bindings, Declarative Backend Services & KV
+  // =====================================================================
+  ensureColumn("nodes", "network_share_percent", "network_share_percent INTEGER NOT NULL DEFAULT 100");
+  ensureColumn("nodes", "access_mode", "access_mode TEXT NOT NULL DEFAULT 'public'");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS node_groups (
+      id TEXT PRIMARY KEY NOT NULL,
+      owner_id TEXT NOT NULL,
+      name TEXT NOT NULL CHECK(length(name) BETWEEN 2 AND 80),
+      description TEXT NOT NULL DEFAULT '' CHECK(length(description) <= 300),
+      parent_group_id TEXT,
+      visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'public')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY(owner_id) REFERENCES identities(awe_id) ON DELETE CASCADE,
+      FOREIGN KEY(parent_group_id) REFERENCES node_groups(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_node_groups_parent ON node_groups(parent_group_id);
+
+    CREATE TABLE IF NOT EXISTS node_group_members (
+      group_id TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      added_at INTEGER NOT NULL,
+      PRIMARY KEY(group_id, node_id),
+      FOREIGN KEY(group_id) REFERENCES node_groups(id) ON DELETE CASCADE,
+      FOREIGN KEY(node_id) REFERENCES nodes(node_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS site_node_bindings (
+      domain TEXT PRIMARY KEY NOT NULL,
+      target_type TEXT NOT NULL CHECK(target_type IN ('node', 'group')),
+      target_id TEXT NOT NULL,
+      failover_enabled INTEGER NOT NULL DEFAULT 1 CHECK(failover_enabled IN (0, 1)),
+      bound_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY(bound_by) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS backend_services (
+      id TEXT PRIMARY KEY NOT NULL,
+      owner_id TEXT NOT NULL,
+      name TEXT NOT NULL CHECK(length(name) BETWEEN 2 AND 80),
+      slug TEXT UNIQUE NOT NULL CHECK(length(slug) BETWEEN 2 AND 64),
+      service_type TEXT NOT NULL DEFAULT 'api' CHECK(service_type IN ('api', 'site_backend', 'bot_backend', 'worker', 'webhook', 'cron')),
+      description TEXT NOT NULL DEFAULT '' CHECK(length(description) <= 300),
+      routes_json TEXT NOT NULL DEFAULT '[]',
+      target_type TEXT NOT NULL DEFAULT 'auto' CHECK(target_type IN ('auto', 'node', 'group')),
+      target_id TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running', 'paused', 'stopped')),
+      runs_count INTEGER NOT NULL DEFAULT 0,
+      last_invoked_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY(owner_id) REFERENCES identities(awe_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_backend_services_owner ON backend_services(owner_id, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS service_kv (
+      service_id TEXT NOT NULL,
+      kv_key TEXT NOT NULL CHECK(length(kv_key) BETWEEN 1 AND 128),
+      kv_value TEXT NOT NULL CHECK(length(kv_value) <= 65536),
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY(service_id, kv_key),
+      FOREIGN KEY(service_id) REFERENCES backend_services(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS backend_service_logs (
+      id TEXT PRIMARY KEY NOT NULL,
+      service_id TEXT NOT NULL,
+      route_path TEXT NOT NULL,
+      method TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      status_code INTEGER NOT NULL,
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      summary TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(service_id) REFERENCES backend_services(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_backend_service_logs_svc ON backend_service_logs(service_id, created_at DESC);
   `);
 
   db.prepare(

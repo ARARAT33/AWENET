@@ -1,26 +1,33 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "AWENET",
-  "version": "0.1.0",
+  "productName": "AWENET Versia net",
+  "version": "1.0.0",
   "identifier": "org.ararat33.awenet",
   "build": {
     "beforeDevCommand": "npm run dev",
-    "devUrl": "http://127.0.0.1:1420",
+    "devUrl": "http://127.0.0.1:3000",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
-      { "title": "AWENET", "width": 1280, "height": 820, "minWidth": 360, "minHeight": 600, "resizable": true }
+      {
+        "title": "AWENET Versia net — Desktop Power Edition",
+        "width": 1380,
+        "height": 880,
+        "minWidth": 360,
+        "minHeight": 600,
+        "resizable": true
+      }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ipc: http://ipc.localhost https: http://127.0.0.1:1420 ws://127.0.0.1:1420"
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src ipc: http://ipc.localhost https: wss: http://127.0.0.1:3000 ws://127.0.0.1:3000"
     }
   },
   "bundle": {
     "active": true,
     "category": "Network",
-    "shortDescription": "AWENET unified digital ecosystem",
-    "longDescription": "AWENET desktop client and network platform."
+    "shortDescription": "AWENET Versia net desktop power client",
+    "longDescription": "AWENET Versia net full desktop platform with embedded node daemon, CLI bridge, encrypted messenger, backend hosting, and multi-factor security."
   }
 }

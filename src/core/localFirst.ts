@@ -25,6 +25,9 @@ export interface UserLocalSnapshot<TIdentity = unknown> {
   nodes: unknown[];
   directory: unknown[];
   proposals: unknown[];
+  messagesByChannel?: Record<string, unknown[]>;
+  bots?: unknown[];
+  messengerPrefs?: Record<string, boolean>;
 }
 
 export const LAST_ACTIVE_AWE_ID_KEY = "awenet.local.lastAweId";
@@ -73,6 +76,18 @@ export function isOfflineActionAllowed(
   if (method === "POST" && /^\/api\/channels\/[^/]+\/messages$/.test(cleanPath)) {
     return true;
   }
+  if (method === "PATCH" && /^\/api\/messenger\/channels\/[^/]+\/settings$/.test(cleanPath)) {
+    return true;
+  }
+  if (method === "PUT" && cleanPath === "/api/messenger/preferences") {
+    return true;
+  }
+  if ((method === "POST" || method === "DELETE") && /^\/api\/messenger\/bookmarks(\/[^/]+)?$/.test(cleanPath)) {
+    return true;
+  }
+  if (method === "PATCH" && /^\/api\/messenger\/bots\/[^/]+$/.test(cleanPath)) {
+    return true;
+  }
   if (method === "PATCH" && (cleanPath === "/api/identities/me" || cleanPath === "/api/identities/uid")) {
     return true;
   }
@@ -94,7 +109,11 @@ export function enqueueOfflineAction(
   const filteredByUser = current.filter(x => x.aweId === item.aweId);
   const canDeduplicate =
     (item.method === "PUT" || item.method === "PATCH") &&
-    (/^\/api\/work\/(docs|tasks)\/[^/]+$/.test(item.path) || item.path === "/api/identities/me");
+    (/^\/api\/work\/(docs|tasks)\/[^/]+$/.test(item.path) ||
+      item.path === "/api/identities/me" ||
+      item.path === "/api/messenger/preferences" ||
+      /^\/api\/messenger\/channels\/[^/]+\/settings$/.test(item.path) ||
+      /^\/api\/messenger\/bots\/[^/]+$/.test(item.path));
 
   const next = canDeduplicate
     ? filteredByUser.filter(x => !(x.method === item.method && x.path === item.path))

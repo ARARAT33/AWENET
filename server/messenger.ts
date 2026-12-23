@@ -7,6 +7,7 @@ import { z } from "zod";
 import { randomToken, sha256Hex } from "./crypto.ts";
 import type { AwenetDatabase } from "./db.ts";
 import type { RealtimeHub } from "./ws.ts";
+import { parseBotFile, resolveActiveBotNode, testBotCommand } from "./botRuntime.ts";
 
 function isSafeWebhookUrl(rawUrl: string): boolean {
   if (!rawUrl) return true;
@@ -158,12 +159,26 @@ export function registerMessengerExtensions(
           .get(pinnedId) as Record<string, unknown> | undefined)
       : undefined;
 
+    const parseJsonArray = (val: unknown): string[] => {
+      try {
+        const arr = JSON.parse(String(val || "[]"));
+        return Array.isArray(arr) ? arr.map(String) : [];
+      } catch {
+        return [];
+      }
+    };
+
     const myRole = req.authUser!.role === "founder" ? "owner" : getMemberRole(channelId, req.authUser!.aweId);
     res.json({
       channelId,
       visibility: String(settings.visibility),
       channelType: String(settings.channel_type),
       topic: String(settings.topic || ""),
+      rulesText: String(settings.rules_text || ""),
+      readOnly: Boolean(settings.read_only),
+      bannedWords: parseJsonArray(settings.banned_words_json),
+      allowBots: settings.allow_bots === undefined ? true : Boolean(settings.allow_bots),
+      welcomeMessage: String(settings.welcome_message || ""),
       inviteCode: settings.invite_code ? String(settings.invite_code) : null,
       slowModeSec: Number(settings.slow_mode_sec || 0),
       archived: Boolean(settings.archived),
@@ -196,6 +211,11 @@ export function registerMessengerExtensions(
         visibility: z.enum(["public", "private"]).optional(),
         channelType: z.enum(["dm", "group", "channel", "community"]).optional(),
         topic: z.string().trim().max(160).optional(),
+        rulesText: z.string().trim().max(1000).optional(),
+        readOnly: z.boolean().optional(),
+        bannedWords: z.array(z.string().trim().min(1).max(40)).max(50).optional(),
+        allowBots: z.boolean().optional(),
+        welcomeMessage: z.string().trim().max(400).optional(),
         slowModeSec: z.number().int().min(0).max(300).optional(),
         archived: z.boolean().optional()
       })
@@ -204,21 +224,115 @@ export function registerMessengerExtensions(
       res.status(400).json({ error: "validation_error" });
       return;
     }
+    const normalizedWords =
+      parsed.data.bannedWords !== undefined
+        ? Array.from(new Set(parsed.data.bannedWords.map(w => w.toLowerCase()).filter(Boolean)))
+        : undefined;
+
     store.db
       .prepare(
         `UPDATE channel_settings
-         SET visibility = ?, channel_type = ?, topic = ?, slow_mode_sec = ?, archived = ?, updated_at = ?
+         SET visibility = ?, channel_type = ?, topic = ?, rules_text = ?, read_only = ?,
+             banned_words_json = ?, allow_bots = ?, welcome_message = ?,
+             slow_mode_sec = ?, archived = ?, updated_at = ?
          WHERE channel_id = ?`
       )
       .run(
         parsed.data.visibility ?? String(cur.visibility),
         parsed.data.channelType ?? String(cur.channel_type),
         parsed.data.topic ?? String(cur.topic || ""),
+        parsed.data.rulesText ?? String(cur.rules_text || ""),
+        parsed.data.readOnly !== undefined ? (parsed.data.readOnly ? 1 : 0) : Number(cur.read_only || 0),
+        normalizedWords !== undefined ? JSON.stringify(normalizedWords) : String(cur.banned_words_json || "[]"),
+        parsed.data.allowBots !== undefined ? (parsed.data.allowBots ? 1 : 0) : Number(cur.allow_bots ?? 1),
+        parsed.data.welcomeMessage ?? String(cur.welcome_message || ""),
         parsed.data.slowModeSec ?? Number(cur.slow_mode_sec || 0),
         parsed.data.archived !== undefined ? (parsed.data.archived ? 1 : 0) : Number(cur.archived || 0),
         Date.now(),
         channelId
       );
+    hub.broadcast("channels:changed", { channelId });
+    res.json({ ok: true });
+  });
+
+  // Channel Bans (Moderation)
+  app.get("/api/messenger/channels/:id/bans", requireAuth, (req, res) => {
+    const channelId = String(req.params.id);
+    if (!canModerate(channelId, req.authUser!.aweId, req.authUser!.role)) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const rows = store.db
+      .prepare(
+        `SELECT cb.awe_id, cb.banned_by, cb.reason, cb.created_at, i.alias
+         FROM channel_bans cb
+         LEFT JOIN identities i ON i.awe_id = cb.awe_id
+         WHERE cb.channel_id = ? ORDER BY cb.created_at DESC`
+      )
+      .all(channelId) as Array<Record<string, unknown>>;
+    res.json({
+      bans: rows.map(r => ({
+        aweId: String(r.awe_id),
+        alias: r.alias ? String(r.alias) : String(r.awe_id),
+        bannedBy: String(r.banned_by),
+        reason: String(r.reason || ""),
+        createdAt: Number(r.created_at)
+      }))
+    });
+  });
+
+  app.post("/api/messenger/channels/:id/ban", requireAuth, (req, res) => {
+    const channelId = String(req.params.id);
+    if (!canModerate(channelId, req.authUser!.aweId, req.authUser!.role)) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const parsed = z
+      .object({
+        aweId: z.string().trim().min(3).max(64),
+        reason: z.string().trim().max(240).optional().default("")
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error" });
+      return;
+    }
+    if (parsed.data.aweId === req.authUser!.aweId) {
+      res.status(400).json({ error: "cannot_ban_self" });
+      return;
+    }
+    const ch = store.db.prepare("SELECT created_by FROM channels WHERE id = ?").get(channelId) as { created_by: string } | undefined;
+    if (!ch) {
+      res.status(404).json({ error: "channel_not_found" });
+      return;
+    }
+    if (parsed.data.aweId === ch.created_by) {
+      res.status(403).json({ error: "cannot_ban_owner" });
+      return;
+    }
+    store.db
+      .prepare(
+        `INSERT OR REPLACE INTO channel_bans(channel_id, awe_id, banned_by, reason, created_at)
+         VALUES(?, ?, ?, ?, ?)`
+      )
+      .run(channelId, parsed.data.aweId, req.authUser!.aweId, parsed.data.reason, Date.now());
+    store.audit(req.authUser!.aweId, "messenger.member_banned", "channel", channelId, {
+      targetId: parsed.data.aweId,
+      reason: parsed.data.reason
+    });
+    hub.broadcast("channels:changed", { channelId });
+    res.status(201).json({ ok: true });
+  });
+
+  app.delete("/api/messenger/channels/:id/ban/:aweId", requireAuth, (req, res) => {
+    const channelId = String(req.params.id);
+    if (!canModerate(channelId, req.authUser!.aweId, req.authUser!.role)) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    store.db
+      .prepare("DELETE FROM channel_bans WHERE channel_id = ? AND awe_id = ?")
+      .run(channelId, String(req.params.aweId));
     hub.broadcast("channels:changed", { channelId });
     res.json({ ok: true });
   });
@@ -706,34 +820,101 @@ export function registerMessengerExtensions(
   });
 
   // =========================================================================
-  // 8. Bots Ecosystem & Authenticated Bot API
+  // 8. Bots Ecosystem, File Deployment Studio & Authenticated Bot API
   // =========================================================================
+  const formatBotRow = (b: Record<string, unknown>) => {
+    const bound = store.db
+      .prepare("SELECT channel_id FROM chat_bot_channels WHERE bot_id = ?")
+      .all(String(b.id)) as Array<{ channel_id: string }>;
+    let rules: unknown[] = [];
+    try {
+      const parsed = JSON.parse(String(b.rules_json || "[]"));
+      if (Array.isArray(parsed)) rules = parsed;
+    } catch {
+      rules = [];
+    }
+    let targetNodeIds: string[] = [];
+    try {
+      const parsed = JSON.parse(String(b.target_node_ids_json || "[]"));
+      if (Array.isArray(parsed)) targetNodeIds = parsed.map(String).filter(Boolean);
+    } catch {
+      targetNodeIds = [];
+    }
+    let onlineReplicaCount = 0;
+    if (targetNodeIds.length > 0) {
+      const ph = targetNodeIds.map(() => "?").join(",");
+      onlineReplicaCount = Number(
+        (
+          store.db
+            .prepare(`SELECT COUNT(*) AS c FROM nodes WHERE node_id IN (${ph}) AND status = 'online' AND removed_at IS NULL`)
+            .get(...targetNodeIds) as { c: number }
+        ).c
+      );
+    } else {
+      onlineReplicaCount = Number(
+        (store.db.prepare("SELECT COUNT(*) AS c FROM nodes WHERE status = 'online' AND removed_at IS NULL").get() as { c: number }).c
+      );
+    }
+
+    return {
+      id: String(b.id),
+      ownerId: String(b.owner_id),
+      name: String(b.name),
+      handle: String(b.handle),
+      description: String(b.description),
+      tokenPrefix: String(b.token_prefix),
+      webhookUrl: String(b.webhook_url),
+      commands: JSON.parse(String(b.commands_json || "[]")) as string[],
+      autoReplies: JSON.parse(String(b.auto_replies_json || "[]")),
+      rules,
+      runtimeType: String(b.runtime_type || "manifest"),
+      status: String(b.status || (b.enabled ? "running" : "stopped")),
+      scriptFilename: String(b.script_filename || ""),
+      scriptSha256: String(b.script_sha256 || ""),
+      targetNodeIds,
+      activeNodeId: String(b.active_node_id || ""),
+      onlineReplicaCount,
+      lastHeartbeatAt: Number(b.last_heartbeat_at || 0),
+      runsCount: Number(b.runs_count || 0),
+      enabled: Boolean(b.enabled),
+      channelIds: bound.map(x => x.channel_id),
+      createdAt: Number(b.created_at)
+    };
+  };
+
   app.get("/api/messenger/bots", requireAuth, (req, res) => {
     const rows = store.db
       .prepare(
-        `SELECT id, owner_id, name, handle, description, token_prefix, webhook_url, commands_json, auto_replies_json, enabled, created_at
-         FROM chat_bots WHERE owner_id = ? OR ? = 'founder' ORDER BY created_at DESC`
+        `SELECT * FROM chat_bots WHERE owner_id = ? OR ? = 'founder' ORDER BY created_at DESC`
       )
       .all(req.authUser!.aweId, req.authUser!.role) as Array<Record<string, unknown>>;
+    res.json({ bots: rows.map(formatBotRow) });
+  });
+
+  app.get("/api/messenger/channels/:id/bots", requireAuth, (req, res) => {
+    const channelId = String(req.params.id);
+    const rows = store.db
+      .prepare(
+        `SELECT cb.* FROM chat_bots cb
+         JOIN chat_bot_channels cbc ON cbc.bot_id = cb.id
+         WHERE cbc.channel_id = ?
+         ORDER BY cb.created_at DESC`
+      )
+      .all(channelId) as Array<Record<string, unknown>>;
     res.json({
-      bots: rows.map(b => {
-        const bound = store.db
-          .prepare("SELECT channel_id FROM chat_bot_channels WHERE bot_id = ?")
-          .all(String(b.id)) as Array<{ channel_id: string }>;
-        return {
-          id: String(b.id),
-          name: String(b.name),
-          handle: String(b.handle),
-          description: String(b.description),
-          tokenPrefix: String(b.token_prefix),
-          webhookUrl: String(b.webhook_url),
-          commands: JSON.parse(String(b.commands_json || "[]")),
-          autoReplies: JSON.parse(String(b.auto_replies_json || "[]")),
-          enabled: Boolean(b.enabled),
-          channelIds: bound.map(x => x.channel_id),
-          createdAt: Number(b.created_at)
-        };
-      })
+      bots: rows.map(b => ({
+        id: String(b.id),
+        name: String(b.name),
+        handle: String(b.handle),
+        description: String(b.description || ""),
+        commands: JSON.parse(String(b.commands_json || "[]")) as string[],
+        status: String(b.status || (b.enabled ? "running" : "stopped")),
+        enabled: Boolean(b.enabled),
+        activeNodeId: String(b.active_node_id || "local-mesh-relay"),
+        runtimeType: String(b.runtime_type || "manifest"),
+        scriptFilename: String(b.script_filename || ""),
+        runsCount: Number(b.runs_count || 0)
+      }))
     });
   });
 
@@ -749,7 +930,8 @@ export function registerMessengerExtensions(
           .array(z.object({ trigger: z.string().trim().min(1).max(60), response: z.string().trim().min(1).max(400) }))
           .max(20)
           .optional()
-          .default([])
+          .default([]),
+        targetNodeIds: z.array(z.string().trim().min(2).max(80)).max(20).optional().default([])
       })
       .safeParse(req.body);
     if (!parsed.success) {
@@ -763,11 +945,23 @@ export function registerMessengerExtensions(
     const id = `bot_${crypto.randomBytes(6).toString("hex")}`;
     const rawToken = `awe_bot_${crypto.randomBytes(18).toString("base64url")}`;
     const webhookSecret = `bwh_${crypto.randomBytes(16).toString("base64url")}`;
+    const rules = parsed.data.autoReplies.map(ar => ({
+      triggerType: ar.trigger.startsWith("/") ? "command" : "contains",
+      pattern: ar.trigger,
+      action: "reply",
+      response: ar.response
+    }));
+    const now = Date.now();
     try {
       store.db
         .prepare(
-          `INSERT INTO chat_bots(id, owner_id, name, handle, description, token_prefix, token_hash, webhook_url, webhook_secret, commands_json, auto_replies_json, enabled, created_at)
-           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+          `INSERT INTO chat_bots(
+             id, owner_id, name, handle, description, token_prefix, token_hash,
+             webhook_url, webhook_secret, commands_json, auto_replies_json,
+             runtime_type, status, rules_json, target_node_ids_json, active_node_id,
+             last_heartbeat_at, runs_count, enabled, created_at
+           )
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manifest', 'running', ?, ?, '', ?, 0, 1, ?)`
         )
         .run(
           id,
@@ -781,19 +975,373 @@ export function registerMessengerExtensions(
           webhookSecret,
           JSON.stringify(parsed.data.commands),
           JSON.stringify(parsed.data.autoReplies),
-          Date.now()
+          JSON.stringify(rules),
+          JSON.stringify(parsed.data.targetNodeIds),
+          now,
+          now
         );
     } catch {
       res.status(409).json({ error: "duplicate_handle", message: "Bot handle is already taken." });
       return;
     }
+    const inserted = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(id) as Record<string, unknown>;
+    resolveActiveBotNode(store, inserted);
+    const hydrated = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(id) as Record<string, unknown>;
     res.status(201).json({
       ok: true,
       id,
       handle: parsed.data.handle,
+      bot: formatBotRow(hydrated),
       oneTimeBotToken: rawToken,
       oneTimeWebhookSecret: webhookSecret,
       warning: "Save your bot token now — it is hashed in SQLite and cannot be viewed again."
+    });
+  });
+
+  // Deploy a bot from a special uploaded file (.bot.json, .awe.bot, .awescript, .js, .txt) onto chosen network servers
+  app.post("/api/messenger/bots/deploy-file", requireAuth, (req, res) => {
+    const parsed = z
+      .object({
+        filename: z.string().trim().min(1).max(120),
+        content: z.string().min(1).max(65536),
+        name: z.string().trim().min(2).max(60).optional(),
+        handle: z.string().trim().toLowerCase().regex(/^[a-z0-9_]{3,32}$/).optional(),
+        description: z.string().trim().max(300).optional(),
+        targetNodeIds: z.array(z.string().trim().min(2).max(80)).max(20).optional().default([]),
+        channelIds: z.array(z.string().trim().min(2).max(80)).max(30).optional().default([])
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error", message: "Provide a valid bot file and optional metadata." });
+      return;
+    }
+
+    let spec;
+    try {
+      spec = parseBotFile(parsed.data.filename, parsed.data.content);
+    } catch (err) {
+      res.status(400).json({ error: "invalid_bot_file", message: err instanceof Error ? err.message : "Could not parse bot file." });
+      return;
+    }
+
+    const baseHandle = (
+      parsed.data.handle ||
+      spec.handle ||
+      parsed.data.filename.replace(/\.[^.]+$/, "").toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "")
+    ).slice(0, 32);
+    const finalHandle = baseHandle.length >= 3 ? baseHandle : `bot_${crypto.randomBytes(3).toString("hex")}`;
+    const finalName = (parsed.data.name || spec.name || finalHandle).slice(0, 60);
+    const finalDesc = (parsed.data.description || spec.description || `Deployed from ${spec.scriptFilename}`).slice(0, 300);
+
+    // Filter target nodes strictly to existing non-removed nodes
+    const validNodes: string[] = [];
+    if (parsed.data.targetNodeIds.length > 0) {
+      const ph = parsed.data.targetNodeIds.map(() => "?").join(",");
+      const found = store.db
+        .prepare(`SELECT node_id FROM nodes WHERE node_id IN (${ph}) AND removed_at IS NULL`)
+        .all(...parsed.data.targetNodeIds) as Array<{ node_id: string }>;
+      const foundSet = new Set(found.map(f => f.node_id));
+      for (const nid of parsed.data.targetNodeIds) {
+        if (foundSet.has(nid) && !validNodes.includes(nid)) validNodes.push(nid);
+      }
+    }
+
+    const id = `bot_${crypto.randomBytes(6).toString("hex")}`;
+    const rawToken = `awe_bot_${crypto.randomBytes(18).toString("base64url")}`;
+    const webhookSecret = `bwh_${crypto.randomBytes(16).toString("base64url")}`;
+    const now = Date.now();
+
+    try {
+      store.db
+        .prepare(
+          `INSERT INTO chat_bots(
+             id, owner_id, name, handle, description, token_prefix, token_hash,
+             webhook_url, webhook_secret, commands_json, auto_replies_json,
+             runtime_type, status, script_filename, script_content, script_sha256,
+             rules_json, target_node_ids_json, active_node_id, last_heartbeat_at,
+             runs_count, enabled, created_at
+           )
+           VALUES(?, ?, ?, ?, ?, ?, ?, '', ?, ?, '[]', ?, 'running', ?, ?, ?, ?, ?, '', ?, 0, 1, ?)`
+        )
+        .run(
+          id,
+          req.authUser!.aweId,
+          finalName,
+          finalHandle,
+          finalDesc,
+          rawToken.slice(0, 14),
+          sha256Hex(rawToken),
+          webhookSecret,
+          JSON.stringify(spec.commands),
+          spec.runtimeType,
+          spec.scriptFilename,
+          spec.scriptContent,
+          spec.scriptSha256,
+          JSON.stringify(spec.rules),
+          JSON.stringify(validNodes),
+          now,
+          now
+        );
+    } catch {
+      res.status(409).json({ error: "duplicate_handle", message: `Bot handle "@${finalHandle}" is already taken.` });
+      return;
+    }
+
+    // Install into selected channels where user has access
+    const bindStmt = store.db.prepare(
+      "INSERT OR IGNORE INTO chat_bot_channels(bot_id, channel_id, added_by, added_at) VALUES(?, ?, ?, ?)"
+    );
+    for (const chId of parsed.data.channelIds) {
+      const chExists = store.db.prepare("SELECT id FROM channels WHERE id = ?").get(chId);
+      if (chExists) {
+        bindStmt.run(id, chId, req.authUser!.aweId, now);
+      }
+    }
+
+    const inserted = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(id) as Record<string, unknown>;
+    const activeNode = resolveActiveBotNode(store, inserted);
+    store.audit(req.authUser!.aweId, "messenger.bot_deployed", "bot", id, {
+      handle: finalHandle,
+      filename: spec.scriptFilename,
+      sha256: spec.scriptSha256,
+      nodes: validNodes,
+      activeNodeId: activeNode.nodeId
+    });
+
+    const hydrated = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(id) as Record<string, unknown>;
+    hub.broadcast("messenger:bot-updated", { botId: id, handle: finalHandle, status: "running" });
+
+    res.status(201).json({
+      ok: true,
+      id,
+      bot: formatBotRow(hydrated),
+      activeNode,
+      oneTimeBotToken: rawToken,
+      warning: "Bot deployed strictly as safe declarative rules (no arbitrary script execution). Save your bot token now."
+    });
+  });
+
+  app.patch("/api/messenger/bots/:id", requireAuth, (req, res) => {
+    const botId = String(req.params.id);
+    const bot = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(botId) as Record<string, unknown> | undefined;
+    if (!bot) {
+      res.status(404).json({ error: "bot_not_found" });
+      return;
+    }
+    if (String(bot.owner_id) !== req.authUser!.aweId && req.authUser!.role !== "founder") {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const parsed = z
+      .object({
+        name: z.string().trim().min(2).max(60).optional(),
+        description: z.string().trim().max(300).optional(),
+        enabled: z.boolean().optional(),
+        status: z.enum(["running", "stopped", "paused"]).optional(),
+        targetNodeIds: z.array(z.string().trim().min(2).max(80)).max(20).optional(),
+        channelIds: z.array(z.string().trim().min(2).max(80)).max(30).optional()
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error" });
+      return;
+    }
+
+    let nextNodes = String(bot.target_node_ids_json || "[]");
+    if (parsed.data.targetNodeIds !== undefined) {
+      const valid: string[] = [];
+      if (parsed.data.targetNodeIds.length > 0) {
+        const ph = parsed.data.targetNodeIds.map(() => "?").join(",");
+        const found = store.db
+          .prepare(`SELECT node_id FROM nodes WHERE node_id IN (${ph}) AND removed_at IS NULL`)
+          .all(...parsed.data.targetNodeIds) as Array<{ node_id: string }>;
+        const set = new Set(found.map(f => f.node_id));
+        for (const nid of parsed.data.targetNodeIds) {
+          if (set.has(nid) && !valid.includes(nid)) valid.push(nid);
+        }
+      }
+      nextNodes = JSON.stringify(valid);
+    }
+
+    const nextEnabled = parsed.data.enabled !== undefined ? (parsed.data.enabled ? 1 : 0) : parsed.data.status === "stopped" ? 0 : Number(bot.enabled ?? 1);
+    const nextStatus = parsed.data.status ?? (nextEnabled ? "running" : "stopped");
+
+    store.db
+      .prepare(
+        `UPDATE chat_bots
+         SET name = ?, description = ?, enabled = ?, status = ?, target_node_ids_json = ?
+         WHERE id = ?`
+      )
+      .run(
+        parsed.data.name ?? String(bot.name),
+        parsed.data.description ?? String(bot.description || ""),
+        nextEnabled,
+        nextStatus,
+        nextNodes,
+        botId
+      );
+
+    if (parsed.data.channelIds !== undefined) {
+      store.db.prepare("DELETE FROM chat_bot_channels WHERE bot_id = ?").run(botId);
+      const ins = store.db.prepare(
+        "INSERT OR IGNORE INTO chat_bot_channels(bot_id, channel_id, added_by, added_at) VALUES(?, ?, ?, ?)"
+      );
+      const now = Date.now();
+      for (const chId of parsed.data.channelIds) {
+        if (store.db.prepare("SELECT id FROM channels WHERE id = ?").get(chId)) {
+          ins.run(botId, chId, req.authUser!.aweId, now);
+        }
+      }
+    }
+
+    const refreshed = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(botId) as Record<string, unknown>;
+    resolveActiveBotNode(store, refreshed);
+    const finalRow = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(botId) as Record<string, unknown>;
+    hub.broadcast("messenger:bot-updated", { botId, status: String(finalRow.status) });
+    res.json({ ok: true, bot: formatBotRow(finalRow) });
+  });
+
+  app.post("/api/messenger/bots/:id/reupload", requireAuth, (req, res) => {
+    const botId = String(req.params.id);
+    const bot = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(botId) as Record<string, unknown> | undefined;
+    if (!bot) {
+      res.status(404).json({ error: "bot_not_found" });
+      return;
+    }
+    if (String(bot.owner_id) !== req.authUser!.aweId && req.authUser!.role !== "founder") {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const parsed = z
+      .object({
+        filename: z.string().trim().min(1).max(120),
+        content: z.string().min(1).max(65536)
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error" });
+      return;
+    }
+    let spec;
+    try {
+      spec = parseBotFile(parsed.data.filename, parsed.data.content);
+    } catch (err) {
+      res.status(400).json({ error: "invalid_bot_file", message: err instanceof Error ? err.message : "Could not parse bot file." });
+      return;
+    }
+    store.db
+      .prepare(
+        `UPDATE chat_bots
+         SET runtime_type = ?, script_filename = ?, script_content = ?, script_sha256 = ?,
+             commands_json = ?, rules_json = ?, last_heartbeat_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        spec.runtimeType,
+        spec.scriptFilename,
+        spec.scriptContent,
+        spec.scriptSha256,
+        JSON.stringify(spec.commands),
+        JSON.stringify(spec.rules),
+        Date.now(),
+        botId
+      );
+    const finalRow = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(botId) as Record<string, unknown>;
+    hub.broadcast("messenger:bot-updated", { botId, sha256: spec.scriptSha256 });
+    res.json({ ok: true, bot: formatBotRow(finalRow) });
+  });
+
+  app.post("/api/messenger/bots/:id/action", requireAuth, (req, res) => {
+    const botId = String(req.params.id);
+    const bot = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(botId) as Record<string, unknown> | undefined;
+    if (!bot) {
+      res.status(404).json({ error: "bot_not_found" });
+      return;
+    }
+    if (String(bot.owner_id) !== req.authUser!.aweId && req.authUser!.role !== "founder") {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const parsed = z
+      .object({
+        action: z.enum(["start", "stop", "restart", "failover", "test"]),
+        command: z.string().trim().max(240).optional()
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error" });
+      return;
+    }
+
+    if (parsed.data.action === "test") {
+      const result = testBotCommand(
+        store,
+        bot,
+        parsed.data.command || "/status",
+        req.authUser!.alias,
+        "sandbox"
+      );
+      res.json({ ok: true, testResult: result });
+      return;
+    }
+
+    if (parsed.data.action === "stop") {
+      store.db.prepare("UPDATE chat_bots SET enabled = 0, status = 'stopped' WHERE id = ?").run(botId);
+    } else if (parsed.data.action === "start" || parsed.data.action === "restart") {
+      store.db.prepare("UPDATE chat_bots SET enabled = 1, status = 'running', last_heartbeat_at = ? WHERE id = ?").run(Date.now(), botId);
+      const fresh = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(botId) as Record<string, unknown>;
+      resolveActiveBotNode(store, fresh);
+    } else if (parsed.data.action === "failover") {
+      // Rotate target node list so next online replica takes over immediately
+      let targetIds: string[] = [];
+      try {
+        const arr = JSON.parse(String(bot.target_node_ids_json || "[]"));
+        if (Array.isArray(arr)) targetIds = arr.map(String).filter(Boolean);
+      } catch {
+        targetIds = [];
+      }
+      if (targetIds.length > 1) {
+        const rotated = [...targetIds.slice(1), targetIds[0]];
+        store.db.prepare("UPDATE chat_bots SET target_node_ids_json = ? WHERE id = ?").run(JSON.stringify(rotated), botId);
+      }
+      const fresh = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(botId) as Record<string, unknown>;
+      const failoverInfo = resolveActiveBotNode(store, fresh, "manual_failover");
+      const finalRow = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(botId) as Record<string, unknown>;
+      hub.broadcast("messenger:bot-updated", { botId, activeNodeId: failoverInfo.nodeId });
+      res.json({ ok: true, failover: failoverInfo, bot: formatBotRow(finalRow) });
+      return;
+    }
+
+    const finalRow = store.db.prepare("SELECT * FROM chat_bots WHERE id = ?").get(botId) as Record<string, unknown>;
+    hub.broadcast("messenger:bot-updated", { botId, status: String(finalRow.status) });
+    res.json({ ok: true, bot: formatBotRow(finalRow) });
+  });
+
+  app.get("/api/messenger/bots/:id/logs", requireAuth, (req, res) => {
+    const botId = String(req.params.id);
+    const bot = store.db.prepare("SELECT owner_id FROM chat_bots WHERE id = ?").get(botId) as { owner_id: string } | undefined;
+    if (!bot || (bot.owner_id !== req.authUser!.aweId && req.authUser!.role !== "founder")) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    const rows = store.db
+      .prepare(
+        `SELECT id, bot_id, channel_id, node_id, trigger_text, action_summary, status, latency_ms, created_at
+         FROM bot_execution_logs WHERE bot_id = ? ORDER BY created_at DESC LIMIT 80`
+      )
+      .all(botId) as Array<Record<string, unknown>>;
+    res.json({
+      logs: rows.map(r => ({
+        id: String(r.id),
+        botId: String(r.bot_id),
+        channelId: String(r.channel_id),
+        nodeId: String(r.node_id),
+        triggerText: String(r.trigger_text),
+        actionSummary: String(r.action_summary),
+        status: String(r.status),
+        latencyMs: Number(r.latency_ms),
+        createdAt: Number(r.created_at)
+      }))
     });
   });
 
@@ -812,6 +1360,20 @@ export function registerMessengerExtensions(
     store.db
       .prepare("INSERT OR IGNORE INTO chat_bot_channels(bot_id, channel_id, added_by, added_at) VALUES(?, ?, ?, ?)")
       .run(botId, parsed.data.channelId, req.authUser!.aweId, Date.now());
+    hub.broadcast("messenger:bot-updated", { botId, channelId: parsed.data.channelId });
+    res.json({ ok: true });
+  });
+
+  app.delete("/api/messenger/bots/:id/channels/:channelId", requireAuth, (req, res) => {
+    const botId = String(req.params.id);
+    const channelId = String(req.params.channelId);
+    const bot = store.db.prepare("SELECT owner_id FROM chat_bots WHERE id = ?").get(botId) as { owner_id: string } | undefined;
+    if (!bot || (bot.owner_id !== req.authUser!.aweId && req.authUser!.role !== "founder")) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    store.db.prepare("DELETE FROM chat_bot_channels WHERE bot_id = ? AND channel_id = ?").run(botId, channelId);
+    hub.broadcast("messenger:bot-updated", { botId, channelId });
     res.json({ ok: true });
   });
 
@@ -823,7 +1385,244 @@ export function registerMessengerExtensions(
       return;
     }
     store.db.prepare("DELETE FROM chat_bots WHERE id = ?").run(botId);
+    hub.broadcast("messenger:bot-updated", { botId, deleted: true });
     res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // 8b. Separate Personal Messenger Manager, Preferences & Backup Export
+  // =========================================================================
+  const loadUserPrefs = (aweId: string) => {
+    const row = store.db.prepare("SELECT * FROM messenger_user_prefs WHERE awe_id = ?").get(aweId) as
+      | Record<string, unknown>
+      | undefined;
+    return {
+      readReceipts: row ? Boolean(row.read_receipts) : true,
+      typingIndicators: row ? Boolean(row.typing_indicators) : true,
+      offlineAutoCache: row ? Boolean(row.offline_auto_cache) : true,
+      compactMode: row ? Boolean(row.compact_mode) : false,
+      soundEnabled: row ? Boolean(row.sound_enabled) : true,
+      botHints: row ? Boolean(row.bot_hints) : true,
+      updatedAt: row ? Number(row.updated_at) : 0
+    };
+  };
+
+  app.get("/api/messenger/preferences", requireAuth, (req, res) => {
+    res.json({ preferences: loadUserPrefs(req.authUser!.aweId) });
+  });
+
+  app.put("/api/messenger/preferences", requireAuth, (req, res) => {
+    const parsed = z
+      .object({
+        readReceipts: z.boolean().optional(),
+        typingIndicators: z.boolean().optional(),
+        offlineAutoCache: z.boolean().optional(),
+        compactMode: z.boolean().optional(),
+        soundEnabled: z.boolean().optional(),
+        botHints: z.boolean().optional()
+      })
+      .safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_error" });
+      return;
+    }
+    const cur = loadUserPrefs(req.authUser!.aweId);
+    const now = Date.now();
+    store.db
+      .prepare(
+        `INSERT INTO messenger_user_prefs(awe_id, read_receipts, typing_indicators, offline_auto_cache, compact_mode, sound_enabled, bot_hints, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(awe_id) DO UPDATE SET
+           read_receipts = excluded.read_receipts,
+           typing_indicators = excluded.typing_indicators,
+           offline_auto_cache = excluded.offline_auto_cache,
+           compact_mode = excluded.compact_mode,
+           sound_enabled = excluded.sound_enabled,
+           bot_hints = excluded.bot_hints,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        req.authUser!.aweId,
+        (parsed.data.readReceipts ?? cur.readReceipts) ? 1 : 0,
+        (parsed.data.typingIndicators ?? cur.typingIndicators) ? 1 : 0,
+        (parsed.data.offlineAutoCache ?? cur.offlineAutoCache) ? 1 : 0,
+        (parsed.data.compactMode ?? cur.compactMode) ? 1 : 0,
+        (parsed.data.soundEnabled ?? cur.soundEnabled) ? 1 : 0,
+        (parsed.data.botHints ?? cur.botHints) ? 1 : 0,
+        now
+      );
+    res.json({ ok: true, preferences: loadUserPrefs(req.authUser!.aweId) });
+  });
+
+  app.get("/api/messenger/manager/overview", requireAuth, (req, res) => {
+    const aweId = req.authUser!.aweId;
+    const isFounder = req.authUser!.role === "founder";
+
+    const channelRows = store.db
+      .prepare(
+        `SELECT c.id, c.name, c.kind, c.description, c.created_by, c.created_at,
+                COALESCE(cs.visibility, 'public') AS visibility,
+                COALESCE(cs.channel_type, c.kind) AS channel_type,
+                COALESCE(cs.topic, c.description) AS topic,
+                COALESCE(cs.rules_text, '') AS rules_text,
+                COALESCE(cs.read_only, 0) AS read_only,
+                COALESCE(cs.banned_words_json, '[]') AS banned_words_json,
+                COALESCE(cs.allow_bots, 1) AS allow_bots,
+                COALESCE(cs.welcome_message, '') AS welcome_message,
+                COALESCE(cs.slow_mode_sec, 0) AS slow_mode_sec,
+                COALESCE(cs.archived, 0) AS archived,
+                (SELECT COUNT(*) FROM channel_members cm WHERE cm.channel_id = c.id) AS member_count,
+                (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id AND m.deleted_at IS NULL) AS message_count,
+                (SELECT COUNT(*) FROM chat_bot_channels cbc WHERE cbc.channel_id = c.id) AS bot_count,
+                (SELECT COUNT(*) FROM channel_bans cb WHERE cb.channel_id = c.id) AS ban_count,
+                COALESCE(cmr.role, CASE WHEN c.created_by = ? THEN 'owner' ELSE 'member' END) AS my_role
+         FROM channels c
+         LEFT JOIN channel_settings cs ON cs.channel_id = c.id
+         LEFT JOIN channel_members cm_me ON cm_me.channel_id = c.id AND cm_me.awe_id = ?
+         LEFT JOIN channel_member_roles cmr ON cmr.channel_id = c.id AND cmr.awe_id = ?
+         WHERE c.created_by = ? OR cm_me.awe_id IS NOT NULL OR ? = 1
+         ORDER BY c.created_at DESC LIMIT 80`
+      )
+      .all(aweId, aweId, aweId, aweId, isFounder ? 1 : 0) as Array<Record<string, unknown>>;
+
+    const botRows = store.db
+      .prepare("SELECT * FROM chat_bots WHERE owner_id = ? OR ? = 'founder' ORDER BY created_at DESC")
+      .all(aweId, req.authUser!.role) as Array<Record<string, unknown>>;
+
+    const nodeRows = store.db
+      .prepare(
+        "SELECT node_id, cluster_name, region_bucket, status, reputation_score, tier FROM nodes WHERE removed_at IS NULL ORDER BY status = 'online' DESC, reputation_score DESC LIMIT 50"
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const botIds = botRows.map(b => String(b.id));
+    let recentLogs: Array<Record<string, unknown>> = [];
+    if (botIds.length > 0) {
+      const ph = botIds.map(() => "?").join(",");
+      recentLogs = store.db
+        .prepare(
+          `SELECT l.id, l.bot_id, b.handle AS bot_handle, l.channel_id, l.node_id, l.trigger_text, l.action_summary, l.status, l.latency_ms, l.created_at
+           FROM bot_execution_logs l
+           JOIN chat_bots b ON b.id = l.bot_id
+           WHERE l.bot_id IN (${ph})
+           ORDER BY l.created_at DESC LIMIT 40`
+        )
+        .all(...botIds) as Array<Record<string, unknown>>;
+    }
+
+    const bookmarkCount = Number(
+      (store.db.prepare("SELECT COUNT(*) AS c FROM message_bookmarks WHERE awe_id = ?").get(aweId) as { c: number }).c
+    );
+    const blockCount = Number(
+      (store.db.prepare("SELECT COUNT(*) AS c FROM user_blocks WHERE blocker_id = ?").get(aweId) as { c: number }).c
+    );
+
+    res.json({
+      channels: channelRows.map(c => {
+        const role = isFounder ? "owner" : String(c.my_role || "member");
+        let bannedWords: string[] = [];
+        try {
+          const arr = JSON.parse(String(c.banned_words_json || "[]"));
+          if (Array.isArray(arr)) bannedWords = arr.map(String);
+        } catch {
+          bannedWords = [];
+        }
+        return {
+          id: String(c.id),
+          name: String(c.name),
+          kind: String(c.kind),
+          channelType: String(c.channel_type),
+          visibility: String(c.visibility),
+          topic: String(c.topic || ""),
+          rulesText: String(c.rules_text || ""),
+          readOnly: Boolean(c.read_only),
+          bannedWords,
+          allowBots: Boolean(c.allow_bots),
+          welcomeMessage: String(c.welcome_message || ""),
+          slowModeSec: Number(c.slow_mode_sec || 0),
+          archived: Boolean(c.archived),
+          memberCount: Number(c.member_count || 0),
+          messageCount: Number(c.message_count || 0),
+          botCount: Number(c.bot_count || 0),
+          banCount: Number(c.ban_count || 0),
+          myRole: role,
+          canManage: role === "owner" || role === "admin" || role === "moderator"
+        };
+      }),
+      bots: botRows.map(formatBotRow),
+      nodes: nodeRows.map(n => ({
+        nodeId: String(n.node_id),
+        clusterName: String(n.cluster_name),
+        region: String(n.region_bucket),
+        status: String(n.status),
+        reputationScore: Number(n.reputation_score || 0),
+        tier: String(n.tier || "standard")
+      })),
+      recentLogs: recentLogs.map(l => ({
+        id: String(l.id),
+        botId: String(l.bot_id),
+        botHandle: String(l.bot_handle),
+        channelId: String(l.channel_id),
+        nodeId: String(l.node_id),
+        triggerText: String(l.trigger_text),
+        actionSummary: String(l.action_summary),
+        status: String(l.status),
+        latencyMs: Number(l.latency_ms),
+        createdAt: Number(l.created_at)
+      })),
+      preferences: loadUserPrefs(aweId),
+      bookmarkCount,
+      blockCount
+    });
+  });
+
+  app.get("/api/messenger/export", requireAuth, (req, res) => {
+    const aweId = req.authUser!.aweId;
+    const isFounder = req.authUser!.role === "founder";
+    const channels = store.db
+      .prepare(
+        `SELECT c.id, c.name, c.kind, c.description, c.created_at,
+                cs.topic, cs.rules_text, cs.read_only, cs.banned_words_json, cs.allow_bots, cs.welcome_message, cs.slow_mode_sec
+         FROM channels c
+         LEFT JOIN channel_settings cs ON cs.channel_id = c.id
+         LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.awe_id = ?
+         WHERE cm.awe_id IS NOT NULL OR c.created_by = ? OR ? = 1`
+      )
+      .all(aweId, aweId, isFounder ? 1 : 0) as Array<Record<string, unknown>>;
+
+    const channelIds = channels.map(c => String(c.id));
+    let messages: Array<Record<string, unknown>> = [];
+    if (channelIds.length > 0) {
+      const ph = channelIds.map(() => "?").join(",");
+      messages = store.db
+        .prepare(
+          `SELECT id, channel_id, sender_id, body, reply_to_id, created_at
+           FROM messages WHERE channel_id IN (${ph}) AND deleted_at IS NULL
+           ORDER BY created_at DESC LIMIT 1000`
+        )
+        .all(...channelIds) as Array<Record<string, unknown>>;
+    }
+
+    const bots = (
+      store.db
+        .prepare("SELECT * FROM chat_bots WHERE owner_id = ? OR ? = 'founder'")
+        .all(aweId, req.authUser!.role) as Array<Record<string, unknown>>
+    ).map(formatBotRow);
+
+    const bookmarks = store.db
+      .prepare("SELECT message_id, note, remind_at, created_at FROM message_bookmarks WHERE awe_id = ?")
+      .all(aweId);
+
+    res.json({
+      format: "awenet-messenger-backup/v1",
+      exportedAt: Date.now(),
+      aweId,
+      preferences: loadUserPrefs(aweId),
+      channels,
+      messages,
+      bots,
+      bookmarks
+    });
   });
 
   // External Bot API — authenticated via X-AWENET-BOT-TOKEN header

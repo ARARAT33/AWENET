@@ -127,7 +127,7 @@ test("Live two-server HTTP federation sync, SSRF guard & dynamic WebRTC ICE conf
     };
     assert.equal(syncData.peer.status, "online");
     assert.ok(syncData.peer.latencyMs >= 0);
-    assert.equal(syncData.peer.schemaVersion, 12);
+    assert.equal(syncData.peer.schemaVersion, 14);
     assert.equal(syncData.schemaMatch, true);
     assert.equal(syncData.peer.peerDigest.length, 64);
 
@@ -148,7 +148,7 @@ test("Live two-server HTTP federation sync, SSRF guard & dynamic WebRTC ICE conf
 
     const fedInfo = JSON.parse(await runCli("federation", "info")) as { protocol: string; schemaVersion: number };
     assert.equal(fedInfo.protocol, "awenet-fed/1.0");
-    assert.equal(fedInfo.schemaVersion, 12);
+    assert.equal(fedInfo.schemaVersion, 14);
 
     const workflows = JSON.parse(await runCli("dev", "workflows")) as { workflows: Array<{ file: string; name: string }> };
     assert.ok(

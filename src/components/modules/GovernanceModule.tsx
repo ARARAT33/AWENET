@@ -10,8 +10,10 @@ import {
   Database,
   Download,
   FileDown,
+  GitBranch,
   Globe,
   HardDrive,
+  Layers,
   Lock,
   Megaphone,
   MessageSquare,
@@ -32,6 +34,9 @@ import { useAwenet, type ServerProposal } from "../../context/AwenetContext";
 import { apiRequest, getSessionToken } from "../../core/api";
 import { shortId } from "../../core/crypto";
 import { AdminFounderChatbot } from "../admin/AdminFounderChatbot";
+import { AdminNetworkFabricPanel } from "../admin/AdminNetworkFabricPanel";
+import { AdminApiPulsePanel } from "../admin/AdminApiPulsePanel";
+import { SurfaceModeSwitch } from "../SurfaceModeSwitch";
 import { AdminImmutableAnchorCard } from "../admin/AdminImmutableAnchorCard";
 import { AdminUserInspector } from "../admin/AdminUserInspector";
 import type { CommandCenterPayload } from "../admin/AdminTypes";
@@ -109,7 +114,7 @@ interface PersistenceInfo {
   zeroLossMigrations: boolean;
 }
 
-type FounderTab = "overview" | "users" | "treasury" | "network" | "moderation" | "broadcasts" | "security" | "ai";
+type FounderTab = "overview" | "users" | "treasury" | "network" | "fabric" | "pulse" | "moderation" | "broadcasts" | "security" | "ai";
 type CommunityTab = "bounties" | "economy" | "rules" | "proposals" | "nodes" | "backups";
 
 export function GovernanceModule() {
@@ -540,6 +545,8 @@ export function GovernanceModule() {
     { id: "users", label: isHy ? "Օգտատերեր և սեսիաներ" : "Users & Sessions", icon: Users },
     { id: "treasury", label: isHy ? "ONEBANK և Bounty" : "ONEBANK & Bounties", icon: Coins },
     { id: "network", label: isHy ? "Հանգույցներ, Cloud, Կայքեր" : "Nodes, Cloud & Sites", icon: Server },
+    { id: "fabric", label: isHy ? "Ցանցային ֆաբրիկ և Backend" : "Network Fabric", icon: Layers },
+    { id: "pulse", label: isHy ? "API իմպուլս և Գրաֆ" : "API Pulse & Graph", icon: GitBranch },
     { id: "moderation", label: isHy ? "Հավելվածներ և քվեարկություն" : "Apps, Store & Votes", icon: Store },
     { id: "broadcasts", label: isHy ? "Հայտարարություններ և կանոններ" : "Broadcasts & Rules", icon: Megaphone },
     { id: "security", label: isHy ? "Անվտանգություն, աուդիտ, backup" : "Security, Audit & Backups", icon: Shield },
@@ -837,7 +844,8 @@ export function GovernanceModule() {
       {/* FOUNDER COMMAND CENTER */}
       {isFounder ? (
         <>
-          <div className="flex flex-wrap gap-1.5 rounded-xl border border-[#223042] bg-[#0D141D] p-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-1.5 rounded-xl border border-[#223042] bg-[#0D141D] p-1.5">
             {founderTabs.map(t => {
               const Icon = t.icon;
               return (
@@ -854,6 +862,8 @@ export function GovernanceModule() {
                 </button>
               );
             })}
+            </div>
+            <SurfaceModeSwitch />
           </div>
 
           {/* F1. COMMAND OVERVIEW */}
@@ -1784,7 +1794,13 @@ export function GovernanceModule() {
             </div>
           )}
 
-          {/* F8. PERSISTENT FOUNDER AI CHATBOT */}
+          {/* F8. NETWORK FABRIC (HIERARCHICAL GROUPS, SHARING SPLIT, BACKENDS) */}
+          {founderTab === "fabric" && <AdminNetworkFabricPanel notify={notify} />}
+
+          {/* F9. LIVE API PULSE, TOPOLOGY GRAPH, WEBHOOKS & BRIDGES */}
+          {founderTab === "pulse" && <AdminApiPulsePanel notify={notify} />}
+
+          {/* F10. PERSISTENT FOUNDER AI CHATBOT */}
           {founderTab === "ai" && <AdminFounderChatbot metrics={m} notify={notify} lang={adminLang} />}
         </>
       ) : (

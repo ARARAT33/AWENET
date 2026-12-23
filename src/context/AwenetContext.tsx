@@ -48,6 +48,8 @@ import { exportNeterBundle, importNeterBundle } from "../core/neterBundle";
 import {
   initFirebaseAnchorOnBoot,
   restoreFounderAccountArarat33FromFirebase,
+  saveFounderAccountArarat33InFirebase,
+  sealFounderAnchorForeverInFirebase,
   type FounderAnchorInput
 } from "../core/firebaseAdminAnchor";
 import { ZeroServerMesh, type WebRtcSessionState } from "../core/mesh";
@@ -167,6 +169,10 @@ export interface ServerMessage {
   replyTo?: { id: string; senderAlias: string; body: string; deleted: boolean } | null;
   reactions?: ServerMessageReaction[];
   attachment: { fileId: string; name: string; size: number; cid: string; mimeType?: string } | null;
+  queuedOffline?: boolean;
+  isBot?: boolean;
+  botHandle?: string;
+  botNodeId?: string;
 }
 
 export interface FileServerReplica {
@@ -401,6 +407,9 @@ interface AwenetContextValue {
   networkOffline: boolean;
   offlineSession: boolean;
   pendingSyncCount: number;
+  lastSyncedAt: number;
+  cachedMessageCount: number;
+  messengerSyncNonce: number;
   syncOfflineQueue: () => Promise<void>;
   lockIntegrityError: boolean;
   clearDeviceFounderSeal: () => Promise<void>;
@@ -414,6 +423,9 @@ interface AwenetContextValue {
   theme: "dark" | "light";
   setTheme: (t: "dark" | "light") => void;
   toggleTheme: () => void;
+  surfaceStyle: "liquid" | "solid";
+  setSurfaceStyle: (s: "liquid" | "solid") => void;
+  toggleSurfaceStyle: () => void;
   appearance: AppearanceConfig;
   builtinApps: BuiltinApp[];
   refreshAppearance: () => Promise<AppearanceConfig | null>;
@@ -439,7 +451,7 @@ interface AwenetContextValue {
     alias: string,
     bio?: string,
     opts?: { netsklPassphrase?: string; optionalPasscode?: string }
-  ) => Promise<{ netsklSecret: string; filename: string }>;
+  ) => Promise<{ netsklSecret: string; filename: string; keypair?: AweIdentity }>;
   lastNetsklBackup: { filename: string; secret: string; content: string; aweId: string } | null;
   clearLastNetsklBackup: () => void;
   signInWithStoredKey: () => Promise<void>;
@@ -594,6 +606,7 @@ interface AwenetContextValue {
   claimOrUnlockFounder: (passcode: string) => Promise<void>;
   lockFounderForever: () => Promise<void>;
   restoreFounderFromFirebase: (passcode: string) => Promise<void>;
+  bootstrapNewFounderArarat33: (alias: string, passcode: string) => Promise<void>;
   recordServerFirebaseAnchorReceipt: (receipt: {
     projectId: string;
     databaseId: string;
@@ -635,10 +648,14 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   const [networkOffline, setNetworkOffline] = useState(false);
   const [offlineSession, setOfflineSession] = useState(false);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [lastSyncedAt, setLastSyncedAt] = useState(0);
+  const [cachedMessageCount, setCachedMessageCount] = useState(0);
+  const [messengerSyncNonce, setMessengerSyncNonce] = useState(0);
   const [lockIntegrityError, setLockIntegrityError] = useState(false);
   const [onlineUsers, setOnlineUsers] = useState<string[]>([]);
 
   const [theme, setThemeState] = useState<"dark" | "light">("light");
+  const [surfaceStyle, setSurfaceStyleState] = useState<"liquid" | "solid">("liquid");
   const [appearance, setAppearance] = useState<AppearanceConfig>({
     defaultTheme: "light",
     tagline: "Private Browser · Signed Chat · Sovereign Economy",
@@ -711,6 +728,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
   const wsRef = useRef<WebSocket | null>(null);
   const meshRef = useRef<ZeroServerMesh | null>(null);
   const activeChannelRef = useRef<string | null>(null);
+  const messagesByChannelRef = useRef<Record<string, ServerMessage[]>>({});
   const toastTimer = useRef<number | null>(null);
   const tokenRef = useRef<string | null>(null);
 
@@ -865,12 +883,40 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     setChannels(res.channels);
   }, []);
 
+  const updateCachedChannelMessages = useCallback((channelId: string, updater: (prev: ServerMessage[]) => ServerMessage[]) => {
+    const prev = messagesByChannelRef.current[channelId] || [];
+    const next = updater(prev).slice(-120);
+    messagesByChannelRef.current[channelId] = next;
+    const total = Object.values(messagesByChannelRef.current).reduce((sum, list) => sum + list.length, 0);
+    setCachedMessageCount(total);
+  }, []);
+
   const loadMessages = useCallback(async (channelId: string, q = "") => {
     setActiveChannelId(channelId);
     const suffix = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
-    const res = await apiRequest<{ messages: ServerMessage[] }>("GET", `/api/channels/${encodeURIComponent(channelId)}/messages${suffix}`);
-    setActiveMessages(res.messages);
-  }, []);
+    // Immediately display locally cached messages so chats stay open even during server restarts/outages
+    const cached = messagesByChannelRef.current[channelId];
+    if (cached && !q.trim()) {
+      setActiveMessages(cached);
+    }
+    try {
+      const res = await apiRequest<{ messages: ServerMessage[] }>("GET", `/api/channels/${encodeURIComponent(channelId)}/messages${suffix}`);
+      setActiveMessages(res.messages);
+      if (!q.trim()) {
+        updateCachedChannelMessages(channelId, () => res.messages);
+        setLastSyncedAt(Date.now());
+      }
+    } catch (err) {
+      if (isNetworkUnreachableError(err)) {
+        if (cached) {
+          const needle = q.trim().toLowerCase();
+          setActiveMessages(needle ? cached.filter(m => m.body.toLowerCase().includes(needle)) : cached);
+        }
+        return;
+      }
+      throw err;
+    }
+  }, [updateCachedChannelMessages]);
 
   const refreshFiles = useCallback(async () => {
     const [fRes, sRes] = await Promise.all([
@@ -1085,6 +1131,16 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     setTheme(theme === "dark" ? "light" : "dark");
   }, [setTheme, theme]);
 
+  const setSurfaceStyle = useCallback((next: "liquid" | "solid") => {
+    setSurfaceStyleState(next);
+    document.documentElement.dataset.surface = next;
+    void dbSetKv("ui:surface", next);
+  }, []);
+
+  const toggleSurfaceStyle = useCallback(() => {
+    setSurfaceStyle(surfaceStyle === "liquid" ? "solid" : "liquid");
+  }, [setSurfaceStyle, surfaceStyle]);
+
   const refreshBroadcasts = useCallback(async () => {
     try {
       const res = await apiRequest<{ broadcasts: FounderBroadcast[] }>("GET", "/api/broadcasts/active");
@@ -1181,11 +1237,15 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
                 : c
             )
           );
+          updateCachedChannelMessages(msg.channelId, prev => (prev.some(m => m.id === msg.id) ? prev : [...prev, msg]));
           if (activeChannelRef.current === msg.channelId) {
             setActiveMessages(prev => (prev.some(m => m.id === msg.id) ? prev : [...prev, msg]));
           }
         } else if (packet.event === "message:updated") {
           const data = packet.data as { id: string; channelId: string; body: string; editedAt: number };
+          updateCachedChannelMessages(data.channelId, prev =>
+            prev.map(m => (m.id === data.id ? { ...m, body: data.body, editedAt: data.editedAt } : m))
+          );
           if (activeChannelRef.current === data.channelId) {
             setActiveMessages(prev =>
               prev.map(m => (m.id === data.id ? { ...m, body: data.body, editedAt: data.editedAt } : m))
@@ -1193,6 +1253,9 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
           }
         } else if (packet.event === "message:deleted") {
           const data = packet.data as { id: string; channelId: string };
+          updateCachedChannelMessages(data.channelId, prev =>
+            prev.map(m => (m.id === data.id ? { ...m, body: "", deleted: true, attachment: null } : m))
+          );
           if (activeChannelRef.current === data.channelId) {
             setActiveMessages(prev =>
               prev.map(m => (m.id === data.id ? { ...m, body: "", deleted: true, attachment: null } : m))
@@ -1260,6 +1323,9 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
           void refreshChannels();
         } else if (packet.event === "message:new") {
           void refreshChannels();
+        } else if (packet.event === "messenger:bot-updated" || packet.event === "messenger:bot-run") {
+          setMessengerSyncNonce(n => n + 1);
+          void refreshChannels();
           if (typeof packet.data?.channelId === "string" && activeChannelRef.current === packet.data.channelId) {
             window.dispatchEvent(new CustomEvent("awenet:reload-channel", { detail: packet.data.channelId }));
           }
@@ -1306,10 +1372,11 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     initFirebaseAnchorOnBoot();
     (async () => {
       const [loadedHealth, loadedApp] = await Promise.all([refreshHealth(), refreshAppearance()]);
-      const [storedKey, advPref, savedTheme, bioCaps] = await Promise.all([
+      const [storedKey, advPref, savedTheme, savedSurface, bioCaps] = await Promise.all([
         dbGetKv<AweIdentity>("keystore-v2"),
         dbGetKv<boolean>("ui:advanced-mode"),
         dbGetKv<"dark" | "light">("ui:theme"),
+        dbGetKv<"liquid" | "solid">("ui:surface"),
         detectBiometricCapabilities()
       ]);
       await refreshLocalAccounts();
@@ -1325,6 +1392,9 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
             : "light";
       setThemeState(initialTheme);
       document.documentElement.dataset.theme = initialTheme;
+      const initialSurface = savedSurface === "solid" || savedSurface === "liquid" ? savedSurface : "liquid";
+      setSurfaceStyleState(initialSurface);
+      document.documentElement.dataset.surface = initialSurface;
 
       // Resume existing session online, OR restore strictly isolated per-AWE-ID snapshot in Local-First mode when server/node is absent
       const existingToken = getSessionToken();
@@ -1368,6 +1438,12 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
             (snap.directory as Array<{ aweId: string; uid?: string; alias: string; algorithm: string; fingerprint: string }>) || []
           );
           setProposals((snap.proposals as ServerProposal[]) || []);
+          if (snap.messagesByChannel && typeof snap.messagesByChannel === "object") {
+            messagesByChannelRef.current = snap.messagesByChannel as Record<string, ServerMessage[]>;
+            const total = Object.values(messagesByChannelRef.current).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
+            setCachedMessageCount(total);
+          }
+          if (snap.savedAt) setLastSyncedAt(snap.savedAt);
         } else if (validLocalRec) {
           setIdentity({
             aweId: validLocalRec.aweId,
@@ -1500,12 +1576,14 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
         tasks,
         nodes,
         directory,
-        proposals
+        proposals,
+        messagesByChannel: messagesByChannelRef.current
       };
       void dbSetKv(snapshotStorageKey(identity.aweId), snap);
+      setLastSyncedAt(snap.savedAt);
     }, 450);
     return () => window.clearTimeout(timer);
-  }, [accountId, apps, balance, balanceMinor, channels, directory, docs, files, identity, ledgerEntries, nodes, proposals, sites, tasks]);
+  }, [accountId, apps, balance, balanceMinor, cachedMessageCount, channels, directory, docs, files, identity, ledgerEntries, nodes, proposals, sites, tasks]);
 
   const openOfflineAccountSession = useCallback(
     async (record: LocalAccountRecord, kp?: AweIdentity | null) => {
@@ -1549,6 +1627,12 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
           (snap.directory as Array<{ aweId: string; uid?: string; alias: string; algorithm: string; fingerprint: string }>) || []
         );
         setProposals((snap.proposals as ServerProposal[]) || []);
+        if (snap.messagesByChannel && typeof snap.messagesByChannel === "object") {
+          messagesByChannelRef.current = snap.messagesByChannel as Record<string, ServerMessage[]>;
+          const total = Object.values(messagesByChannelRef.current).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
+          setCachedMessageCount(total);
+        }
+        if (snap.savedAt) setLastSyncedAt(snap.savedAt);
       } else {
         setIdentity({
           aweId: record.aweId,
@@ -1607,7 +1691,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       alias: string,
       bio = "",
       opts?: { netsklPassphrase?: string; optionalPasscode?: string }
-    ): Promise<{ netsklSecret: string; filename: string }> => {
+    ): Promise<{ netsklSecret: string; filename: string; keypair?: AweIdentity }> => {
       const cleanAlias = alias.trim();
       if (!cleanAlias) throw new Error("Display alias is required.");
       const kp = await generateIdentity(cleanAlias);
@@ -1645,7 +1729,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
         await refreshAuthFactors();
         setLastNetsklBackup({ filename, secret: netsklSecret, content: keyfileContent, aweId: kp.aweId });
         notify(`AWE-ID created & encrypted ${filename} keyfile downloaded.`);
-        return { netsklSecret, filename };
+        return { netsklSecret, filename, keypair: kp };
       } catch (err) {
         if (!isNetworkUnreachableError(err)) throw err;
         // ZERO-SERVER REGISTRATION: create sealed sovereign account directly on this device!
@@ -1667,7 +1751,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
         await openOfflineAccountSession(sealed, kp);
         setLastNetsklBackup({ filename, secret: netsklSecret, content: keyfileContent, aweId: kp.aweId });
         notify(`AWE-ID created locally (no server needed) & ${filename} downloaded.`);
-        return { netsklSecret, filename };
+        return { netsklSecret, filename, keypair: kp };
       }
     },
     [establishSession, notify, openOfflineAccountSession, refreshAuthFactors, saveLocalAccountRecord]
@@ -2313,7 +2397,9 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
       };
       try {
         const res = await apiRequest<{ message: ServerMessage }>("POST", reqPath, payload);
+        updateCachedChannelMessages(channelId, prev => (prev.some(m => m.id === res.message.id) ? prev : [...prev, res.message]));
         setActiveMessages(prev => (prev.some(m => m.id === res.message.id) ? prev : [...prev, res.message]));
+        setLastSyncedAt(Date.now());
         setChannels(prev =>
           prev.map(c =>
             c.id === channelId
@@ -2348,8 +2434,10 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
           replyTo: null,
           attachment: null,
           reactions: [],
-          createdAt: ts
+          createdAt: ts,
+          queuedOffline: true
         };
+        updateCachedChannelMessages(channelId, prev => [...prev, localMsg]);
         setActiveMessages(prev => [...prev, localMsg]);
         setChannels(prev =>
           prev.map(c =>
@@ -2373,7 +2461,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
         notify("Saved locally — will sync automatically when a server/node reconnects.");
       }
     },
-    [enqueueUserOfflineAction, identity?.alias, localKeypair, notify]
+    [enqueueUserOfflineAction, identity?.alias, localKeypair, notify, updateCachedChannelMessages]
   );
 
   const editMessage = useCallback(async (channelId: string, msgId: string, body: string) => {
@@ -2862,6 +2950,68 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     ]
   );
 
+  const bootstrapNewFounderArarat33 = useCallback(
+    async (aliasInput: string, passcode: string) => {
+      const cleanPass = passcode.trim();
+      if (cleanPass.length < 8) {
+        throw new Error("Choose a Founder passcode of at least 8 characters.");
+      }
+      const rawAlias = aliasInput.trim();
+      const safeAlias = !rawAlias || rawAlias.toLowerCase() === RESERVED_FOUNDER_UID ? "Ararat" : rawAlias;
+      try {
+        window.localStorage.removeItem(FOUNDER_SEAL_KEY);
+      } catch {
+        // ignore
+      }
+      setLockIntegrityError(false);
+
+      const reg = await registerWithNewKey(safeAlias, "Founder Admin", { optionalPasscode: cleanPass });
+      const claimRes = await apiRequest<{ ok: boolean; identity: ServerIdentity }>("POST", "/api/admin/claim-founder", {
+        passcode: cleanPass
+      });
+      setIdentity(claimRes.identity);
+      await syncAccountSealFromIdentity(claimRes.identity, { passcode: cleanPass, netsklIssued: true });
+
+      const st = await apiRequest<AdminStatus>("GET", "/api/admin/status");
+      if (st.anchor && reg.keypair) {
+        const fbAnchor = await sealFounderAnchorForeverInFirebase({
+          anchor: st.anchor,
+          primaryNodeHint: typeof window !== "undefined" ? window.location.origin : "awenet-web",
+          activeMirrors: st.mirrors ?? {
+            sqlitePrimary: true,
+            diskVault: true,
+            backupArchive: true,
+            federationReady: true
+          }
+        });
+        await apiRequest("POST", "/api/admin/anchor-receipt", {
+          projectId: fbAnchor.projectId,
+          databaseId: fbAnchor.databaseId,
+          ownerUid: fbAnchor.ownerUid,
+          sealChecksum: fbAnchor.sealChecksum
+        });
+        await saveFounderAccountArarat33InFirebase({
+          identity: { ...reg.keypair, alias: claimRes.identity.alias },
+          sealChecksum: st.anchor.sealChecksum,
+          passcode: cleanPass
+        });
+      }
+
+      await Promise.all([refreshHealth(), refreshAdminStatus(), refreshAdminOverview()]);
+      setActiveModule("governance");
+      notify(`Founder Admin (${RESERVED_FOUNDER_UID}) created, locked & saved in Firestore!`);
+    },
+    [
+      notify,
+      refreshAdminOverview,
+      refreshAdminStatus,
+      refreshHealth,
+      registerWithNewKey,
+      setActiveModule,
+      syncAccountSealFromIdentity
+    ]
+  );
+
   const recordServerFirebaseAnchorReceipt = useCallback(
     async (receipt: {
       projectId: string;
@@ -2921,6 +3071,9 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     networkOffline,
     offlineSession,
     pendingSyncCount,
+    lastSyncedAt,
+    cachedMessageCount,
+    messengerSyncNonce,
     syncOfflineQueue,
     lockIntegrityError,
     retryNetwork,
@@ -2932,6 +3085,9 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     theme,
     setTheme,
     toggleTheme,
+    surfaceStyle,
+    setSurfaceStyle,
+    toggleSurfaceStyle,
     appearance,
     builtinApps,
     refreshAppearance,
@@ -3051,6 +3207,7 @@ export function AwenetProvider({ children }: { children: React.ReactNode }) {
     lockFounderForever,
     clearDeviceFounderSeal,
     restoreFounderFromFirebase,
+    bootstrapNewFounderArarat33,
     recordServerFirebaseAnchorReceipt,
     refreshAdminOverview,
     updateProtocolConfig,

@@ -42,9 +42,9 @@ export default defineConfig({
       includeAssets: ["awenet.svg", "apple-touch-icon.png", "pwa-192x192.png", "pwa-512x512.png", "pwa-maskable-512x512.png"],
       manifest: {
         id: "/",
-        name: "AWENET 1.0",
+        name: "AWENET Versia net",
         short_name: "AWENET",
-        description: "AWENET 1.0 — Decentralized ecosystem with multi-server files, built-in docs & slides, private browser, and signed chat.",
+        description: "AWENET Versia net — Web, Mobile & Desktop platform with encrypted chat, multi-server files, backend hosting, TOTP 2FA, and node sharing.",
         lang: "en",
         start_url: "/",
         scope: "/",

@@ -113,6 +113,45 @@ export function postJournalEntry(store: AwenetDatabase, params: PostJournalParam
       };
     }
 
+    // Cryptographic treasury minting gate: block unsigned WORKS network payouts
+    // and unauthorized acct_treasury debits inside the atomic transaction.
+    const debitsTreasury = params.lines.some(
+      l => l.accountId === "acct_treasury" && l.direction === "debit"
+    );
+    if (debitsTreasury) {
+      if (params.idempotencyKey.startsWith("works_payout:")) {
+        if (!params.signature || !params.signature.trim()) {
+          throw new LedgerError(
+            "founder_signature_required",
+            "Network-funded WORKS payouts require a verified cryptographic Founder signature."
+          );
+        }
+      }
+      const lockRow = store.db
+        .prepare("SELECT value_json FROM system_config WHERE key = 'founder_lock'")
+        .get() as { value_json: string } | undefined;
+      if (lockRow) {
+        try {
+          const parsedLock = JSON.parse(lockRow.value_json) as { founderAweId?: string };
+          if (parsedLock.founderAweId && params.createdBy !== parsedLock.founderAweId) {
+            throw new LedgerError(
+              "treasury_authority_violation",
+              "Only the permanently locked Founder AWE-ID may debit acct_treasury."
+            );
+          }
+        } catch (err) {
+          if (err instanceof LedgerError) throw err;
+        }
+      }
+      const pinnedFounder = process.env.AWENET_PINNED_FOUNDER_AWE_ID?.trim();
+      if (pinnedFounder && params.createdBy !== pinnedFounder) {
+        throw new LedgerError(
+          "pinned_founder_mismatch",
+          "Caller does not match the pinned canonical AWENET Root Founder AWE-ID."
+        );
+      }
+    }
+
     // Balance enforcement inside atomic BEGIN IMMEDIATE transaction prevents double spend races
     if (params.enforceNonNegativeAccounts?.length) {
       for (const acctId of params.enforceNonNegativeAccounts) {

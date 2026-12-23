@@ -39,6 +39,7 @@ import { shortId } from "../../core/crypto";
 import { MessengerCallOverlay, type ActiveCallSession } from "../messenger/MessengerCallOverlay";
 import { MessengerInfoDrawer, type ChannelMeta } from "../messenger/MessengerInfoDrawer";
 import { BookmarksModal, BotsModal, DiscoverModal, NewPollModal } from "../messenger/MessengerModals";
+import { MessengerManagerPanel, type ManagerSubTab } from "../messenger/MessengerManagerPanel";
 
 const QUICK_EMOJIS = ["👍", "❤️", "🔥", "😂", "👏", "🎉", "🙏", "👀"];
 const PICKER_EMOJIS = ["👍", "❤️", "🔥", "😂", "😍", "👏", "🎉", "🙏", "👀", "🤝", "🚀", "✨", "💡", "✅", "🤔", "😎"];
@@ -169,6 +170,10 @@ export function MessengerModule() {
     uploadVoiceNote,
     onlineUsers,
     wsConnected,
+    networkOffline,
+    pendingSyncCount,
+    syncOfflineQueue,
+    messengerSyncNonce,
     directory,
     downloadFile,
     notify
@@ -198,6 +203,11 @@ export function MessengerModule() {
   const [discoverOpen, setDiscoverOpen] = useState(false);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [botsOpen, setBotsOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<"chats" | "bots" | "manager">("chats");
+  const [managerInitialTab, setManagerInitialTab] = useState<ManagerSubTab>("channels");
+  const [channelBots, setChannelBots] = useState<
+    Array<{ id: string; name: string; handle: string; commands: string[]; activeNodeId: string; status: string; enabled: boolean }>
+  >([]);
   const [pollOpen, setPollOpen] = useState(false);
   const [channelMeta, setChannelMeta] = useState<ChannelMeta | null>(null);
   const [polls, setPolls] = useState<PollItem[]>([]);
@@ -224,17 +234,28 @@ export function MessengerModule() {
 
   const loadChannelExtras = useCallback(async (id: string) => {
     try {
-      const [metaRes, pollRes] = await Promise.all([
+      const [metaRes, pollRes, botRes] = await Promise.all([
         apiRequest<ChannelMeta>("GET", `/api/messenger/channels/${encodeURIComponent(id)}/meta`),
-        apiRequest<{ polls: PollItem[] }>("GET", `/api/messenger/channels/${encodeURIComponent(id)}/polls`)
+        apiRequest<{ polls: PollItem[] }>("GET", `/api/messenger/channels/${encodeURIComponent(id)}/polls`),
+        apiRequest<{
+          bots: Array<{ id: string; name: string; handle: string; commands: string[]; activeNodeId: string; status: string; enabled: boolean }>;
+        }>("GET", `/api/messenger/channels/${encodeURIComponent(id)}/bots`)
       ]);
       setChannelMeta(metaRes);
       setPolls(pollRes.polls || []);
+      setChannelBots((botRes.bots || []).filter(b => b.enabled && b.status === "running"));
     } catch {
       setChannelMeta(null);
       setPolls([]);
+      setChannelBots([]);
     }
   }, []);
+
+  useEffect(() => {
+    if (selectedId && messengerSyncNonce > 0) {
+      void loadChannelExtras(selectedId);
+    }
+  }, [messengerSyncNonce, selectedId, loadChannelExtras]);
 
   // Desktop auto-select first channel
   useEffect(() => {
@@ -571,6 +592,23 @@ export function MessengerModule() {
     return items;
   }, [activeMessages]);
 
+  if (viewMode !== "chats") {
+    return (
+      <div className="flex h-[calc(100vh-64px)] w-full overflow-hidden bg-[#0D141D] lg:h-screen">
+        <MessengerManagerPanel
+          initialTab={viewMode === "bots" ? "bots" : managerInitialTab}
+          onClose={() => {
+            setViewMode("chats");
+            if (selectedId) void loadChannelExtras(selectedId);
+          }}
+          onChannelUpdated={() => {
+            if (selectedId) void loadChannelExtras(selectedId);
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-[calc(100vh-64px)] w-full overflow-hidden bg-[#0D141D] lg:h-screen">
       {/* Left Conversations Pane */}
@@ -603,10 +641,13 @@ export function MessengerModule() {
               </button>
               <button
                 type="button"
-                onClick={() => setBotsOpen(true)}
-                title="Bots & Webhooks"
+                onClick={() => {
+                  setManagerInitialTab("bots");
+                  setViewMode("bots");
+                }}
+                title="Bots & Server Fleet Studio"
                 aria-label="Bots manager"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#223042] bg-[#111924] text-[#8FA2B7] hover:text-[#DFC07A]"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#223042] bg-[#111924] text-[#DFC07A] hover:border-[#DFC07A]"
               >
                 <Bot className="h-4 w-4" />
               </button>
@@ -630,6 +671,54 @@ export function MessengerModule() {
               </button>
             </div>
           </div>
+
+          {/* Dedicated Mode Switcher: Chats | Bots & Servers | Manager */}
+          <div className="grid grid-cols-3 gap-1 rounded-lg border border-[#223042] bg-[#0A0F16] p-0.5 text-[10px] font-semibold">
+            <button
+              type="button"
+              onClick={() => setViewMode("chats")}
+              className="rounded-md bg-[#DFC07A] py-1.5 text-[#0D141D]"
+            >
+              Chats
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("bots")}
+              className="rounded-md py-1.5 text-[#A7B2C3] hover:text-[#F3F7FC]"
+            >
+              Bots & Servers
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setManagerInitialTab("channels");
+                setViewMode("manager");
+              }}
+              className="rounded-md py-1.5 text-[#A7B2C3] hover:text-[#F3F7FC]"
+            >
+              Manager
+            </button>
+          </div>
+
+          {/* Always-Available Sync Status */}
+          <button
+            type="button"
+            onClick={() => void syncOfflineQueue()}
+            className={`w-full flex items-center justify-between rounded-lg border px-2.5 py-1 text-[10px] transition ${
+              networkOffline || pendingSyncCount > 0
+                ? "border-[#DFC07A]/40 bg-[#DFC07A]/10 text-[#DFC07A]"
+                : "border-[#223042] bg-[#111924] text-[#4EC49F]"
+            }`}
+          >
+            <span>
+              {networkOffline
+                ? `Offline · Cached${pendingSyncCount > 0 ? ` · ${pendingSyncCount} queued` : ""}`
+                : pendingSyncCount > 0
+                ? `Syncing · ${pendingSyncCount} queued`
+                : "Synced · Offline vault ready"}
+            </span>
+            <span className="text-[#8FA2B7]">Sync</span>
+          </button>
 
           <div className="flex items-center gap-2 rounded-full border border-[#223042] bg-[#111924] px-3.5 py-2">
             <Search className="h-4 w-4 text-[#7E92A8] shrink-0" />
@@ -987,6 +1076,14 @@ export function MessengerModule() {
                             <span>Message deleted</span>
                           ) : (
                             <>
+                              {(msg.isBot || msg.body.startsWith("[BOT @")) && (
+                                <div className="mb-1 flex items-center gap-1.5 text-[10px] font-mono">
+                                  <span className="inline-flex items-center gap-1 rounded border border-[#4EC49F]/40 bg-[#4EC49F]/15 px-1.5 py-0.5 font-semibold text-[#4EC49F]">
+                                    <Bot className="h-2.5 w-2.5" /> BOT
+                                  </span>
+                                  {msg.botNodeId && <span className="text-[#8FA2B7]">node {msg.botNodeId.slice(-6)}</span>}
+                                </div>
+                              )}
                               <div className="break-words">{renderMessageText(msg.body)}</div>
                               {msg.attachment &&
                                 (isAudio ? (
@@ -1022,7 +1119,8 @@ export function MessengerModule() {
                           )}
 
                           <div className="mt-1 flex items-center justify-end gap-1 text-[10px] text-[#7E92A8]">
-                            {msg.verified && !msg.deleted && <ShieldCheck className="h-2.5 w-2.5 text-[#4EC49F]" />}
+                            {msg.queuedOffline && <span className="text-[#DFC07A]">Queued offline</span>}
+                            {msg.verified && !msg.deleted && !msg.queuedOffline && <ShieldCheck className="h-2.5 w-2.5 text-[#4EC49F]" />}
                             {msg.editedAt && !msg.deleted && <span>edited</span>}
                             <span>{formatTime(msg.createdAt)}</span>
                             {isMine && !msg.deleted && (msg.seenByOthers ? <CheckCheck className="h-3 w-3 text-[#4EC49F]" /> : <Check className="h-3 w-3" />)}
@@ -1187,6 +1285,35 @@ export function MessengerModule() {
                 </motion.div>
               )}
             </AnimatePresence>
+
+            {/* Live Bot Slash-Command Bar when bots are installed in this channel */}
+            {channelBots.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto border-t border-[#223042] bg-[#0A0F16] px-4 py-1.5 text-[10px]">
+                <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-[#4EC49F]">
+                  <Bot className="h-3 w-3" /> Bots:
+                </span>
+                {channelBots.flatMap(b =>
+                  (b.commands.length > 0 ? b.commands : ["/status"]).map(cmd => (
+                    <button
+                      key={`${b.id}-${cmd}`}
+                      type="button"
+                      onClick={() => setDraft(d => (d.trim() ? `${cmd} ${d.trim()}` : `${cmd} `))}
+                      title={`@${b.handle} on node ${b.activeNodeId || "mesh"}`}
+                      className="shrink-0 rounded border border-[#2C394B] bg-[#111924] px-2 py-0.5 font-mono text-[#DFC07A] hover:border-[#DFC07A]"
+                    >
+                      {cmd}
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+
+            {/* Read-only indicator */}
+            {channelMeta?.readOnly && !["owner", "admin", "moderator"].includes(channelMeta.myRole) && (
+              <div className="border-t border-[#223042] bg-[#DFC07A]/10 px-4 py-1.5 text-[11px] text-[#DFC07A]">
+                Read-only announcement channel — only admins and moderators can post.
+              </div>
+            )}
 
             {/* Composer */}
             <form onSubmit={handleSubmit} className="shrink-0 border-t border-[#223042] bg-[#0D141D] px-3 py-2.5 sm:px-4">

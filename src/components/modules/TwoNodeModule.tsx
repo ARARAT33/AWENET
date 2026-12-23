@@ -3,6 +3,7 @@ import { Activity, Cpu, HardDrive, Link2, Power, Radio, Server, Wifi, Zap } from
 import { useAwenet, type ServerNode } from "../../context/AwenetContext";
 import { apiRequest } from "../../core/api";
 import nodeArtImg from "../../assets/images/awenet_node_art_1797702335195.jpg";
+import { NodeGroupsAndSharingPanel } from "../nodes/NodeGroupsAndSharingPanel";
 
 interface NodeStats {
   totalNodes: number;
@@ -369,6 +370,8 @@ export function TwoNodeModule() {
           </div>
         )}
       </section>
+
+      <NodeGroupsAndSharingPanel />
 
       {contributions.length > 0 && (
         <section className="rounded-xl border border-[#223042] bg-[#111924] p-6 space-y-3">

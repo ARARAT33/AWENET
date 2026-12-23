@@ -145,10 +145,16 @@ Federation (Live Multi-Node Sync):
   federation sync <peerId>                       Sync manifest, schema & latency over HTTP/HTTPS
   federation remove <peerId>                     Remove a federation peer
 
-2NODE Mesh Nodes:
+2NODE Mesh Nodes, Hierarchical Groups & Sharing:
   nodes list                                     List registered mesh nodes
   nodes stats                                    Show aggregate node telemetry
   nodes register <name> <region> [capabilities]  Register a new node (comma-separated caps)
+  nodes share <nodeId> <0-100> [mode]            Set network share % & public|hybrid|private mode
+  nodes entitlements <nodeId>                    Inspect DNS/cache/security/Sign-with-AWE-ID entitlements
+  nodes groups                                   List hierarchical node groups & recursive stats
+  nodes group-create <name> [parentGroupId]      Create a node group (optionally nested)
+  nodes group-add <groupId> <nodeId>             Add a node to a group
+  nodes group-nest <groupId> <parentGroupId>     Nest a group inside a parent super-group
 
 Wallet & Payments:
   wallet [balance]                               Show ONECOIN balance & ledger integrity
@@ -173,14 +179,32 @@ Messenger & Bots:
   chat polls <channelId>                         List polls in a channel
   chat bot-send <channelId> <text>               Send message using --bot-token
 
-Developer Ecosystem & CI/CD:
+Developer Ecosystem, Backends & CI/CD:
   dev overview                                   Show developer workspace KPIs
+  dev tools                                      List real developer tools catalog
   dev projects                                   List developer projects
   dev project-create <name> [runtime] [repoUrl]  Create a project entry
+  dev services                                   List declarative backend services on network
+  dev deploy-service <name> <slug> [type]        Deploy a backend API/site/bot/worker service
+  dev invoke <serviceId> <METHOD> <path> [json]  Invoke a backend service route live
+  dev kv <serviceId> [set <key> <val>]           Inspect or update backend service KV store
+  dev bindings                                   List site-to-node / group bindings
+  dev bind-site <domain> <node|group> <id>       Bind a site to a specific node or group
   dev keys                                       List active API keys (hashed server-side)
   dev key-create <label>                         Create a scoped API key
   dev openapi                                    Fetch OpenAPI 3.1 specification JSON
   dev workflows                                  List live .github/workflows pipelines
+
+Admin Network Fabric (Founder only):
+  admin fabric                                   Inspect fleet sharing, nested groups & backend services
+  admin api-pulse                                Inspect live API telemetry, webhooks & bridges
+  dev webhooks                                   List registered HMAC webhooks
+  dev bridges                                    List event-to-target connection bridges
+  dev bridge-trigger <bridgeId> [jsonPayload]    Trigger a connection bridge live
+  dev telemetry                                  View live API latency & status metrics
+  dev graph                                      Fetch relational topology graph JSON
+  dev batch <q1,q2,...>                          Run unified multi-query batch API
+  admin service-mod <id> <running|paused|stopped> Moderate a backend service status
 
 Post-Quantum Security:
   pqc registry                                   Show FIPS 203/204/205 algorithm registry
@@ -539,6 +563,175 @@ async function main() {
     }
     if (sub === "workflows") {
       output(await api(cfg, "GET", "/api/developer/workflows"), parsed.json);
+      return;
+    }
+    if (sub === "tools") {
+      output(await api(cfg, "GET", "/api/dev/tools"), parsed.json);
+      return;
+    }
+    if (sub === "services") {
+      output(await api(cfg, "GET", "/api/dev/services"), parsed.json);
+      return;
+    }
+    if (sub === "deploy-service" && args[2] && args[3]) {
+      output(
+        await api(cfg, "POST", "/api/dev/services", {
+          name: args[2],
+          slug: args[3],
+          serviceType: args[4] || "api"
+        }),
+        parsed.json
+      );
+      return;
+    }
+    if (sub === "invoke" && args[2]) {
+      let body: Record<string, unknown> = {};
+      if (args[5]) {
+        try { body = JSON.parse(args[5]) as Record<string, unknown>; } catch { body = {}; }
+      }
+      output(
+        await api(cfg, "POST", `/api/dev/services/${encodeURIComponent(args[2])}/invoke`, {
+          method: (args[3] || "GET").toUpperCase(),
+          path: args[4] || "/health",
+          body
+        }),
+        parsed.json
+      );
+      return;
+    }
+    if (sub === "kv" && args[2]) {
+      if (args[3] === "set" && args[4]) {
+        output(
+          await api(cfg, "PUT", `/api/dev/services/${encodeURIComponent(args[2])}/kv`, {
+            key: args[4],
+            value: args.slice(5).join(" ")
+          }),
+          parsed.json
+        );
+        return;
+      }
+      output(await api(cfg, "GET", `/api/dev/services/${encodeURIComponent(args[2])}/kv`), parsed.json);
+      return;
+    }
+    if (sub === "bindings") {
+      output(await api(cfg, "GET", "/api/sites/bindings"), parsed.json);
+      return;
+    }
+    if (sub === "bind-site" && args[2] && args[3] && args[4]) {
+      output(
+        await api(cfg, "PUT", `/api/sites/${encodeURIComponent(args[2])}/binding`, {
+          targetType: args[3],
+          targetId: args[4]
+        }),
+        parsed.json
+      );
+      return;
+    }
+    if (sub === "webhooks") {
+      output(await api(cfg, "GET", "/api/dev/webhooks"), parsed.json);
+      return;
+    }
+    if (sub === "bridges") {
+      output(await api(cfg, "GET", "/api/dev/bridges"), parsed.json);
+      return;
+    }
+    if (sub === "bridge-trigger" && args[2]) {
+      let payload: Record<string, unknown> = {};
+      if (args[3]) {
+        try {
+          payload = JSON.parse(args[3]) as Record<string, unknown>;
+        } catch {
+          payload = { raw: args[3] };
+        }
+      }
+      output(
+        await api(cfg, "POST", `/api/dev/bridges/${encodeURIComponent(args[2])}/trigger`, { payload }),
+        parsed.json
+      );
+      return;
+    }
+    if (sub === "telemetry") {
+      output(await api(cfg, "GET", "/api/dev/telemetry"), parsed.json);
+      return;
+    }
+    if (sub === "graph") {
+      output(await api(cfg, "GET", "/api/v1/graph"), parsed.json);
+      return;
+    }
+    if (sub === "batch" && args[2]) {
+      const queries = args[2].split(",").map(s => s.trim()).filter(Boolean);
+      output(await api(cfg, "POST", "/api/v1/batch", { queries }), parsed.json);
+      return;
+    }
+  }
+
+  // Node Groups & Sharing Split
+  if (cmd === "nodes") {
+    if (sub === "share" && args[2] && args[3] !== undefined) {
+      output(
+        await api(cfg, "PATCH", `/api/nodes/${encodeURIComponent(args[2])}/sharing`, {
+          networkSharePercent: Number(args[3]),
+          ...(args[4] ? { accessMode: args[4] } : {})
+        }),
+        parsed.json
+      );
+      return;
+    }
+    if (sub === "entitlements" && args[2]) {
+      output(await api(cfg, "GET", `/api/nodes/${encodeURIComponent(args[2])}/entitlements`), parsed.json);
+      return;
+    }
+    if (sub === "groups") {
+      output(await api(cfg, "GET", "/api/nodes/groups"), parsed.json);
+      return;
+    }
+    if (sub === "group-create" && args[2]) {
+      output(
+        await api(cfg, "POST", "/api/nodes/groups", {
+          name: args[2],
+          ...(args[3] ? { parentGroupId: args[3] } : {})
+        }),
+        parsed.json
+      );
+      return;
+    }
+    if (sub === "group-add" && args[2] && args[3]) {
+      output(
+        await api(cfg, "POST", `/api/nodes/groups/${encodeURIComponent(args[2])}/members`, {
+          nodeId: args[3]
+        }),
+        parsed.json
+      );
+      return;
+    }
+    if (sub === "group-nest" && args[2] && args[3]) {
+      output(
+        await api(cfg, "PATCH", `/api/nodes/groups/${encodeURIComponent(args[2])}`, {
+          parentGroupId: args[3]
+        }),
+        parsed.json
+      );
+      return;
+    }
+  }
+
+  // Admin Network Fabric
+  if (cmd === "admin") {
+    if (sub === "fabric") {
+      output(await api(cfg, "GET", "/api/admin/network-fabric"), parsed.json);
+      return;
+    }
+    if (sub === "service-mod" && args[2] && args[3]) {
+      output(
+        await api(cfg, "POST", `/api/admin/services/${encodeURIComponent(args[2])}/moderate`, {
+          status: args[3]
+        }),
+        parsed.json
+      );
+      return;
+    }
+    if (sub === "api-pulse") {
+      output(await api(cfg, "GET", "/api/admin/api-pulse"), parsed.json);
       return;
     }
   }

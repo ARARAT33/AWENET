@@ -14,6 +14,8 @@ import {
 import { apiRequest } from "../../core/api";
 import { useAwenet } from "../../context/AwenetContext";
 import { SECURITY_STRINGS, type UiLang } from "../../i18n/strings";
+import { AdvancedAuthPanel } from "../security/AdvancedAuthPanel";
+import { PlatformEditionPanel } from "../desktop/PlatformEditionPanel";
 
 interface PqcAlgorithm {
   id: string;
@@ -644,6 +646,9 @@ export function SecurityCenterModule() {
           </div>
         </section>
       </div>
+
+      <AdvancedAuthPanel />
+      <PlatformEditionPanel />
     </div>
   );
 }

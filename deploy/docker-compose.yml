@@ -1,0 +1,75 @@
+# AWENET Versia net — 3-Node Independent Cluster + Automatic HTTPS Proxy
+# Start with: docker compose -f deploy/docker-compose.yml up -d --build
+services:
+  node-am:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: awenet-node-am
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      AWENET_DB_PATH: /app/data/awenet.sqlite3
+      AWENET_UPLOADS_DIR: /app/data/uploads
+      AWENET_TOTP_KEY: ${AWENET_TOTP_KEY:-}
+      AWENET_FOUNDER_PASSCODE: ${AWENET_FOUNDER_PASSCODE:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - awenet_am_data:/app/data
+    ports:
+      - "3001:3000"
+
+  node-eu:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: awenet-node-eu
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      AWENET_DB_PATH: /app/data/awenet.sqlite3
+      AWENET_UPLOADS_DIR: /app/data/uploads
+      AWENET_TOTP_KEY: ${AWENET_TOTP_KEY:-}
+    volumes:
+      - awenet_eu_data:/app/data
+    ports:
+      - "3002:3000"
+
+  node-us:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: awenet-node-us
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      AWENET_DB_PATH: /app/data/awenet.sqlite3
+      AWENET_UPLOADS_DIR: /app/data/uploads
+      AWENET_TOTP_KEY: ${AWENET_TOTP_KEY:-}
+    volumes:
+      - awenet_us_data:/app/data
+    ports:
+      - "3003:3000"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: awenet-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - node-am
+      - node-eu
+      - node-us
+
+volumes:
+  awenet_am_data:
+  awenet_eu_data:
+  awenet_us_data:
+  caddy_data:
+  caddy_config:

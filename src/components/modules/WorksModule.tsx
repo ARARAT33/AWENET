@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Coins, Hammer, ShieldCheck, XCircle } from "lucide-react";
+import { CheckCircle2, Coins, Hammer, Lock, ShieldCheck, ShieldAlert, XCircle } from "lucide-react";
 import { useAwenet } from "../../context/AwenetContext";
 import { apiRequest } from "../../core/api";
+import { sha256Hex, signText } from "../../core/crypto";
 
 interface WorksTask {
   id: string;
@@ -16,15 +17,47 @@ interface WorksTask {
   workerId: string | null;
   workerAlias: string | null;
   submissionText: string;
+  ledgerEntryId: string | null;
   createdAt: number;
   isCreator: boolean;
   isWorker: boolean;
 }
 
+interface AuthorityStatus {
+  canonicalHubUrl: string;
+  envKeyPinned: boolean;
+  founderSealed: boolean;
+  anchorIntegrityOk: boolean;
+  founderAweId: string | null;
+  founderFingerprint: string | null;
+  signedProofsCount: number;
+  blockedAttemptsCount: number;
+}
+
+interface VerifyProofResponse {
+  authentic: boolean;
+  verdict: string;
+  reason?: string;
+  canonicalHubUrl?: string;
+  proof?: {
+    founderFingerprint: string;
+    ledgerEntryId: string | null;
+  };
+}
+
+function makeNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
 export function WorksModule() {
-  const { identity, balance, refreshWallet, notify } = useAwenet();
+  const { identity, localKeypair, balance, refreshWallet, notify } = useAwenet();
   const [tasks, setTasks] = useState<WorksTask[]>([]);
   const [escrowMinor, setEscrowMinor] = useState(0);
+  const [authority, setAuthority] = useState<AuthorityStatus | null>(null);
+  const [proofVerdicts, setProofVerdicts] = useState<Record<string, VerifyProofResponse>>({});
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [filter, setFilter] = useState<"all" | "user" | "network" | "mine">("all");
   const [loading, setLoading] = useState(true);
 
@@ -40,12 +73,27 @@ export function WorksModule() {
 
   const isFounder = identity?.role === "founder";
 
+  const signFounderAction = useCallback(
+    async (transcript: string, timestamp: number, nonce: string) => {
+      if (!localKeypair || !identity || localKeypair.aweId !== identity.aweId) {
+        throw new Error("Load your real Founder private key in this browser to sign network treasury actions.");
+      }
+      const founderSignature = await signText(transcript, localKeypair);
+      return { founderSignature, founderTimestamp: timestamp, founderNonce: nonce };
+    },
+    [identity, localKeypair]
+  );
+
   const loadWorks = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiRequest<{ escrowBalanceMinor: number; tasks: WorksTask[] }>("GET", "/api/works");
-      setEscrowMinor(res.escrowBalanceMinor);
-      setTasks(res.tasks);
+      const [worksRes, authRes] = await Promise.all([
+        apiRequest<{ escrowBalanceMinor: number; tasks: WorksTask[] }>("GET", "/api/works"),
+        apiRequest<AuthorityStatus>("GET", "/api/works/authority-status").catch(() => null)
+      ]);
+      setEscrowMinor(worksRes.escrowBalanceMinor);
+      setTasks(worksRes.tasks);
+      if (authRes) setAuthority(authRes);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Could not load WORKS tasks.");
     } finally {
@@ -64,22 +112,36 @@ export function WorksModule() {
       notify("Enter a valid positive ONECOIN reward.");
       return;
     }
+    const effectiveFunding = isFounder ? fundingSource : "user";
     setCreating(true);
     try {
+      const cleanTitle = title.trim();
+      let sigFields: { founderSignature?: string; founderTimestamp?: number; founderNonce?: string } = {};
+      if (effectiveFunding === "network") {
+        if (!identity) throw new Error("Sign in as Founder first.");
+        const rewardMinor = Math.round(rewardNum * 1000);
+        const ts = Date.now();
+        const nonce = makeNonce();
+        const titleHash = await sha256Hex(cleanTitle);
+        const transcript = `WORKS_NET_CREATE|v1|${identity.aweId}|${rewardMinor}|${titleHash}|${ts}|${nonce}`;
+        sigFields = await signFounderAction(transcript, ts, nonce);
+      }
+
       await apiRequest("POST", "/api/works", {
-        title: title.trim(),
+        title: cleanTitle,
         description: description.trim(),
         category,
         reward: rewardNum,
-        fundingSource: isFounder ? fundingSource : "user"
+        fundingSource: effectiveFunding,
+        ...sigFields
       });
       setTitle("");
       setDescription("");
       setReward("5");
       await Promise.all([loadWorks(), refreshWallet()]);
       notify(
-        fundingSource === "network" && isFounder
-          ? "Network-funded task published (paid from treasury upon approval)."
+        effectiveFunding === "network"
+          ? "Signed & sealed! Network-funded task anchored to AWENET."
           : `Task published — ${rewardNum.toFixed(3)} ONECOIN locked in escrow from your wallet.`
       );
     } catch (err) {
@@ -107,23 +169,69 @@ export function WorksModule() {
     }
   };
 
-  const handleApprove = async (id: string) => {
+  const handleApprove = async (task: WorksTask) => {
     try {
-      await apiRequest("POST", `/api/works/${encodeURIComponent(id)}/approve`, {});
+      let sigFields: { founderSignature?: string; founderTimestamp?: number; founderNonce?: string } = {};
+      if (task.fundingSource === "network") {
+        if (!identity || !task.workerId) throw new Error("Missing Founder identity or worker ID.");
+        const ts = Date.now();
+        const nonce = makeNonce();
+        const transcript = `WORKS_NET_APPROVE|v1|${identity.aweId}|${task.id}|${task.workerId}|${task.rewardMinor}|${ts}|${nonce}`;
+        sigFields = await signFounderAction(transcript, ts, nonce);
+      }
+      await apiRequest("POST", `/api/works/${encodeURIComponent(task.id)}/approve`, sigFields);
       await Promise.all([loadWorks(), refreshWallet()]);
-      notify("Approved! ONECOIN payout sent via atomic double-entry ledger.");
+      notify(
+        task.fundingSource === "network"
+          ? "Cryptographically signed! AWENET treasury payout anchored to ledger."
+          : "Approved! ONECOIN payout sent via atomic double-entry ledger."
+      );
     } catch (err) {
       notify(err instanceof Error ? err.message : "Approval failed.");
     }
   };
 
-  const handleCancel = async (id: string) => {
+  const handleCancel = async (task: WorksTask) => {
     try {
-      await apiRequest("POST", `/api/works/${encodeURIComponent(id)}/cancel`, {});
+      let sigFields: { founderSignature?: string; founderTimestamp?: number; founderNonce?: string } = {};
+      if (task.fundingSource === "network") {
+        if (!identity) throw new Error("Sign in as Founder first.");
+        const ts = Date.now();
+        const nonce = makeNonce();
+        const transcript = `WORKS_NET_CANCEL|v1|${identity.aweId}|${task.id}|${ts}|${nonce}`;
+        sigFields = await signFounderAction(transcript, ts, nonce);
+      }
+      await apiRequest("POST", `/api/works/${encodeURIComponent(task.id)}/cancel`, sigFields);
       await Promise.all([loadWorks(), refreshWallet()]);
-      notify("Task cancelled and escrowed funds refunded.");
+      notify(
+        task.fundingSource === "network"
+          ? "Network task cancelled with Founder signature."
+          : "Task cancelled and escrowed funds refunded."
+      );
     } catch (err) {
       notify(err instanceof Error ? err.message : "Cancel failed.");
+    }
+  };
+
+  const handleVerifyProof = async (taskId: string) => {
+    setVerifyingId(taskId);
+    try {
+      const res = await apiRequest<VerifyProofResponse>(
+        "POST",
+        `/api/works/${encodeURIComponent(taskId)}/verify-proof`,
+        { checkCanonical: true }
+      );
+      setProofVerdicts(prev => ({ ...prev, [taskId]: res }));
+      notify(res.authentic ? `Verified: ${res.verdict}` : `Rejected: ${res.verdict}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Verification failed.";
+      setProofVerdicts(prev => ({
+        ...prev,
+        [taskId]: { authentic: false, verdict: "REJECTED_FORGED_OR_FORK", reason: message }
+      }));
+      notify(`Proof rejected: ${message}`);
+    } finally {
+      setVerifyingId(null);
     }
   };
 
@@ -140,7 +248,7 @@ export function WorksModule() {
         <div>
           <h1 className="font-display text-2xl font-bold text-[#F3F7FC]">WORKS Program</h1>
           <p className="mt-1 text-sm text-[#8FA2B7]">
-            Earn ONECOIN by completing work for members (creator-paid escrow) or official network tasks (Founder-approved treasury).
+            Earn ONECOIN by completing work for members (creator-paid escrow) or official network tasks (Founder-signed treasury).
           </p>
         </div>
         <div className="flex items-center gap-5 text-xs text-[#9EB0C3] tabular-nums">
@@ -154,6 +262,40 @@ export function WorksModule() {
           </div>
         </div>
       </div>
+
+      {authority && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#1E3B35] bg-[#0B1716]/90 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2.5 text-[#4EC49F]">
+            <Lock className="h-4 w-4 shrink-0" />
+            <span className="font-semibold text-[#ECF1F7]">AWENET Treasury Seal</span>
+            <span className="text-[#7E92A8]">·</span>
+            <span className="font-mono text-[11px] text-[#9EB0C3]">
+              {authority.founderFingerprint
+                ? `Key ${authority.founderFingerprint.slice(0, 12)}…`
+                : authority.founderSealed
+                ? "Founder Locked"
+                : "Awaiting Founder Key Seal"}
+            </span>
+            {authority.envKeyPinned && (
+              <>
+                <span className="text-[#7E92A8]">·</span>
+                <span className="text-[#4EC49F]">Root Key Pinned</span>
+              </>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-4 text-[11px] tabular-nums text-[#9EB0C3]">
+            <span>
+              Signed Proofs <strong className="font-mono text-[#4EC49F]">{authority.signedProofsCount}</strong>
+            </span>
+            <span>
+              Forged Blocked{" "}
+              <strong className={`font-mono ${authority.blockedAttemptsCount > 0 ? "text-rose-400" : "text-[#9EB0C3]"}`}>
+                {authority.blockedAttemptsCount}
+              </strong>
+            </span>
+          </div>
+        </div>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-5">
         <form onSubmit={handleCreate} className="rounded-2xl border border-[#223042] bg-[#111924] p-5 space-y-3.5 lg:col-span-2 h-fit">
@@ -325,30 +467,66 @@ export function WorksModule() {
                       {canApprove && (
                         <button
                           type="button"
-                          onClick={() => void handleApprove(task.id)}
+                          onClick={() => void handleApprove(task)}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[#4EC49F] px-3.5 py-1.5 text-xs font-semibold text-[#081216]"
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" />
-                          Approve &amp; Pay
+                          {task.fundingSource === "network" ? "Sign & Pay" : "Approve & Pay"}
                         </button>
                       )}
                       {canCancel && (
                         <button
                           type="button"
-                          onClick={() => void handleCancel(task.id)}
+                          onClick={() => void handleCancel(task)}
                           className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3C52] px-3 py-1.5 text-xs text-[#9EB0C3] hover:text-rose-400"
                         >
                           <XCircle className="h-3.5 w-3.5" />
                           Cancel{task.fundingSource === "user" ? " & Refund" : ""}
                         </button>
                       )}
+                      {task.fundingSource === "network" && task.status === "completed" && (
+                        <button
+                          type="button"
+                          disabled={verifyingId === task.id}
+                          onClick={() => void handleVerifyProof(task.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#234A42] bg-[#0D1E1C] px-3 py-1.5 text-xs font-medium text-[#4EC49F] hover:bg-[#132A27] disabled:opacity-50"
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          {verifyingId === task.id ? "Verifying…" : "Verify Proof"}
+                        </button>
+                      )}
                       {task.fundingSource === "network" && (
                         <span className="inline-flex items-center gap-1 text-[11px] text-[#4EC49F]">
-                          <ShieldCheck className="h-3.5 w-3.5" />
-                          Founder-approved payout
+                          <Lock className="h-3 w-3" />
+                          Founder-signed treasury
                         </span>
                       )}
                     </div>
+
+                    {proofVerdicts[task.id] && (
+                      <div
+                        className={`flex flex-wrap items-center gap-2 rounded-xl border px-3 py-2 text-[11px] ${
+                          proofVerdicts[task.id].authentic
+                            ? "border-[#1E3B35] bg-[#0B1917] text-[#4EC49F]"
+                            : "border-rose-500/30 bg-rose-950/30 text-rose-300"
+                        }`}
+                      >
+                        {proofVerdicts[task.id].authentic ? (
+                          <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                        ) : (
+                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <strong className="font-mono">{proofVerdicts[task.id].verdict}</strong>
+                        {proofVerdicts[task.id].proof?.founderFingerprint && (
+                          <span className="text-[#8FA2B7]">
+                            Key {proofVerdicts[task.id].proof!.founderFingerprint.slice(0, 12)}…
+                          </span>
+                        )}
+                        {proofVerdicts[task.id].reason && (
+                          <span className="text-rose-200/80">{proofVerdicts[task.id].reason}</span>
+                        )}
+                      </div>
+                    )}
 
                     {activeSubmitId === task.id && (
                       <div className="space-y-2 pt-2 border-t border-[#1B2838]">

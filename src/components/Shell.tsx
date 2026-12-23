@@ -11,6 +11,7 @@ import {
   Cpu,
   CreditCard,
   Download,
+  Droplets,
   Eye,
   EyeOff,
   Fingerprint,
@@ -42,6 +43,7 @@ import {
 import { useAwenet } from "../context/AwenetContext";
 import { shortId, triggerFileDownload } from "../core/crypto";
 import { OfflineIndicator, PWAInstallButton } from "./PWAInstallButton";
+import { SurfaceModeSwitch } from "./SurfaceModeSwitch";
 import type { ModuleId } from "../types/awenet";
 
 export interface NavItem {
@@ -110,6 +112,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
     balance,
     theme,
     toggleTheme,
+    surfaceStyle,
+    toggleSurfaceStyle,
     lastNetsklBackup,
     clearLastNetsklBackup
   } = useAwenet();
@@ -192,15 +196,30 @@ export function Shell({ children }: { children: React.ReactNode }) {
             <span className="rounded bg-[#DFC07A]/15 border border-[#DFC07A]/35 px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wider text-[#DFC07A]">NET</span>
           </span>
         </button>
-        <button
-          type="button"
-          onClick={toggleTheme}
-          title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-          aria-label="Toggle theme"
-          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#223042] text-[#8FA2B7] hover:text-[#DFC07A] transition-colors shrink-0"
-        >
-          {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={toggleSurfaceStyle}
+            title={surfaceStyle === "liquid" ? "Switch to solid UI" : "Switch to liquid glass UI"}
+            aria-label="Toggle liquid glass surface"
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-colors shrink-0 ${
+              surfaceStyle === "liquid"
+                ? "border-[#4EC49F]/50 bg-[#4EC49F]/15 text-[#4EC49F]"
+                : "border-[#223042] text-[#8FA2B7] hover:text-[#DFC07A]"
+            }`}
+          >
+            <Droplets className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            aria-label="Toggle theme"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[#223042] text-[#8FA2B7] hover:text-[#DFC07A] transition-colors shrink-0"
+          >
+            {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 space-y-5 overflow-y-auto pr-0.5">
@@ -332,8 +351,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const isMessenger = activeModule === "messenger";
 
   return (
-    <div className="flex min-h-screen w-full bg-[#0A0F16] text-[#ECF1F7]">
-      <aside className="hidden w-[232px] shrink-0 border-r border-[#182433] lg:block sticky top-0 h-screen">
+    <div className="relative flex min-h-screen w-full bg-[#0A0F16] text-[#ECF1F7]">
+      <div className="aw-liquid-backdrop" aria-hidden="true">
+        <div className="aw-liquid-orb aw-liquid-orb-1" />
+        <div className="aw-liquid-orb aw-liquid-orb-2" />
+        <div className="aw-liquid-orb aw-liquid-orb-3" />
+      </div>
+      <aside className="relative z-10 hidden w-[240px] shrink-0 border-r border-[#182433] lg:block sticky top-0 h-screen">
         {renderSidebarContent()}
       </aside>
 
@@ -368,7 +392,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         )}
       </AnimatePresence>
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-x-hidden">
+      <div className="relative z-10 flex min-w-0 flex-1 flex-col overflow-x-hidden">
         {!isMessenger && (
           <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-[#182433] bg-[#0A0F16]/90 px-4 backdrop-blur-md lg:px-7">
             <div className="flex items-center gap-3 min-w-0">
@@ -394,6 +418,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   <span className="hidden sm:inline">Admin</span>
                 </button>
               )}
+              <div className="hidden sm:block">
+                <SurfaceModeSwitch compact />
+              </div>
               <button
                 type="button"
                 onClick={lockApp}

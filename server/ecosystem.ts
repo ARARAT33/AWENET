@@ -14,6 +14,14 @@ import {
 } from "./ledger.ts";
 import type { RealtimeHub } from "./ws.ts";
 import { RESERVED_FOUNDER_UID } from "./adminAnchor.ts";
+import {
+  buildWorksApproveTranscript,
+  buildWorksCancelTranscript,
+  buildWorksCreateTranscript,
+  recordWorksPayoutProof,
+  verifyFounderNetworkSignature,
+  type VerifyFounderActionResult
+} from "./treasuryAuthority.ts";
 
 export interface AwenetTldSpec {
   tld: string;
@@ -1967,7 +1975,10 @@ export function registerEcosystem(
         description: z.string().trim().min(5).max(1600),
         category: z.string().trim().max(48).optional().default("General"),
         reward: z.number().positive().max(1_000_000),
-        fundingSource: z.enum(["user", "network"]).default("user")
+        fundingSource: z.enum(["user", "network"]).default("user"),
+        founderSignature: z.string().optional(),
+        founderTimestamp: z.number().optional(),
+        founderNonce: z.string().optional()
       })
       .safeParse(req.body);
     if (!parsed.success) {
@@ -1988,6 +1999,34 @@ export function registerEcosystem(
     if (rewardMinor <= 0) {
       res.status(400).json({ error: "invalid_reward", message: "Reward must be at least 0.001 ONECOIN." });
       return;
+    }
+
+    let founderAuth: VerifyFounderActionResult | null = null;
+    if (parsed.data.fundingSource === "network") {
+      const ts = Number(parsed.data.founderTimestamp || 0);
+      const nonce = (parsed.data.founderNonce || "").trim();
+      const transcript = buildWorksCreateTranscript(
+        req.authUser!.aweId,
+        rewardMinor,
+        parsed.data.title,
+        ts,
+        nonce
+      );
+      founderAuth = verifyFounderNetworkSignature(store, {
+        actorAweId: req.authUser!.aweId,
+        actorRole: req.authUser!.role,
+        action: "create",
+        transcript,
+        input: {
+          founderSignature: parsed.data.founderSignature,
+          founderTimestamp: parsed.data.founderTimestamp,
+          founderNonce: parsed.data.founderNonce
+        }
+      });
+      if (!founderAuth.ok) {
+        res.status(403).json({ error: founderAuth.error, message: founderAuth.message });
+        return;
+      }
     }
 
     const id = `wrk_${crypto.randomBytes(6).toString("hex")}`;
@@ -2033,6 +2072,10 @@ export function registerEcosystem(
           now
         );
 
+      if (founderAuth?.ok) {
+        recordWorksPayoutProof(store, id, founderAuth, { action: "create", rewardMinor });
+      }
+
       store.audit(req.authUser!.aweId, "works.task_created", "works_task", id, {
         fundingSource: parsed.data.fundingSource,
         rewardMinor
@@ -2042,7 +2085,8 @@ export function registerEcosystem(
         fundingSource: parsed.data.fundingSource,
         rewardMinor,
         status: "open",
-        escrowEntryId
+        escrowEntryId,
+        cryptographicallySigned: Boolean(founderAuth?.ok)
       });
     } catch (err) {
       if (err instanceof LedgerError) {
@@ -2106,6 +2150,38 @@ export function registerEcosystem(
 
     const rewardMinor = Number(task.reward_minor);
     const workerId = String(task.worker_id);
+
+    let founderAuth: VerifyFounderActionResult | null = null;
+    if (fundingSource === "network") {
+      const bodyParsed = z
+        .object({
+          founderSignature: z.string().optional(),
+          founderTimestamp: z.number().optional(),
+          founderNonce: z.string().optional()
+        })
+        .safeParse(req.body || {});
+      const sigInput = bodyParsed.success ? bodyParsed.data : {};
+      const transcript = buildWorksApproveTranscript(
+        req.authUser!.aweId,
+        id,
+        workerId,
+        rewardMinor,
+        Number(sigInput.founderTimestamp || 0),
+        (sigInput.founderNonce || "").trim()
+      );
+      founderAuth = verifyFounderNetworkSignature(store, {
+        actorAweId: req.authUser!.aweId,
+        actorRole: req.authUser!.role,
+        action: "approve",
+        transcript,
+        input: sigInput
+      });
+      if (!founderAuth.ok) {
+        res.status(403).json({ error: founderAuth.error, message: founderAuth.message });
+        return;
+      }
+    }
+
     const workerAcct = ensureUserAccount(store, workerId);
     const sourceAcct = fundingSource === "network" ? "acct_treasury" : "acct_works_escrow";
 
@@ -2116,6 +2192,7 @@ export function registerEcosystem(
         memo: `WORKS ${fundingSource} payout: ${String(task.title).slice(0, 80)}`,
         referenceId: id,
         createdBy: req.authUser!.aweId,
+        signature: founderAuth?.signature,
         lines: [
           { accountId: sourceAcct, direction: "debit", amountMinor: rewardMinor },
           { accountId: workerAcct, direction: "credit", amountMinor: rewardMinor }
@@ -2123,16 +2200,34 @@ export function registerEcosystem(
         ...(fundingSource === "user" ? { enforceNonNegativeAccounts: ["acct_works_escrow"] } : {})
       });
 
+      if (founderAuth?.ok) {
+        recordWorksPayoutProof(store, id, founderAuth, {
+          action: "approve",
+          workerId,
+          rewardMinor,
+          ledgerEntryId: entry.id,
+          entryHash: entry.entryHash
+        });
+      }
+
       store.db
         .prepare("UPDATE works_tasks SET status = 'completed', ledger_entry_id = ?, updated_at = ? WHERE id = ?")
         .run(entry.id, Date.now(), id);
       store.audit(req.authUser!.aweId, "works.task_approved", "works_task", id, {
         fundingSource,
         workerId,
-        rewardMinor
+        rewardMinor,
+        cryptographicallySigned: Boolean(founderAuth?.ok)
       });
       hub.sendToUser(workerId, "ledger:updated", { entryId: entry.id });
-      res.json({ ok: true, status: "completed", ledgerEntryId: entry.id, rewardMinor });
+      res.json({
+        ok: true,
+        status: "completed",
+        ledgerEntryId: entry.id,
+        entryHash: entry.entryHash,
+        rewardMinor,
+        cryptographicallySigned: Boolean(founderAuth?.ok)
+      });
     } catch (err) {
       if (err instanceof LedgerError) {
         res.status(409).json({ error: err.code, message: err.message });
@@ -2161,6 +2256,34 @@ export function registerEcosystem(
     if (fundingSource === "user" && String(task.creator_id) !== req.authUser!.aweId && req.authUser!.role !== "founder") {
       res.status(403).json({ error: "forbidden" });
       return;
+    }
+
+    if (fundingSource === "network") {
+      const bodyParsed = z
+        .object({
+          founderSignature: z.string().optional(),
+          founderTimestamp: z.number().optional(),
+          founderNonce: z.string().optional()
+        })
+        .safeParse(req.body || {});
+      const sigInput = bodyParsed.success ? bodyParsed.data : {};
+      const transcript = buildWorksCancelTranscript(
+        req.authUser!.aweId,
+        id,
+        Number(sigInput.founderTimestamp || 0),
+        (sigInput.founderNonce || "").trim()
+      );
+      const founderAuth = verifyFounderNetworkSignature(store, {
+        actorAweId: req.authUser!.aweId,
+        actorRole: req.authUser!.role,
+        action: "cancel",
+        transcript,
+        input: sigInput
+      });
+      if (!founderAuth.ok) {
+        res.status(403).json({ error: founderAuth.error, message: founderAuth.message });
+        return;
+      }
     }
 
     let refundEntryId: string | null = null;

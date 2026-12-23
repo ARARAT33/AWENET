@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   Code2,
+  Database,
   Edit3,
   FolderGit2,
+  GitBranch,
   Globe,
   KeyRound,
   Package,
@@ -14,6 +16,7 @@ import {
   UserPlus,
   Users,
   Workflow,
+  Wrench,
   X
 } from "lucide-react";
 import { useAwenet, type ServerApp, type ServerSite } from "../../context/AwenetContext";
@@ -27,6 +30,12 @@ import {
   DevProjectsPanel,
   DevWorkflowsPanel
 } from "../developer/DeveloperExtensions";
+import {
+  DevBackendServicesPanel,
+  DevToolsWorkbenchPanel
+} from "../developer/DevBackendAndToolsPanel";
+import { DevApiHubPanel } from "../developer/DevApiHubPanel";
+import { SurfaceModeSwitch } from "../SurfaceModeSwitch";
 
 const AWENET_TLDS = [
   "awe", "netx", "cloudx", "workx", "mesh", "node", "pub", "devx", "appx",
@@ -65,7 +74,7 @@ export function DeveloperModule() {
     openBrowserTarget,
     notify
   } = useAwenet();
-  const [tab, setTab] = useState<"overview" | "projects" | "keys" | "api" | "cicd" | "federation" | "sites" | "apps" | "teams">("overview");
+  const [tab, setTab] = useState<"overview" | "hub" | "projects" | "backends" | "tools" | "keys" | "api" | "cicd" | "federation" | "sites" | "apps" | "teams">("overview");
 
   // Site Dash state (Create + Edit + Bundle Upload)
   const [editingSite, setEditingSite] = useState<string | null>(null);
@@ -307,14 +316,19 @@ export function DeveloperModule() {
         <div>
           <h1 className="font-display text-2xl font-bold text-[#F3F7FC]">Developer Dash</h1>
           <p className="mt-1 text-sm text-[#8FA2B7]">
-            Manage projects, API keys, OpenAPI 3.1 endpoints, CI/CD workflows, .awe sites, apps, and teams.
+            Signed webhooks, cross-module bridges, live topology graph, backend services, KV store, tools, and CI/CD.
           </p>
         </div>
-        <div className="flex flex-wrap gap-1 rounded-xl border border-[#223042] bg-[#111924] p-1">
+        <SurfaceModeSwitch />
+      </div>
+      <div className="flex flex-wrap gap-1 rounded-xl border border-[#223042] bg-[#111924] p-1">
           {(
             [
               { id: "overview", label: "Overview", icon: Activity },
+              { id: "hub", label: "Webhooks & Graph", icon: GitBranch },
               { id: "projects", label: "Projects", icon: FolderGit2 },
+              { id: "backends", label: "Backends & KV", icon: Database },
+              { id: "tools", label: "Tools & Bindings", icon: Wrench },
               { id: "keys", label: "API Keys", icon: KeyRound },
               { id: "api", label: "OpenAPI & Test", icon: Code2 },
               { id: "cicd", label: "CI/CD", icon: Workflow },
@@ -339,13 +353,15 @@ export function DeveloperModule() {
               </button>
             );
           })}
-        </div>
       </div>
 
       {tab === "overview" && (
         <DevOverviewPanel onNavigateTab={t => setTab(t as typeof tab)} />
       )}
+      {tab === "hub" && <DevApiHubPanel />}
       {tab === "projects" && <DevProjectsPanel notify={notify} />}
+      {tab === "backends" && <DevBackendServicesPanel />}
+      {tab === "tools" && <DevToolsWorkbenchPanel />}
       {tab === "keys" && <DevApiKeysPanel notify={notify} />}
       {tab === "api" && <DevApiExplorerPanel />}
       {tab === "cicd" && <DevWorkflowsPanel />}

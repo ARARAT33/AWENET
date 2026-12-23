@@ -24,6 +24,7 @@ import { evaluatePasscodeStrength, RESERVED_FOUNDER_UID } from "../core/localAcc
 import { inspectNeterBundle } from "../core/neterBundle";
 import {
   BOOTSTRAP_ADMIN_EMAIL,
+  loadFirebaseFounderSnapshot,
   signInAdminWithGoogle,
   subscribeAdminFirebaseAuth
 } from "../core/firebaseAdminAnchor";
@@ -46,6 +47,7 @@ export function AuthGate() {
     signInWithPasscode,
     signInWithBiometric,
     restoreFounderFromFirebase,
+    bootstrapNewFounderArarat33,
     localAccounts,
     biometricCaps,
     forgetLocalKey,
@@ -89,15 +91,25 @@ export function AuthGate() {
   const [busy, setBusy] = useState(false);
   const [confirmSealReset, setConfirmSealReset] = useState(false);
   const [founderPassRestore, setFounderPassRestore] = useState("");
+  const [founderCreateAlias, setFounderCreateAlias] = useState("Ararat");
   const [fbGoogleEmail, setFbGoogleEmail] = useState<string | null>(null);
   const [fbGoogleVerified, setFbGoogleVerified] = useState(false);
+  const [fbAdminSaved, setFbAdminSaved] = useState<boolean | null>(null);
   const [error, setError] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const unsub = subscribeAdminFirebaseAuth(u => {
       setFbGoogleEmail(u?.email || null);
-      setFbGoogleVerified(Boolean(u?.emailVerified && u.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL));
+      const ok = Boolean(u?.emailVerified && u.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL);
+      setFbGoogleVerified(ok);
+      if (ok) {
+        loadFirebaseFounderSnapshot()
+          .then(snap => setFbAdminSaved(snap.adminAccountSaved))
+          .catch(() => setFbAdminSaved(null));
+      } else {
+        setFbAdminSaved(null);
+      }
     });
     return unsub;
   }, []);
@@ -377,9 +389,34 @@ export function AuthGate() {
           {!networkOffline && lockIntegrityError && (
             <div className="rounded-xl border border-[#DFC07A]/50 bg-[#DFC07A]/10 px-3.5 py-2.5 text-xs text-[#DFC07A] space-y-2">
               <div>
-                <strong>Founder Lock Integrity Alert:</strong> This device previously verified a sealed Founder Admin, but the current server reports no lock. Admin claiming is disabled on this device until verified by the Founder or reset for a fresh server.
+                <strong>Founder Lock Integrity Alert:</strong> This device previously verified a sealed Founder Admin, but the current server is fresh. Click Google Verify or Reset Stale Device Seal below to unlock Admin claiming.
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    setError("");
+                    try {
+                      const u = await signInAdminWithGoogle();
+                      if (!u.emailVerified || u.email?.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL) {
+                        setError(`Sign in with Founder Google (${BOOTSTRAP_ADMIN_EMAIL}), got ${u.email || "unknown"}.`);
+                        return;
+                      }
+                      await clearDeviceFounderSeal();
+                      setConfirmSealReset(false);
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : "Google verification failed.");
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#DFC07A] px-2.5 py-1 text-[11px] font-semibold text-[#0D141D] disabled:opacity-50"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  Verify Google Founder &amp; Unlock
+                </button>
                 {!confirmSealReset ? (
                   <button
                     type="button"
@@ -424,7 +461,7 @@ export function AuthGate() {
                       </>
                     ) : (
                       <>
-                        <strong>Founder Admin ({RESERVED_FOUNDER_UID}):</strong> Sign in below or restore your saved <span className="font-mono">{RESERVED_FOUNDER_UID}</span> vault from Firestore to land straight in <strong>Admin Dash</strong>.
+                        <strong>Founder Admin ({RESERVED_FOUNDER_UID}):</strong> Verify Google below to create &amp; seal <span className="font-mono">{RESERVED_FOUNDER_UID}</span> in Firestore (or restore it if already saved).
                       </>
                     )}
                   </span>
@@ -438,10 +475,12 @@ export function AuthGate() {
                 </button>
               </div>
 
-              <div className="rounded-lg border border-[#2B3C52] bg-[#0D141D] p-3 space-y-2 text-[#ECF1F7]">
+              <div className="rounded-lg border border-[#2B3C52] bg-[#0D141D] p-3 space-y-2.5 text-[#ECF1F7]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-[11px] text-[#DFC07A]">
-                    Restore / Enter {RESERVED_FOUNDER_UID} Admin from Firestore
+                    {fbGoogleVerified && fbAdminSaved === false
+                      ? `Create & Seal Permanent Admin (${RESERVED_FOUNDER_UID}) in Firestore`
+                      : `Restore / Enter ${RESERVED_FOUNDER_UID} Admin from Firestore`}
                   </span>
                   {fbGoogleVerified && (
                     <span className="font-mono text-[10px] text-[#4EC49F]">Google Verified ({fbGoogleEmail}) ✓</span>
@@ -470,6 +509,43 @@ export function AuthGate() {
                     <ShieldCheck className="h-3.5 w-3.5" />
                     Verify Google Founder ({BOOTSTRAP_ADMIN_EMAIL})
                   </button>
+                ) : fbAdminSaved === false && !publicAdmin?.founderLocked && !publicAdmin?.founderExists ? (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={founderCreateAlias}
+                        onChange={e => setFounderCreateAlias(e.target.value)}
+                        placeholder="Display name (e.g. Ararat)"
+                        className="rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
+                      />
+                      <input
+                        type="password"
+                        value={founderPassRestore}
+                        onChange={e => setFounderPassRestore(e.target.value)}
+                        placeholder="New Founder passcode (min 8 chars)…"
+                        className="rounded-lg border border-[#2A3A4F] bg-[#0A0F16] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy || founderPassRestore.trim().length < 8}
+                      onClick={async () => {
+                        setBusy(true);
+                        setError("");
+                        try {
+                          await bootstrapNewFounderArarat33(founderCreateAlias, founderPassRestore.trim());
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "Could not create & seal ararat33 Admin.");
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="rounded-lg bg-[#4EC49F] px-3 py-1.5 text-[11px] font-semibold text-[#081216] disabled:opacity-50"
+                    >
+                      {busy ? "Creating & Sealing…" : `Create & Save ${RESERVED_FOUNDER_UID} in Firestore`}
+                    </button>
+                  </div>
                 ) : (
                   <div className="flex flex-wrap items-center gap-2">
                     <input
@@ -580,7 +656,11 @@ export function AuthGate() {
                     <span>Display Alias (unique) *</span>
                     {aliasStatus === "checking" && <span className="text-[10px] text-[#7E92A8]">Checking…</span>}
                     {aliasStatus === "available" && <span className="text-[10px] text-[#4EC49F]">Unique ✓</span>}
-                    {aliasStatus === "taken" && <span className="text-[10px] text-rose-400">Already taken</span>}
+                    {aliasStatus === "taken" && (
+                      <span className="text-[10px] text-rose-400">
+                        {alias.trim().toLowerCase() === RESERVED_FOUNDER_UID ? "Reserved Admin ID" : "Already taken"}
+                      </span>
+                    )}
                   </label>
                   <input
                     value={alias}
@@ -595,6 +675,11 @@ export function AuthGate() {
                         : "border-[#2A3A4F] focus:border-[#DFC07A]"
                     }`}
                   />
+                  {alias.trim().toLowerCase() === RESERVED_FOUNDER_UID && (
+                    <p className="mt-1 text-[10px] text-[#DFC07A]">
+                      {RESERVED_FOUNDER_UID} is reserved as your Admin UID. Enter your name (e.g. Ararat), or click Admin Login at top right.
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="mb-1 block text-xs text-[#92A5B9]">Bio (optional)</label>

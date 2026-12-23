@@ -1,0 +1,17 @@
+# Replace :80 with your real domain (e.g. net.yourdomain.com) for automatic Let's Encrypt HTTPS.
+:80 {
+  encode zstd gzip
+
+  reverse_proxy node-am:3000 node-eu:3000 node-us:3000 {
+    lb_policy least_conn
+    health_uri /api/health
+    health_interval 15s
+    health_timeout 5s
+  }
+
+  header {
+    X-Content-Type-Options nosniff
+    Referrer-Policy strict-origin-when-cross-origin
+    -Server
+  }
+}

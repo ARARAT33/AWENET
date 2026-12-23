@@ -20,6 +20,11 @@ export interface ChannelMeta {
   visibility: "public" | "private";
   channelType: "dm" | "group" | "channel" | "community";
   topic: string;
+  rulesText?: string;
+  readOnly?: boolean;
+  bannedWords?: string[];
+  allowBots?: boolean;
+  welcomeMessage?: string;
   inviteCode: string | null;
   slowModeSec: number;
   archived: boolean;
@@ -93,6 +98,11 @@ export function MessengerInfoDrawer({
   const [visibilityDraft, setVisibilityDraft] = useState<"public" | "private">(meta?.visibility || "public");
   const [typeDraft, setTypeDraft] = useState<"dm" | "group" | "channel" | "community">(meta?.channelType || "group");
   const [slowModeDraft, setSlowModeDraft] = useState(String(meta?.slowModeSec || 0));
+  const [rulesDraft, setRulesDraft] = useState(meta?.rulesText || "");
+  const [welcomeDraft, setWelcomeDraft] = useState(meta?.welcomeMessage || "");
+  const [readOnlyDraft, setReadOnlyDraft] = useState(Boolean(meta?.readOnly));
+  const [allowBotsDraft, setAllowBotsDraft] = useState(meta?.allowBots ?? true);
+  const [bannedWordsDraft, setBannedWordsDraft] = useState((meta?.bannedWords || []).join(", "));
   const [replicating, setReplicating] = useState(false);
 
   const canMod = meta ? ["owner", "admin", "moderator"].includes(meta.myRole) : false;
@@ -102,6 +112,11 @@ export function MessengerInfoDrawer({
     setVisibilityDraft(meta?.visibility || "public");
     setTypeDraft(meta?.channelType || "group");
     setSlowModeDraft(String(meta?.slowModeSec || 0));
+    setRulesDraft(meta?.rulesText || "");
+    setWelcomeDraft(meta?.welcomeMessage || "");
+    setReadOnlyDraft(Boolean(meta?.readOnly));
+    setAllowBotsDraft(meta?.allowBots ?? true);
+    setBannedWordsDraft((meta?.bannedWords || []).join(", "));
   }, [meta]);
 
   const loadDrawerData = useCallback(async () => {
@@ -130,7 +145,15 @@ export function MessengerInfoDrawer({
         topic: topicDraft.trim(),
         visibility: visibilityDraft,
         channelType: typeDraft,
-        slowModeSec: Math.max(0, Math.min(300, Number(slowModeDraft) || 0))
+        slowModeSec: Math.max(0, Math.min(300, Number(slowModeDraft) || 0)),
+        rulesText: rulesDraft.trim(),
+        welcomeMessage: welcomeDraft.trim(),
+        readOnly: readOnlyDraft,
+        allowBots: allowBotsDraft,
+        bannedWords: bannedWordsDraft
+          .split(",")
+          .map(w => w.trim().toLowerCase())
+          .filter(Boolean)
       });
       notify("Channel settings updated.");
       onRefreshMeta();
@@ -275,6 +298,33 @@ export function MessengerInfoDrawer({
               className="w-20 rounded-lg border border-[#223042] bg-[#0D141D] px-2 py-1 text-right font-mono text-xs text-[#ECF1F7]"
             />
           </div>
+          <textarea
+            rows={2}
+            value={rulesDraft}
+            onChange={e => setRulesDraft(e.target.value)}
+            placeholder="Channel rules..."
+            className="w-full rounded-lg border border-[#223042] bg-[#0D141D] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
+          />
+          <input
+            value={welcomeDraft}
+            onChange={e => setWelcomeDraft(e.target.value)}
+            placeholder="Welcome message..."
+            className="w-full rounded-lg border border-[#223042] bg-[#0D141D] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
+          />
+          <input
+            value={bannedWordsDraft}
+            onChange={e => setBannedWordsDraft(e.target.value)}
+            placeholder="Blocked words (comma-separated)"
+            className="w-full rounded-lg border border-[#223042] bg-[#0D141D] px-2.5 py-1.5 text-xs text-[#ECF1F7]"
+          />
+          <label className="flex items-center gap-2 text-[11px] text-[#ECF1F7]">
+            <input type="checkbox" checked={readOnlyDraft} onChange={e => setReadOnlyDraft(e.target.checked)} />
+            Read-only announcement mode
+          </label>
+          <label className="flex items-center gap-2 text-[11px] text-[#ECF1F7]">
+            <input type="checkbox" checked={allowBotsDraft} onChange={e => setAllowBotsDraft(e.target.checked)} />
+            Allow server-hosted bots
+          </label>
           <button type="submit" className="w-full rounded-lg bg-[#DFC07A] py-1.5 text-[11px] font-semibold text-[#0D141D]">
             Save Settings
           </button>

@@ -37,8 +37,13 @@ import { registerWebOps } from "./server/webops.ts";
 import { registerSecurityCenter } from "./server/securityCenter.ts";
 import { registerPaymentsModule } from "./server/payments.ts";
 import { registerMessengerExtensions } from "./server/messenger.ts";
+import { dispatchBotsForMessage } from "./server/botRuntime.ts";
 import { registerDeveloperEcosystem } from "./server/developer.ts";
+import { computeNodeEntitlements, registerNetworkPlatformRoutes } from "./server/networkEngine.ts";
+import { registerPowerfulApiHub, registerPowerfulApiTelemetry } from "./server/powerfulApi.ts";
+import { registerAdvancedAuthSecurity } from "./server/authSecurity.ts";
 import { registerNetworkSync } from "./server/networkSync.ts";
+import { registerTreasuryAuthorityRoutes } from "./server/treasuryAuthority.ts";
 import {
   ensureMultiLocationFounderSeals,
   getExistingDiskFounderSeal,
@@ -108,6 +113,7 @@ export function createAwenetServer(opts?: {
   });
 
   app.use(express.json({ limit: "15mb" }));
+  registerPowerfulApiTelemetry(app, store);
 
   const authLimiter = createRateLimiter(60, 60_000);
   const apiLimiter = createRateLimiter(240, 60_000);
@@ -944,6 +950,9 @@ export function createAwenetServer(opts?: {
         priceBandwidthMinor: Number(r.price_bandwidth_minor),
         reputationScore: Number(r.reputation_score),
         lastHeartbeatAt: Number(r.last_heartbeat_at),
+        networkSharePercent: Number(r.network_share_percent ?? 100),
+        accessMode: String(r.access_mode || "public"),
+        entitlements: computeNodeEntitlements(Number(r.network_share_percent ?? 100), String(r.access_mode || "public")),
         isMine: String(r.owner_id) === _req.authUser!.aweId
       })),
       connections: connections.map(c => ({
@@ -1622,6 +1631,85 @@ export function createAwenetServer(opts?: {
       return;
     }
 
+    // Channel moderation guards: ban, muted, read-only announcement mode, and banned words
+    const isGlobalFounder = req.authUser!.role === "founder";
+    const chOwnerRow = store.db.prepare("SELECT created_by FROM channels WHERE id = ?").get(channelId) as { created_by: string } | undefined;
+    const memberRoleRow = store.db
+      .prepare("SELECT role, muted FROM channel_member_roles WHERE channel_id = ? AND awe_id = ?")
+      .get(channelId, req.authUser!.aweId) as { role?: string; muted?: number } | undefined;
+    const isModeratorOrAbove =
+      isGlobalFounder ||
+      chOwnerRow?.created_by === req.authUser!.aweId ||
+      memberRoleRow?.role === "owner" ||
+      memberRoleRow?.role === "admin" ||
+      memberRoleRow?.role === "moderator";
+
+    if (!isGlobalFounder) {
+      const banRow = store.db
+        .prepare("SELECT reason FROM channel_bans WHERE channel_id = ? AND awe_id = ?")
+        .get(channelId, req.authUser!.aweId) as { reason?: string } | undefined;
+      if (banRow) {
+        res.status(403).json({
+          error: "channel_banned",
+          message: banRow.reason ? `You are banned from this channel: ${banRow.reason}` : "You are banned from this channel."
+        });
+        return;
+      }
+      if (memberRoleRow && Number(memberRoleRow.muted || 0) === 1 && !isModeratorOrAbove) {
+        res.status(403).json({
+          error: "channel_muted",
+          message: "You are muted in this channel."
+        });
+        return;
+      }
+    }
+
+    const chModSettings = store.db
+      .prepare("SELECT read_only, banned_words_json, slow_mode_sec FROM channel_settings WHERE channel_id = ?")
+      .get(channelId) as { read_only?: number; banned_words_json?: string; slow_mode_sec?: number } | undefined;
+
+    if (chModSettings && Number(chModSettings.read_only || 0) === 1 && !isModeratorOrAbove) {
+      res.status(403).json({
+        error: "channel_read_only",
+        message: "This channel is in read-only announcement mode."
+      });
+      return;
+    }
+
+    if (chModSettings && Number(chModSettings.slow_mode_sec || 0) > 0 && !isModeratorOrAbove) {
+      const lastMsg = store.db
+        .prepare("SELECT created_at FROM messages WHERE channel_id = ? AND sender_id = ? ORDER BY created_at DESC LIMIT 1")
+        .get(channelId, req.authUser!.aweId) as { created_at: number } | undefined;
+      const waitMs = Number(chModSettings.slow_mode_sec) * 1000;
+      if (lastMsg && Date.now() - Number(lastMsg.created_at) < waitMs) {
+        const leftSec = Math.ceil((waitMs - (Date.now() - Number(lastMsg.created_at))) / 1000);
+        res.status(429).json({
+          error: "slow_mode",
+          message: `Slow mode active. Wait ${leftSec}s before sending again.`
+        });
+        return;
+      }
+    }
+
+    if (chModSettings && chModSettings.banned_words_json && !isModeratorOrAbove) {
+      try {
+        const words = JSON.parse(chModSettings.banned_words_json) as string[];
+        if (Array.isArray(words) && words.length > 0) {
+          const lowerBody = parsed.data.body.toLowerCase();
+          const hit = words.find(w => typeof w === "string" && w.trim() && lowerBody.includes(w.trim().toLowerCase()));
+          if (hit) {
+            res.status(400).json({
+              error: "blocked_word",
+              message: `Message blocked by channel auto-moderation filter ("${hit}").`
+            });
+            return;
+          }
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+
     const ts = parsed.data.timestamp ?? Date.now();
     const transcript = `${channelId}|${req.authUser!.aweId}|${parsed.data.body}|${ts}`;
     const verified = verifyDetachedSignature(
@@ -1675,7 +1763,21 @@ export function createAwenetServer(opts?: {
 
     const message = hydrateMessage(row, req.authUser!.aweId, 0);
     hub.broadcast("message:created", message);
-    res.status(201).json({ message });
+
+    // Dispatch running server-hosted declarative bots installed in this channel
+    let botReplies: Array<{ botHandle: string; nodeId: string; action: string; reply: string }> = [];
+    try {
+      botReplies = dispatchBotsForMessage(store, hub, {
+        channelId,
+        messageId: id,
+        senderAlias: req.authUser!.alias,
+        text: parsed.data.body
+      });
+    } catch {
+      // Never break message delivery if a bot fails
+    }
+
+    res.status(201).json({ message, botReplies });
   });
 
   app.patch("/api/channels/:id/messages/:msgId", requireAuth, (req, res) => {
@@ -3096,6 +3198,8 @@ export function createAwenetServer(opts?: {
   registerAdminCommandCenter(app, store, hub, requireAuth, requireFounder);
   // Ecosystem routes (UID, AWENET-only TLDs, file-upload publish, replication/healing, Node->DC->DGroup->Center, Cloud metering, WORKS escrow)
   registerEcosystem(app, store, hub, requireAuth, requireFounder);
+  // Cryptographic Founder-only WORKS Treasury Authority & Proof Verification
+  registerTreasuryAuthorityRoutes(app, store, requireAuth);
   // Open Protocol v1.0 Interoperability Gateway (manifest, feature registry, test vectors, version negotiation, replay-protected packet verify, threat model)
   registerProtocolGateway(app, store, requireAuth);
   // Real cross-ecosystem search engine, Decentralized Knowledge Network, site analytics & ownership proof, peer reputation
@@ -3108,14 +3212,87 @@ export function createAwenetServer(opts?: {
   registerWebOps(app, store, requireAuth);
   // Post-Quantum Crypto-Agility (FIPS 203/204/205), Genesis Authority, Key Rotation/Revocation, Recovery Codes & QR Pairing
   registerSecurityCenter(app, store, requireAuth, requireFounder, issueSession);
+  registerAdvancedAuthSecurity(app, store, hub, requireAuth);
   // Reusable ONECOIN Payment Module, Merchant API, Transparent 1-5% ONEBANK Fees, Refunds, Disputes & HMAC Webhooks
   registerPaymentsModule(app, store, hub, requireAuth, requireFounder);
   // Full Messenger Extensions (Channels, Roles, Invites, Polls, Bookmarks, Blocklist, Replicas, WebRTC Calls, Bots & Share Links)
   registerMessengerExtensions(app, store, hub, requireAuth);
   // Developer Ecosystem (Projects, Hashed API Keys, OpenAPI 3.1 Spec, CI/CD Workflows Inventory)
   registerDeveloperEcosystem(app, store, requireAuth);
+  // Hierarchical Node Groups, Node Sharing Splits, Site↔Node Bindings, Declarative Backend Services + KV & Admin Fabric
+  registerNetworkPlatformRoutes(app, store, hub, requireAuth, requireFounder);
+  registerPowerfulApiHub(app, store, hub, requireAuth, requireFounder);
   // Real Multi-Node HTTP/HTTPS Federation Sync & Dynamic WebRTC ICE/TURN Config
   registerNetworkSync(app, store, requireAuth);
+
+  // Cross-module lightweight resilience snapshot so user data stays always available across restarts/disconnects
+  app.get("/api/sync/snapshot", requireAuth, (req, res) => {
+    const aweId = req.authUser!.aweId;
+    const isFounder = req.authUser!.role === "founder";
+    const channels = store.db
+      .prepare(
+        `SELECT c.id, c.name, c.kind, c.description, c.created_by, c.created_at
+         FROM channels c
+         LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.awe_id = ?
+         WHERE cm.awe_id IS NOT NULL OR c.created_by = ? OR c.kind != 'dm' OR ? = 1
+         ORDER BY c.created_at DESC LIMIT 80`
+      )
+      .all(aweId, aweId, isFounder ? 1 : 0);
+    const bots = store.db
+      .prepare(
+        `SELECT id, name, handle, description, status, runtime_type, script_filename, script_sha256,
+                active_node_id, target_node_ids_json, commands_json, runs_count, enabled, created_at
+         FROM chat_bots WHERE owner_id = ? OR ? = 'founder' ORDER BY created_at DESC LIMIT 50`
+      )
+      .all(aweId, req.authUser!.role);
+    const prefsRow = store.db.prepare("SELECT * FROM messenger_user_prefs WHERE awe_id = ?").get(aweId) as
+      | Record<string, unknown>
+      | undefined;
+    const docs = store.db
+      .prepare("SELECT id, title, updated_at FROM work_docs WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 60")
+      .all(aweId);
+    const tasks = store.db
+      .prepare("SELECT id, title, status, updated_at FROM work_tasks WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 80")
+      .all(aweId);
+    const nodes = store.db
+      .prepare("SELECT node_id, cluster_name, region_bucket, status, reputation_score, tier FROM nodes WHERE removed_at IS NULL LIMIT 50")
+      .all();
+    const files = store.db
+      .prepare("SELECT id, name, size_bytes, mime_type, cid, created_at FROM files WHERE owner_id = ? ORDER BY created_at DESC LIMIT 80")
+      .all(aweId);
+    const sites = store.db
+      .prepare("SELECT domain, title, category, updated_at FROM sites WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 40")
+      .all(aweId);
+
+    res.json({
+      timestamp: Date.now(),
+      aweId,
+      channels,
+      bots,
+      messengerPrefs: prefsRow
+        ? {
+            readReceipts: Boolean(prefsRow.read_receipts),
+            typingIndicators: Boolean(prefsRow.typing_indicators),
+            offlineAutoCache: Boolean(prefsRow.offline_auto_cache),
+            compactMode: Boolean(prefsRow.compact_mode),
+            soundEnabled: Boolean(prefsRow.sound_enabled),
+            botHints: Boolean(prefsRow.bot_hints)
+          }
+        : {
+            readReceipts: true,
+            typingIndicators: true,
+            offlineAutoCache: true,
+            compactMode: false,
+            soundEnabled: true,
+            botHints: true
+          },
+      docs,
+      tasks,
+      nodes,
+      files,
+      sites
+    });
+  });
 
   // Unknown API routes return 404 JSON
   app.all("/api/{*splat}", (_req, res) => {
