@@ -1,0 +1,11 @@
+AWENET (NETM2) — Նոր գրված կոդի լիցենզիա
+
+AWENET-ի ինքնուրույն գրված կոդը թողարկվում է GNU General Public License v3.0
+(GPLv3) լիցենզիայով։ Լրիվ տեքստը՝ https://www.gnu.org/licenses/gpl-3.0.txt
+
+Telegram-ի բաց կոդից առաջացող հաճախորդները (awenet-android, awenet-ios,
+awenet-desktop, awenet-web-*) պահպանում են բնօրինակ լիցենզիաները
+(հիմնականում GPLv2/GPLv3), այդ թվում հեղինակային նշումները։
+awenet-tdlib-ը պահպանում է TDLib-ի Boost Software License 1.0-ը։
+
+Telegram-ի անունը, լոգոն և API բանալիները չեն օգտագործվում։
